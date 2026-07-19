@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#18201e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Company MailOps Board</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="command-rail" aria-label="MailOps navigation">
+      <div class="brand-lockup">
+        <div class="brand-mark" aria-hidden="true">V</div>
+        <div><strong id="brandCompany">Company</strong><span>MailOps</span></div>
+      </div>
+      <nav>
+        <button class="rail-item is-active" type="button" data-desktop-view="board"><span class="rail-icon">▦</span><span>Board</span></button>
+        <button class="rail-item" type="button" data-desktop-view="documents"><span class="rail-icon">▤</span><span>Documents</span></button>
+        <button class="rail-item" type="button" data-view="cases"><span class="rail-icon">⌁</span><span>Cases</span></button>
+        <button class="rail-item" type="button" data-view="invoices"><span class="rail-icon">◫</span><span>Invoices</span></button>
+        <button class="rail-item" type="button" data-view="review"><span class="rail-icon">◇</span><span>Needs review</span></button>
+        <button class="rail-item" type="button" data-view="autopilots"><span class="rail-icon">↻</span><span>Autopilots</span></button>
+      </nav>
+      <div class="rail-foot">
+        <div class="sync-pulse"><i></i><span>Graph connected</span></div>
+        <small id="railSync">Checking sync…</small>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="mobile-topbar" aria-label="Field sales status">
+        <div class="mobile-brand"><span class="brand-mark" aria-hidden="true">V</span><div><strong id="mobileCompany">Company</strong><span>Field desk</span></div></div>
+        <div class="connection-state" id="connectionState" role="status"><i></i><span>Connecting</span></div>
+      </header>
+
+      <header class="workspace-header desktop-surface">
+        <div class="breadcrumbs"><span id="breadcrumbCompany">Company</span><b>/</b><span>Email operations</span></div>
+        <div class="header-actions">
+          <button id="refreshButton" class="quiet-button" type="button">Refresh</button>
+          <button class="primary-button" type="button" id="focusAction">Review today</button>
+        </div>
+      </header>
+
+      <section class="board-heading desktop-surface">
+        <div>
+          <p class="eyebrow">Business owner work queue</p>
+          <h1>Email case board</h1>
+          <p class="heading-copy">One task per conversation. Outlook context, Beads state, and payment signals stay together.</p>
+        </div>
+        <div class="board-total"><strong id="taskTotal">—</strong><span>email tasks</span></div>
+      </section>
+
+      <section class="morning-docket desktop-surface" aria-label="Morning docket">
+        <button class="docket-cell" data-filter-column="today" type="button"><span>Due now</span><strong id="docketToday">—</strong><small>current action queue</small></button>
+        <button class="docket-cell" data-filter-column="waiting" type="button"><span>Waiting</span><strong id="docketWaiting">—</strong><small>external replies</small></button>
+        <button class="docket-cell" data-special-filter="invoice" type="button"><span>Invoices</span><strong id="docketInvoices">—</strong><small>need attention</small></button>
+        <button class="docket-cell" data-special-filter="alerts" type="button"><span>Autopilot alerts</span><strong id="docketAlerts">—</strong><small>review queue</small></button>
+        <div class="docket-cell docket-sync"><span>Last Outlook sync</span><strong id="lastSync">—</strong><small>automatic · every 15 min</small></div>
+      </section>
+
+      <section class="board-toolbar desktop-surface" aria-label="Board controls">
+        <div class="view-switcher" role="group" aria-label="View">
+          <button class="is-active" type="button">Board</button>
+          <button id="compactToggle" type="button">Compact</button>
+        </div>
+        <label class="search-control"><span aria-hidden="true">⌕</span><input id="searchInput" type="search" placeholder="Search tasks, senders, units…" autocomplete="off"></label>
+        <button id="filterButton" class="control-button" type="button" aria-expanded="false">Filters <span id="filterCount"></span></button>
+        <div class="filter-popover" id="filterPopover" hidden>
+          <fieldset><legend>Priority</legend><label><input type="checkbox" name="priority" value="0"> Urgent</label><label><input type="checkbox" name="priority" value="1"> High</label><label><input type="checkbox" name="priority" value="2"> Normal</label></fieldset>
+          <fieldset><legend>Signals</legend><label><input type="checkbox" name="signal" value="invoice"> Invoice</label><label><input type="checkbox" name="signal" value="review"> Low confidence</label><label><input type="checkbox" name="signal" value="missing"> Missing facts</label></fieldset>
+          <button id="clearFilters" class="text-button" type="button">Clear filters</button>
+        </div>
+        <div class="toolbar-spacer"></div>
+        <span class="safe-mode">Outlook writes off</span>
+      </section>
+
+      <section class="board-scroll desktop-surface" aria-label="Email task Kanban">
+        <div class="kanban-board" id="kanbanBoard" aria-live="polite"></div>
+      </section>
+
+      <section class="document-workspace desktop-documents" id="documentWorkspace" aria-labelledby="documentsTitle" hidden>
+        <header class="document-heading">
+          <div><p class="eyebrow">Evidence-backed company memory</p><h1 id="documentsTitle">Documents</h1><p>Email attachments, CRM files, proposals, contracts, invoices, insurance and field evidence—linked to the work they support.</p></div>
+          <div class="document-safety"><span>Read-only workspace</span><small>Uploads, sharing and signatures require exact approval</small></div>
+        </header>
+        <div class="document-docket" aria-label="Document status filters">
+          <button class="is-active" type="button" data-document-scope="all"><strong id="documentAll">—</strong><span>All documents</span></button>
+          <button type="button" data-document-scope="review"><strong id="documentReview">—</strong><span>Needs review</span></button>
+          <button type="button" data-document-scope="approved"><strong id="documentApproved">—</strong><span>Recorded / approved</span></button>
+          <button type="button" data-document-scope="expiring"><strong id="documentExpiring">—</strong><span>Expiring soon</span></button>
+        </div>
+        <div class="document-toolbar">
+          <label class="search-control document-search"><span aria-hidden="true">⌕</span><input id="documentSearch" type="search" placeholder="Search document, client, deal, case, invoice…" autocomplete="off"></label>
+          <label class="document-type-filter"><span>Type</span><select id="documentType"><option value="">All types</option></select></label>
+          <div class="view-switcher" role="group" aria-label="Document view"><button id="documentGrid" class="is-active" type="button">Grid</button><button id="documentList" type="button">List</button></div>
+          <span class="safe-mode" id="documentOcrStatus">Provider references hidden</span>
+        </div>
+        <div class="document-browser">
+          <div class="document-results" id="documentResults" aria-live="polite"></div>
+          <aside class="document-inspector" id="documentInspector" aria-label="Selected document details"></aside>
+        </div>
+      </section>
+
+      <section class="mobile-field-sales" id="mobileFieldSales" aria-labelledby="mobileViewTitle">
+        <header class="mobile-view-head">
+          <div><p class="eyebrow" id="mobileViewEyebrow">Your field day</p><h1 id="mobileViewTitle">Today</h1></div>
+          <button class="mobile-refresh" id="mobileRefresh" type="button" aria-label="Refresh field-sales workspace">↻</button>
+        </header>
+        <div class="mobile-conflict" id="mobileConflict" role="alert" hidden></div>
+        <div class="mobile-view-content" id="mobileViewContent" aria-live="polite" aria-busy="true"></div>
+      </section>
+
+      <nav class="mobile-tabbar" aria-label="Field sales views">
+        <button class="is-active" type="button" data-mobile-view="today" aria-current="page"><span aria-hidden="true">●</span><b>Today</b></button>
+        <button type="button" data-mobile-view="clients"><span aria-hidden="true">◎</span><b>Clients</b></button>
+        <button type="button" data-mobile-view="route"><span aria-hidden="true">↗</span><b>Route</b></button>
+        <button type="button" data-mobile-view="capture"><span aria-hidden="true">＋</span><b>Capture</b></button>
+        <button type="button" data-mobile-view="approvals"><span aria-hidden="true">◇</span><b>Approvals</b></button>
+        <button type="button" data-mobile-view="documents"><span aria-hidden="true">▤</span><b>Docs</b></button>
+        <button type="button" data-mobile-view="waiting"><span aria-hidden="true">◷</span><b>Waiting</b></button>
+        <button type="button" data-mobile-view="search"><span aria-hidden="true">⌕</span><b>Search</b></button>
+      </nav>
+    </main>
+  </div>
+
+  <section class="document-review-overlay" id="documentReviewOverlay" role="dialog" aria-modal="true" aria-labelledby="documentReviewTitle" aria-hidden="true" hidden>
+    <button class="document-review-backdrop" type="button" data-close-document-review aria-label="Close document review"></button>
+    <div class="document-review-shell">
+      <header class="document-review-head">
+        <div><p class="eyebrow" id="documentReviewKicker">Evidence review</p><h2 id="documentReviewTitle">Document</h2><p id="documentReviewSubtitle"></p></div>
+        <button class="icon-button" type="button" data-close-document-review aria-label="Close document review">×</button>
+      </header>
+      <div class="document-review-body" id="documentReviewBody"></div>
+    </div>
+  </section>
+
+  <div class="loading-screen" id="loadingScreen" role="status" aria-live="polite"><div class="loading-mark"></div><p>Opening the operations desk…</p></div>
+  <div class="error-banner" id="errorBanner" hidden><strong>Board unavailable</strong><span id="errorMessage"></span><button id="retryButton" type="button">Retry</button></div>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <aside class="detail-drawer" id="detailDrawer" aria-label="Task details" aria-hidden="true" inert>
+    <div class="drawer-head">
+      <div><p id="drawerId" class="eyebrow"></p><h2 id="drawerTitle"></h2><p id="drawerSubtitle"></p></div>
+      <div class="drawer-head-actions"><button id="editTask" class="quiet-button" type="button">Edit</button><button id="closeDrawer" class="icon-button" type="button" aria-label="Close details">×</button></div>
+    </div>
+    <div class="drawer-tabs" role="tablist"><button class="is-active" data-tab="overview" type="button">Case overview</button><button data-tab="activity" type="button">Activity</button><button data-tab="email" type="button">Source email</button><button data-tab="beads" type="button">Beads</button></div>
+    <div class="drawer-body" id="drawerBody"></div>
+    <div class="drawer-foot">
+      <a id="openOutlook" class="quiet-button" target="_blank" rel="noreferrer">Open in Outlook</a>
+      <label class="move-control"><span>Move to</span><select id="moveSelect"><option value="triage">Triage</option><option value="today">Action today</option><option value="in_progress">In progress</option><option value="waiting">Waiting</option><option value="done">Done</option></select></label>
+    </div>
+  </aside>
+
+  <aside class="edit-drawer" id="editDrawer" aria-label="Edit task" aria-hidden="true" inert>
+    <div class="drawer-head"><div><p class="eyebrow">Beads task</p><h2>Edit task</h2></div><button id="closeEdit" class="icon-button" type="button" aria-label="Close editor">×</button></div>
+    <form id="editForm" class="edit-form">
+      <label><span>Title</span><input id="editTitle" name="title" required maxlength="240"></label>
+      <div class="form-grid"><label><span>Priority</span><select id="editPriority" name="priority"><option value="0">P0 · Urgent</option><option value="1">P1 · High</option><option value="2">P2 · Normal</option><option value="3">P3 · Low</option><option value="4">P4 · Backlog</option></select></label><label><span>Due date</span><input id="editDue" name="due_at" type="datetime-local"></label></div>
+      <label><span>Assignee</span><input id="editAssignee" name="assignee" placeholder="Unassigned"></label>
+      <div class="edit-context"><span>Safe scope</span><p>This updates the Beads task only. It cannot send, move, archive, or delete Outlook mail.</p></div>
+      <div class="form-actions"><button id="cancelEdit" class="quiet-button" type="button">Cancel</button><button class="primary-button" type="submit">Save changes</button></div>
+    </form>
+  </aside>
+
+  <div class="toast-region" id="toastRegion" aria-live="polite"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

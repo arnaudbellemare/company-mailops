@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+@dataclass(frozen=True)
+class ToolRoute:
+    method: str
+    path: str
+    mode: str
+
+
+TOOL_ROUTES: Dict[str, ToolRoute] = {
+    "pipedrive_list_persons": ToolRoute("GET", "/api/v2/persons", "list"),
+    "pipedrive_get_person": ToolRoute("GET", "/api/v2/persons/{id}", "item"),
+    "pipedrive_search_persons": ToolRoute("GET", "/api/v2/persons/search", "list"),
+    "pipedrive_create_person": ToolRoute("POST", "/api/v2/persons", "body"),
+    "pipedrive_update_person": ToolRoute("PATCH", "/api/v2/persons/{id}", "body"),
+    "pipedrive_list_organizations": ToolRoute("GET", "/api/v2/organizations", "list"),
+    "pipedrive_get_organization": ToolRoute("GET", "/api/v2/organizations/{id}", "item"),
+    "pipedrive_search_organizations": ToolRoute("GET", "/api/v2/organizations/search", "list"),
+    "pipedrive_create_organization": ToolRoute("POST", "/api/v2/organizations", "body"),
+    "pipedrive_update_organization": ToolRoute("PATCH", "/api/v2/organizations/{id}", "body"),
+    "pipedrive_list_leads": ToolRoute("GET", "/v1/leads", "list"),
+    "pipedrive_get_lead": ToolRoute("GET", "/v1/leads/{id}", "item"),
+    "pipedrive_create_lead": ToolRoute("POST", "/v1/leads", "body"),
+    "pipedrive_update_lead": ToolRoute("PATCH", "/v1/leads/{id}", "body"),
+    "pipedrive_list_deals": ToolRoute("GET", "/api/v2/deals", "list"),
+    "pipedrive_get_deal": ToolRoute("GET", "/api/v2/deals/{id}", "item"),
+    "pipedrive_search_deals": ToolRoute("GET", "/api/v2/deals/search", "list"),
+    "pipedrive_create_deal": ToolRoute("POST", "/api/v2/deals", "body"),
+    "pipedrive_update_deal": ToolRoute("PATCH", "/api/v2/deals/{id}", "body"),
+    "pipedrive_list_pipelines": ToolRoute("GET", "/v1/pipelines", "list"),
+    "pipedrive_get_pipeline": ToolRoute("GET", "/v1/pipelines/{id}", "item"),
+    "pipedrive_list_stages": ToolRoute("GET", "/api/v2/stages", "list"),
+    "pipedrive_get_stage": ToolRoute("GET", "/api/v2/stages/{id}", "item"),
+    "pipedrive_list_activities": ToolRoute("GET", "/api/v2/activities", "list"),
+    "pipedrive_get_activity": ToolRoute("GET", "/api/v2/activities/{id}", "item"),
+    "pipedrive_create_activity": ToolRoute("POST", "/api/v2/activities", "body"),
+    "pipedrive_update_activity": ToolRoute("PATCH", "/api/v2/activities/{id}", "body"),
+    "pipedrive_list_products": ToolRoute("GET", "/api/v2/products", "list"),
+    "pipedrive_get_product": ToolRoute("GET", "/api/v2/products/{id}", "item"),
+    "pipedrive_search_products": ToolRoute("GET", "/api/v2/products/search", "list"),
+    "pipedrive_create_product": ToolRoute("POST", "/api/v2/products", "body"),
+    "pipedrive_update_product": ToolRoute("PATCH", "/api/v2/products/{id}", "body"),
+    "pipedrive_list_notes": ToolRoute("GET", "/v1/notes", "list"),
+    "pipedrive_get_note": ToolRoute("GET", "/v1/notes/{id}", "item"),
+    "pipedrive_create_note": ToolRoute("POST", "/v1/notes", "body"),
+    "pipedrive_update_note": ToolRoute("PUT", "/v1/notes/{id}", "body"),
+    "pipedrive_list_files": ToolRoute("GET", "/v1/files", "list"),
+    "pipedrive_get_file": ToolRoute("GET", "/v1/files/{id}", "item"),
+    "pipedrive_download_file": ToolRoute("GET", "/v1/files/{id}/download", "download"),
+    "pipedrive_upload_file": ToolRoute("POST", "/v1/files", "upload"),
+    "pipedrive_list_webhooks": ToolRoute("GET", "/v1/webhooks", "list"),
+    "pipedrive_create_webhook": ToolRoute("POST", "/v1/webhooks", "body"),
+    "pipedrive_delete_webhook": ToolRoute("DELETE", "/v1/webhooks/{id}", "item"),
+}
+
+
+def public_arguments(value: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: item for key, item in value.items() if key not in {"operation_id", "id", "destination_path", "file_path"}}
+
+
+class PipedriveClient:
+    def __init__(self, access_token: str, base_url: str, timeout: float = 20.0) -> None:
+        if not access_token:
+            raise ValueError("PIPEDRIVE_ACCESS_TOKEN is required")
+        parsed = urllib.parse.urlparse(base_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("Pipedrive base URL must be HTTP(S)")
+        if parsed.scheme != "https" and parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("Non-loopback Pipedrive endpoints require HTTPS")
+        self.access_token = access_token
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def call(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        route = TOOL_ROUTES.get(tool_name)
+        if not route:
+            raise ValueError("Unknown Pipedrive tool")
+        item_id = str(arguments.get("id") or "")
+        if "{id}" in route.path and not item_id:
+            raise ValueError("id is required")
+        path = route.path.replace("{id}", urllib.parse.quote(item_id, safe=""))
+        if route.mode == "download":
+            return self._download(path, str(arguments.get("destination_path") or ""))
+        if route.mode == "upload":
+            return self._upload(path, arguments)
+        payload = public_arguments(arguments)
+        if route.method == "GET":
+            query = urllib.parse.urlencode(payload, doseq=True)
+            path = path + ("?" + query if query else "")
+            return self._request(route.method, path, None)
+        return self._request(route.method, path, payload or None)
+
+    def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        request = urllib.request.Request(
+            self.base_url + path, data=body, method=method,
+            headers={
+                "Authorization": "Bearer " + self.access_token,
+                "Accept": "application/json",
+                **({"Content-Type": "application/json"} if body is not None else {}),
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                raw = response.read()
+                return json.loads(raw.decode("utf-8")) if raw else {"success": True}
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(2000).decode("utf-8", errors="replace")
+            raise RuntimeError("Pipedrive request failed ({}): {}".format(exc.code, detail))
+
+    def _download(self, path: str, destination_path: str) -> Dict[str, Any]:
+        destination = Path(destination_path).expanduser()
+        if not destination_path or not destination.parent.is_dir():
+            raise ValueError("destination_path must use an existing directory")
+        request = urllib.request.Request(
+            self.base_url + path, method="GET",
+            headers={"Authorization": "Bearer " + self.access_token},
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            payload = response.read()
+        destination.write_bytes(payload)
+        return {"success": True, "destination_path": str(destination), "bytes": len(payload)}
+
+    def _upload(self, path: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        source = Path(str(arguments.get("file_path") or "")).expanduser()
+        if not source.is_file():
+            raise ValueError("file_path must identify an existing file")
+        boundary = "mailops-{}".format(uuid.uuid4().hex)
+        chunks: List[bytes] = []
+        for key, value in public_arguments(arguments).items():
+            chunks.extend([
+                ("--{}\r\n".format(boundary)).encode(),
+                ('Content-Disposition: form-data; name="{}"\r\n\r\n'.format(key)).encode(),
+                str(value).encode(), b"\r\n",
+            ])
+        content_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
+        chunks.extend([
+            ("--{}\r\n".format(boundary)).encode(),
+            ('Content-Disposition: form-data; name="file"; filename="{}"\r\n'.format(source.name)).encode(),
+            ("Content-Type: {}\r\n\r\n".format(content_type)).encode(), source.read_bytes(), b"\r\n",
+            ("--{}--\r\n".format(boundary)).encode(),
+        ])
+        request = urllib.request.Request(
+            self.base_url + path, data=b"".join(chunks), method="POST",
+            headers={
+                "Authorization": "Bearer " + self.access_token,
+                "Accept": "application/json",
+                "Content-Type": "multipart/form-data; boundary=" + boundary,
+            },
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+
+class PipedriveMCPServer:
+    def __init__(self, client: PipedriveClient) -> None:
+        self.client = client
+
+    @staticmethod
+    def tools() -> List[Dict[str, Any]]:
+        result = []
+        for name, route in sorted(TOOL_ROUTES.items()):
+            properties: Dict[str, Any] = {"operation_id": {"type": "string"}}
+            required: List[str] = []
+            if "{id}" in route.path:
+                properties["id"] = {"type": ["string", "integer"]}
+                required.append("id")
+            if route.mode == "download":
+                properties["destination_path"] = {"type": "string"}
+                required.append("destination_path")
+            if route.mode == "upload":
+                properties["file_path"] = {"type": "string"}
+                required.append("file_path")
+            result.append({
+                "name": name,
+                "description": "Pipedrive {} {} through the approval-aware MailOps adapter.".format(route.method, route.path),
+                "inputSchema": {
+                    "type": "object", "properties": properties, "required": required,
+                    "additionalProperties": True,
+                },
+            })
+        return result
+
+    def dispatch(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        request_id = request.get("id")
+        if request_id is None:
+            return None
+        try:
+            method = request.get("method")
+            if method == "initialize":
+                result = {
+                    "protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "mailops-pipedrive", "version": "1.0.0"},
+                }
+            elif method == "tools/list":
+                result = {"tools": self.tools()}
+            elif method == "tools/call":
+                params = request.get("params") or {}
+                value = self.client.call(str(params.get("name") or ""), dict(params.get("arguments") or {}))
+                result = {
+                    "content": [{"type": "text", "text": json.dumps(value, sort_keys=True)}],
+                    "structuredContent": value,
+                }
+            else:
+                raise ValueError("Unsupported MCP method")
+            return {"jsonrpc": "2.0", "id": request_id, "result": result}
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0", "id": request_id,
+                "error": {"code": -32000, "message": str(exc)},
+            }
+
+
+def parser() -> argparse.ArgumentParser:
+    value = argparse.ArgumentParser(description="Pipedrive MCP adapter for Company MailOps")
+    value.add_argument("--base-url", default=os.environ.get("PIPEDRIVE_BASE_URL", "https://api.pipedrive.com"))
+    value.add_argument("--timeout", type=float, default=20.0)
+    return value
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parser().parse_args(argv)
+    server = PipedriveMCPServer(PipedriveClient(
+        os.environ.get("PIPEDRIVE_ACCESS_TOKEN", ""), args.base_url, args.timeout,
+    ))
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        response = server.dispatch(request)
+        if response is not None:
+            sys.stdout.write(json.dumps(response, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
