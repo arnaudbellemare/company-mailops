@@ -1,5 +1,12 @@
 # MailOps Fresh-Eyes Review — 2026-07-19
 
+> **STATUS UPDATE (same day):** All findings below have been fixed on branch
+> `fix/review-findings` (commits `b9f4df1` wave 1, `5e8cf1a` wave 2, plus the outbound
+> relation-ID translation follow-up). Full test suite (142 tests) passing after each wave.
+> One deliberate deferral: `sales.py` `ENTITY_TABLES["stage"]` generic lookup remains
+> keyed by stage_id alone (read-only usage; composite-key scoping was applied where it
+> mattered, in sales_sync's record/update/lookup paths).
+
 Full-codebase review of `velora_mailops` (37 Python modules + web UI), performed by 8 parallel
 deep-review agents with orchestrator spot-verification. Target runtime: Python 3.9.
 Every finding below was verified against source; several were reproduced empirically on 3.9.6.

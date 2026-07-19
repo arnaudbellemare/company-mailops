@@ -543,11 +543,32 @@ class SalesSyncService:
     def _provider_payload(self, provider_id: str, entity_type: str, record: Dict[str, Any]) -> Dict[str, Any]:
         manifest = self.connector.adapters.manifest(provider_id)
         mappings = manifest.resources[entity_type].get("field_mappings", {})
-        return {
+        payload = {
             provider: record[canonical]
             for canonical, provider in mappings.items()
             if canonical in record and canonical != ENTITY_TABLES[entity_type][1] and record[canonical] is not None
         }
+        relations = {name: relation for name, relation in RELATION_FIELDS.get(entity_type, ())}
+        for canonical, provider in mappings.items():
+            relation = relations.get(canonical)
+            if relation and payload.get(provider):
+                payload[provider] = self._relation_external_id(provider_id, relation, payload[provider])
+        return payload
+
+    def _relation_external_id(self, provider_id: str, relation: str, value: Any) -> str:
+        local_id = str(value)
+        rows = self.state.rows(
+            """SELECT external_id FROM sales_external_refs WHERE company_id=? AND provider_id=?
+            AND entity_type=? AND local_id=?""",
+            (self.company_id, provider_id, relation, local_id),
+        )
+        if rows:
+            return str(rows[0]["external_id"])
+        raise ValueError(
+            "Local {} {} has no external mapping for provider {}; sync it first".format(
+                relation, local_id, provider_id,
+            )
+        )
 
     def _resolve_identity(
         self, provider_id: str, entity_type: str, external_id: str, record: Dict[str, Any],
