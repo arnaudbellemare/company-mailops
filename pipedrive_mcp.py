@@ -5,6 +5,7 @@ import json
 import mimetypes
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -70,6 +71,30 @@ TOOL_ROUTES: Dict[str, ToolRoute] = {
 
 def public_arguments(value: Dict[str, Any]) -> Dict[str, Any]:
     return {key: item for key, item in value.items() if key not in {"operation_id", "id", "destination_path", "file_path"}}
+
+
+def query_value(value: Any) -> Any:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value
+
+
+def query_arguments(payload: Dict[str, Any]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, value in payload.items():
+        if value is None:
+            continue
+        if isinstance(value, list):
+            value = [query_value(item) for item in value if item is not None]
+        else:
+            value = query_value(value)
+        result[key] = value
+    return result
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any) -> None:
+        return None
 
 
 class PipedriveClient:

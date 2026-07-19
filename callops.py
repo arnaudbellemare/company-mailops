@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -264,12 +265,6 @@ class CallOpsService:
                 "call_id": call_id, "approval_id": approval[0]["approval_id"] if approval else "",
                 "arguments": exact, "reused": True, "network_connected": False,
             }
-        approval_id = self.supervisor.request_approval(
-            "operations-manager", "call.session.start", exact,
-            list(arguments.get("evidence") or []),
-            str(arguments.get("reason") or "Start or answer a reviewed company call."),
-            "critical" if direction == "outbound" or recording else "high",
-        )
         timestamp = now_iso()
         with self.state.connect() as connection:
             connection.execute(
@@ -296,6 +291,12 @@ class CallOpsService:
                     created_at,updated_at) VALUES(?,?,?,?, 'phone',?,?,?)""",
                     (self.company_id, call_id, participant_id, role, channel, timestamp, timestamp),
                 )
+        approval_id = self.supervisor.request_approval(
+            "operations-manager", "call.session.start", exact,
+            list(arguments.get("evidence") or []),
+            str(arguments.get("reason") or "Start or answer a reviewed company call."),
+            "critical" if direction == "outbound" or recording else "high",
+        )
         return {
             "status": "pending", "call_id": call_id, "approval_id": approval_id,
             "arguments": exact, "approval_required": True, "network_connected": False,
@@ -311,11 +312,15 @@ class CallOpsService:
         if not rows:
             raise ValueError("Approved call session is missing")
         with self.state.connect() as connection:
-            connection.execute(
+            updated = connection.execute(
                 """UPDATE call_sessions SET status='media_ready',revision=revision+1,updated_at=?
                 WHERE company_id=? AND call_id=? AND status IN ('proposed','approved')""",
                 (now_iso(), self.company_id, call_id),
-            )
+            ).rowcount
+        if not updated:
+            current = self._session(call_id)
+            if current["status"] not in {"media_ready", "ringing", "active", "completed"}:
+                raise ValueError("Call session is {} and cannot become media_ready".format(current["status"]))
         result = {
             "status": "media_ready", "call_id": call_id, "approval_id": approval_id,
             "voice_runtime": "voice-commander", "cleanup_model": "commander-1",
@@ -340,9 +345,10 @@ class CallOpsService:
             if len(replay) != len(segments):
                 raise ValueError("Transcript ingestion id is already bound to different segments")
             for stored, incoming in zip(replay, segments):
+                incoming_role = str(incoming.get("speaker_role") or "unknown").lower()
                 comparable = {
-                    "speaker_label": redact(str(incoming.get("speaker_label") or incoming.get("speaker_role") or "unknown"))[:120],
-                    "speaker_role": str(incoming.get("speaker_role") or "unknown").lower(),
+                    "speaker_label": redact(str(incoming.get("speaker_label") or incoming_role))[:120],
+                    "speaker_role": incoming_role,
                     "start_ms": max(0, int(incoming.get("start_ms") or 0)),
                     "end_ms": max(max(0, int(incoming.get("start_ms") or 0)), int(incoming.get("end_ms") or incoming.get("start_ms") or 0)),
                     "raw_text": redact(str(incoming.get("raw_text") or incoming.get("text") or "").strip())[:10000],
@@ -364,42 +370,45 @@ class CallOpsService:
         next_sequence = int(current["sequence_number"]) + 1
         timestamp = now_iso()
         created: List[str] = []
-        with self.state.connect() as connection:
-            for offset, raw in enumerate(segments):
-                role = str(raw.get("speaker_role") or "unknown").lower()
-                if role not in SPEAKER_ROLES:
-                    raise ValueError("Unknown transcript speaker role")
-                raw_text = str(raw.get("raw_text") or raw.get("text") or "").strip()
-                cleaned = str(raw.get("cleaned_text") or raw_text).strip()
-                if not raw_text or not cleaned:
-                    raise ValueError("Transcript segment text is required")
-                start_ms = max(0, int(raw.get("start_ms") or 0))
-                end_ms = max(start_ms, int(raw.get("end_ms") or start_ms))
-                sequence = next_sequence + offset
-                segment_id = str(raw.get("segment_id") or "segment-{}".format(
-                    hashlib.sha256("{}:{}:{}".format(call_id, revision, sequence).encode("utf-8")).hexdigest()[:24]
-                ))
+        try:
+            with self.state.connect() as connection:
+                for offset, raw in enumerate(segments):
+                    role = str(raw.get("speaker_role") or "unknown").lower()
+                    if role not in SPEAKER_ROLES:
+                        raise ValueError("Unknown transcript speaker role")
+                    raw_text = str(raw.get("raw_text") or raw.get("text") or "").strip()
+                    cleaned = str(raw.get("cleaned_text") or raw_text).strip()
+                    if not raw_text or not cleaned:
+                        raise ValueError("Transcript segment text is required")
+                    start_ms = max(0, int(raw.get("start_ms") or 0))
+                    end_ms = max(start_ms, int(raw.get("end_ms") or start_ms))
+                    sequence = next_sequence + offset
+                    segment_id = str(raw.get("segment_id") or "segment-{}".format(
+                        hashlib.sha256("{}:{}:{}".format(call_id, revision, sequence).encode("utf-8")).hexdigest()[:24]
+                    ))
+                    connection.execute(
+                        """INSERT INTO call_transcript_segments(
+                        company_id,call_id,segment_id,ingestion_id,sequence_number,transcript_revision,
+                        speaker_label,speaker_role,start_ms,end_ms,raw_text,cleaned_text,
+                        language,confidence,is_final,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            self.company_id, call_id, segment_id, ingestion_id, sequence, revision,
+                            redact(str(raw.get("speaker_label") or role))[:120], role, start_ms, end_ms,
+                            redact(raw_text)[:10000], redact(cleaned)[:10000],
+                            str(raw.get("language") or session["language"] or "")[:20],
+                            min(1.0, max(0.0, float(raw.get("confidence", 1.0)))),
+                            int(bool(raw.get("is_final", True))), timestamp,
+                        ),
+                    )
+                    created.append(segment_id)
                 connection.execute(
-                    """INSERT INTO call_transcript_segments(
-                    company_id,call_id,segment_id,ingestion_id,sequence_number,transcript_revision,
-                    speaker_label,speaker_role,start_ms,end_ms,raw_text,cleaned_text,
-                    language,confidence,is_final,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        self.company_id, call_id, segment_id, ingestion_id, sequence, revision,
-                        redact(str(raw.get("speaker_label") or role))[:120], role, start_ms, end_ms,
-                        redact(raw_text)[:10000], redact(cleaned)[:10000],
-                        str(raw.get("language") or session["language"] or "")[:20],
-                        min(1.0, max(0.0, float(raw.get("confidence", 1.0)))),
-                        int(bool(raw.get("is_final", True))), timestamp,
-                    ),
+                    """UPDATE call_sessions SET revision=revision+1,status=CASE
+                    WHEN status='media_ready' THEN 'active' ELSE status END,
+                    started_at=COALESCE(started_at,?),updated_at=? WHERE company_id=? AND call_id=?""",
+                    (timestamp, timestamp, self.company_id, call_id),
                 )
-                created.append(segment_id)
-            connection.execute(
-                """UPDATE call_sessions SET revision=revision+1,status=CASE
-                WHEN status='media_ready' THEN 'active' ELSE status END,
-                started_at=COALESCE(started_at,?),updated_at=? WHERE company_id=? AND call_id=?""",
-                (timestamp, timestamp, self.company_id, call_id),
-            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("Concurrent transcript append detected; retry") from exc
         self.state.record_audit(
             "call.transcript.append", "call", call_id, {},
             {"transcript_revision": revision, "segments": len(created), "cleanup_model": "commander-1"},
@@ -421,10 +430,16 @@ class CallOpsService:
             raise ValueError("Consent evidence segment is not part of this call")
         event_id = "consent-{}".format(uuid.uuid4().hex)
         recording_state = session["recording_state"]
+        stored_recordings = 0
         if status == "granted" and recording_state == "requested":
             recording_state = "consented"
         elif status in {"denied", "revoked"}:
             recording_state = "off"
+            stored_recordings = int(self.state.rows(
+                """SELECT COUNT(*) AS total FROM call_recordings
+                WHERE company_id=? AND call_id=? AND deleted_at IS NULL""",
+                (self.company_id, call_id),
+            )[0]["total"])
         with self.state.connect() as connection:
             connection.execute(
                 """INSERT INTO call_consent_events(
@@ -437,7 +452,13 @@ class CallOpsService:
                 WHERE company_id=? AND call_id=?""",
                 (status, recording_state, now_iso(), self.company_id, call_id),
             )
-        return {"call_id": call_id, "consent_status": status, "recording_state": recording_state, "event_id": event_id}
+        if stored_recordings:
+            self.state.record_audit(
+                "call.consent.recordings_retained", "call", call_id, {},
+                {"consent_status": status, "stored_recordings": stored_recordings, "requires_review": True},
+                actor="voice-commander", company_id=self.company_id,
+            )
+        return {"call_id": call_id, "consent_status": status, "recording_state": recording_state, "event_id": event_id, "stored_recordings": stored_recordings}
 
     def ingest_recording(self, call_id: str, content: bytes, reported_type: str, duration_ms: int = 0) -> Dict[str, Any]:
         session = self._session(call_id)
@@ -467,21 +488,37 @@ class CallOpsService:
         with path.open("xb") as handle:
             handle.write(content)
         os.chmod(str(path), 0o600)
-        with self.state.connect() as connection:
-            connection.execute(
-                """INSERT INTO call_recordings(
-                company_id,recording_id,call_id,storage_key,content_sha256,content_type,
-                size_bytes,duration_ms,status,retention_until,created_at)
-                VALUES(?,?,?,?,?,?,?,?, 'stored',?,?)""",
-                (
-                    self.company_id, recording_id, call_id, storage_key, digest,
-                    verified_type, len(content), max(0, int(duration_ms)), retention_until, now_iso(),
-                ),
-            )
-            connection.execute(
-                """UPDATE call_sessions SET recording_state='stored',revision=revision+1,updated_at=?
-                WHERE company_id=? AND call_id=?""", (now_iso(), self.company_id, call_id),
-            )
+        try:
+            with self.state.connect() as connection:
+                connection.execute(
+                    """INSERT INTO call_recordings(
+                    company_id,recording_id,call_id,storage_key,content_sha256,content_type,
+                    size_bytes,duration_ms,status,retention_until,created_at)
+                    VALUES(?,?,?,?,?,?,?,?, 'stored',?,?)""",
+                    (
+                        self.company_id, recording_id, call_id, storage_key, digest,
+                        verified_type, len(content), max(0, int(duration_ms)), retention_until, now_iso(),
+                    ),
+                )
+                connection.execute(
+                    """UPDATE call_sessions SET recording_state='stored',revision=revision+1,updated_at=?
+                    WHERE company_id=? AND call_id=?""", (now_iso(), self.company_id, call_id),
+                )
+        except Exception as exc:
+            try:
+                os.unlink(str(path))
+            except OSError:
+                pass
+            if isinstance(exc, sqlite3.IntegrityError):
+                duplicate = self.state.rows(
+                    """SELECT recording_id,content_type,size_bytes,duration_ms,retention_until,status
+                    FROM call_recordings WHERE company_id=? AND call_id=? AND content_sha256=?""",
+                    (self.company_id, call_id, digest),
+                )
+                if duplicate:
+                    return {"call_id": call_id, **duplicate[0], "reused": True, "local_only": True}
+                raise ValueError("Call recording was already ingested") from exc
+            raise
         self.state.record_audit(
             "call.recording.ingest", "call_recording", recording_id, {},
             {"call_id": call_id, "content_type": verified_type, "size_bytes": len(content), "retention_until": retention_until},
@@ -503,11 +540,36 @@ class CallOpsService:
             raise ValueError("Call is not active")
         timestamp = now_iso()
         with self.state.connect() as connection:
-            connection.execute(
+            updated = connection.execute(
                 """UPDATE call_sessions SET status='completed',revision=revision+1,ended_at=?,updated_at=?
                 WHERE company_id=? AND call_id=? AND revision=?""",
                 (timestamp, timestamp, self.company_id, call_id, int(expected_revision)),
-            )
+            ).rowcount
+        if not updated:
+            current = self._session(call_id)
+            raise ValueError("Call completion failed; session is now {} at revision {}".format(current["status"], current["revision"]))
+        return self.context(call_id)
+
+    def cancel_session(self, call_id: str, reason: str = "", failure: bool = False) -> Dict[str, Any]:
+        session = self._session(call_id)
+        if session["status"] not in {"proposed", "approved", "media_ready", "ringing", "active"}:
+            raise ValueError("Call session is {} and cannot be cancelled".format(session["status"]))
+        status = "failed" if failure else "cancelled"
+        timestamp = now_iso()
+        with self.state.connect() as connection:
+            updated = connection.execute(
+                """UPDATE call_sessions SET status=?,revision=revision+1,ended_at=COALESCE(ended_at,?),updated_at=?
+                WHERE company_id=? AND call_id=? AND status IN ('proposed','approved','media_ready','ringing','active')""",
+                (status, timestamp, timestamp, self.company_id, call_id),
+            ).rowcount
+        if not updated:
+            current = self._session(call_id)
+            raise ValueError("Call session is {} and cannot be cancelled".format(current["status"]))
+        self.state.record_audit(
+            "call.session.cancel", "call", call_id, {"status": session["status"]},
+            {"status": status, "reason": redact(str(reason or ""))[:500]},
+            actor="voice-commander", company_id=self.company_id,
+        )
         return self.context(call_id)
 
     def resolve_identities(self, call_id: str) -> Dict[str, Any]:
@@ -542,14 +604,15 @@ class CallOpsService:
                         (self.company_id, normalized),
                     ):
                         candidates.append({"person_id": row["person_id"], "display_name": row["display_name"], "confidence": 1.0, "evidence": "exact_{}_channel".format(row["channel_type"])})
-            for email in transcript_emails:
-                for row in self.state.rows(
-                    """SELECT c.person_id,p.display_name FROM sales_person_channels c JOIN sales_people p
-                      ON p.company_id=c.company_id AND p.person_id=c.person_id
-                    WHERE c.company_id=? AND c.channel_type='email' AND c.normalized_value=?""",
-                    (self.company_id, email.lower()),
-                ):
-                    candidates.append({"person_id": row["person_id"], "display_name": row["display_name"], "confidence": 0.95, "evidence": "email_spoken_in_call"})
+            if str(participant["role"]) in {"customer", "prospect"}:
+                for email in transcript_emails:
+                    for row in self.state.rows(
+                        """SELECT c.person_id,p.display_name FROM sales_person_channels c JOIN sales_people p
+                          ON p.company_id=c.company_id AND p.person_id=c.person_id
+                        WHERE c.company_id=? AND c.channel_type='email' AND c.normalized_value=? AND p.deleted_at IS NULL""",
+                        (self.company_id, email.lower()),
+                    ):
+                        candidates.append({"person_id": row["person_id"], "display_name": row["display_name"], "confidence": 0.95, "evidence": "email_spoken_in_call"})
             unique = {item["person_id"]: item for item in sorted(candidates, key=lambda item: item["confidence"])}
             ranked = sorted(unique.values(), key=lambda item: (-item["confidence"], item["display_name"]))
             if len(ranked) == 1 and ranked[0]["confidence"] >= 0.95:
@@ -587,6 +650,18 @@ class CallOpsService:
         evidence_ids = [str(value) for value in arguments.get("evidence_segment_ids") or []]
         if not all(isinstance(item, Mapping) for item in tasks + crm_operations):
             raise ValueError("Call tasks and CRM operations must be object lists")
+        for task in tasks:
+            try:
+                self._due_at(str(task.get("due_at") or ""))
+            except ValueError as exc:
+                raise ValueError("Call task due_at must be an ISO 8601 timestamp") from exc
+            try:
+                int(task.get("priority", 2))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Call task priority must be an integer") from exc
+            labels = task.get("labels") or []
+            if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
+                raise ValueError("Call task labels must be a list of strings")
         available_ids = {
             row["segment_id"] for row in self.state.rows(
                 """SELECT segment_id FROM call_transcript_segments
@@ -598,7 +673,10 @@ class CallOpsService:
         for operation in crm_operations:
             if operation.get("operation") != "activity.create":
                 raise ValueError("CallOps currently supports reviewed CRM activity.create outcomes")
-            SalesActivityInput(**dict(operation.get("input") or {}))
+            try:
+                SalesActivityInput(**dict(operation.get("input") or {}))
+            except TypeError as exc:
+                raise ValueError("Invalid CRM activity input: {}".format(exc)) from exc
         exact = {
             "operation_id": operation_id, "call_id": call_id,
             "call_revision": expected_call_revision, "transcript_revision": expected_transcript,
@@ -672,11 +750,18 @@ class CallOpsService:
             else:
                 bead_results.append({"bead_id": "", "status": "beads_store_not_configured", "dedupe_key": candidate.dedupe_key})
         activities: List[Dict[str, Any]] = []
-        for operation in exact["crm_operations"]:
+        for op_index, operation in enumerate(exact["crm_operations"]):
             value = dict(operation["input"])
+            if not value.get("activity_id"):
+                value["activity_id"] = "call-activity-{}".format(
+                    hashlib.sha256("{}:{}".format(exact["operation_id"], op_index).encode("utf-8")).hexdigest()[:24]
+                )
             if bead_results and not value.get("bead_id"):
                 value["bead_id"] = bead_results[0]["bead_id"]
-            activities.append(self.sales.create_activity(SalesActivityInput(**value)))
+            try:
+                activities.append(self.sales.create_activity(SalesActivityInput(**value)))
+            except sqlite3.IntegrityError:
+                activities.append(self.sales.get("activity", value["activity_id"]))
         result = {
             "status": "executed", "proposal_id": proposal["proposal_id"], "approval_id": approval_id,
             "call_id": exact["call_id"], "beads": bead_results, "crm_activities": activities,

@@ -35,7 +35,7 @@ def detect_language(value: str) -> Language:
 def extract_invoice_number(value: str) -> str:
     patterns = [
         r"(?:facture|invoice)\s*(?:n[º°o.]*)?\s*#?\s*([0-9]{2,12})",
-        r"\bn(?:[º°]|o)?[.]?\s*#?\s*([0-9]{2,12})",
+        r"(?:facture|invoice)[^0-9]{0,40}\bn(?:[º°]|o)?[.]?\s*#?\s*([0-9]{2,12})",
     ]
     for pattern in patterns:
         match = re.search(pattern, fold(value), re.I)

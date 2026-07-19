@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -45,7 +47,8 @@ class VoiceCommanderBridge:
         self.state = state
         self.company_id = company_id
         self.endpoint = endpoint.rstrip("/")
-        if not self.endpoint.startswith(("http://127.0.0.1:", "http://localhost:")):
+        parts = urllib.parse.urlsplit(self.endpoint)
+        if parts.scheme != "http" or parts.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("Voice Commander endpoint must be loopback")
 
     def build(self, intent: str, utterance: str, arguments: Dict[str, Any]) -> VoiceProposal:
@@ -110,7 +113,7 @@ class VoiceCommanderBridge:
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 result = json.loads(response.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, socket.timeout, TimeoutError, json.JSONDecodeError) as exc:
             raise RuntimeError("Voice Commander proposal import failed: {}".format(exc)) from exc
         action = result.get("action") or {}
         action_id = str(action.get("id") or "")

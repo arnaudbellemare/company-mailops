@@ -1469,6 +1469,8 @@ class StateStore:
                     unique_stable_identity = True
                     break
             if unique_stable_identity:
+                connection.commit()
+                connection.execute("PRAGMA foreign_keys=OFF")
                 connection.executescript(
                     """
                     CREATE TABLE messages_v2 (
@@ -1501,8 +1503,12 @@ class StateStore:
                     FROM messages;
                     DROP TABLE messages;
                     ALTER TABLE messages_v2 RENAME TO messages;
+                    CREATE INDEX IF NOT EXISTS messages_attachment_source
+                    ON messages(has_attachments,source_folder,received_at);
                     """
                 )
+                connection.commit()
+                connection.execute("PRAGMA foreign_keys=ON")
             connection.executescript(
                 """
                 CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
@@ -1568,7 +1574,24 @@ class StateStore:
                         "Schema migration {} does not match the applied checksum".format(version)
                     )
                 continue
-            connection.executescript(sql)
+            if version == 4:
+                message_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(messages)").fetchall()
+                }
+                if "source_folder" not in message_columns:
+                    connection.execute(
+                        "ALTER TABLE messages ADD COLUMN source_folder TEXT NOT NULL DEFAULT 'inbox'"
+                    )
+                if "has_attachments" not in message_columns:
+                    connection.execute(
+                        "ALTER TABLE messages ADD COLUMN has_attachments INTEGER NOT NULL DEFAULT 0"
+                    )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS messages_attachment_source
+                    ON messages(has_attachments,source_folder,received_at)"""
+                )
+            else:
+                connection.executescript(sql)
             connection.execute(
                 "INSERT INTO schema_migrations(version,name,checksum,applied_at) VALUES(?,?,?,?)",
                 (version, name, checksum, now_iso()),
@@ -1793,27 +1816,19 @@ class StateStore:
         detail: str,
     ) -> Tuple[int, bool]:
         timestamp = now_iso()
-        created = False
         with self.connect() as connection:
-            existing = connection.execute(
-                "SELECT id,status FROM autopilot_alerts WHERE autopilot_id=? AND dedupe_key=?",
+            connection.execute(
+                """INSERT INTO autopilot_alerts(autopilot_id,case_key,dedupe_key,severity,title,detail,status,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,'open',?,?)
+                ON CONFLICT(autopilot_id,dedupe_key) DO UPDATE SET case_key=excluded.case_key,severity=excluded.severity,title=excluded.title,detail=excluded.detail,updated_at=excluded.updated_at""",
+                (autopilot_id, case_key, dedupe_key, severity, redact(title), redact(detail), timestamp, timestamp),
+            )
+            row = connection.execute(
+                "SELECT id,created_at FROM autopilot_alerts WHERE autopilot_id=? AND dedupe_key=?",
                 (autopilot_id, dedupe_key),
             ).fetchone()
-            if existing:
-                alert_id = int(existing["id"])
-                connection.execute(
-                    """UPDATE autopilot_alerts SET case_key=?,severity=?,title=?,detail=?,updated_at=?
-                    WHERE id=?""",
-                    (case_key, severity, redact(title), redact(detail), timestamp, alert_id),
-                )
-            else:
-                cursor = connection.execute(
-                    """INSERT INTO autopilot_alerts(autopilot_id,case_key,dedupe_key,severity,title,detail,status,created_at,updated_at)
-                    VALUES(?,?,?,?,?,?,'open',?,?)""",
-                    (autopilot_id, case_key, dedupe_key, severity, redact(title), redact(detail), timestamp, timestamp),
-                )
-                alert_id = int(cursor.lastrowid)
-                created = True
+            alert_id = int(row["id"])
+            created = row["created_at"] == timestamp
         if created and case_key:
             self.record_case_activity(
                 case_key, "autopilot.alert", title, detail, "MailOps Autopilot",

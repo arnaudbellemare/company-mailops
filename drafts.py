@@ -48,7 +48,8 @@ class DraftGenerator:
         template_id = template_for(classification)
         language = classification.language
         template = TEMPLATES[template_id][language]
-        name = message.sender.name.split()[0] if message.sender.name else ""
+        name_parts = (message.sender.name or "").split()
+        name = name_parts[0] if name_parts else ""
         values = {
             "name": name,
             "unit": classification.extracted.get("unit") or "[unité/unit]",

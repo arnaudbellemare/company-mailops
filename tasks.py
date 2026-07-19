@@ -20,10 +20,16 @@ SLA_HOURS: Dict[RequestType, int] = {
 
 def due_date(message: EmailMessage, classification: Classification) -> datetime:
     text = message.searchable_text
+    fallback = message.received_at + timedelta(hours=SLA_HOURS[classification.request_type])
     iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
     if iso:
-        return datetime.fromisoformat(iso.group(1)).replace(tzinfo=timezone.utc)
-    return message.received_at + timedelta(hours=SLA_HOURS[classification.request_type])
+        try:
+            parsed = datetime.fromisoformat(iso.group(1)).replace(tzinfo=timezone.utc)
+        except ValueError:
+            return fallback
+        if message.received_at.date() <= parsed.date() <= (message.received_at + timedelta(days=730)).date():
+            return parsed
+    return fallback
 
 
 def priority(classification: Classification) -> int:

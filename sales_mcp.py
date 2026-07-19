@@ -84,9 +84,16 @@ class SalesMCPServer:
         self.callops = CallOpsService(state, company_id, task_store, recording_root)
 
     def handle(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
+        if not isinstance(request, dict):
             raise MCPProtocolError(-32600, "Invalid JSON-RPC request")
         request_id = request.get("id")
+        if request.get("jsonrpc") != "2.0":
+            if request_id is None:
+                raise MCPProtocolError(-32600, "Invalid JSON-RPC request")
+            return {
+                "jsonrpc": "2.0", "id": request_id,
+                "error": {"code": -32600, "message": "Invalid JSON-RPC request"},
+            }
         method = request.get("method")
         if request_id is None:
             return None
@@ -249,7 +256,7 @@ class SalesMCPServer:
                 {
                     "call_id": self._string(), "status": self._string_enum(["disclosed", "granted", "denied", "revoked"]),
                     "method": self._string(), "evidence_segment_id": self._string(), "actor": self._string(),
-                }, ["call_id", "status", "method", "evidence_segment_id", "actor"], read=False,
+                }, ["call_id", "status", "method", "actor"], read=False,
             ),
             self._tool(
                 "call_recording_ingest", "Store a consented audio recording locally with bounded size, byte validation and retention.",
@@ -257,6 +264,13 @@ class SalesMCPServer:
                     "call_id": self._string(), "content_type": self._string(), "audio_base64": self._string(),
                     "duration_ms": {"type": "integer", "minimum": 0},
                 }, ["call_id", "content_type", "audio_base64"], read=False, idempotent=True,
+            ),
+            self._tool(
+                "call_session_cancel", "Cancel or fail a proposed, approved, prepared, ringing, or active call session.",
+                {
+                    "call_id": self._string(), "reason": self._string(),
+                    "failure": {"type": "boolean"},
+                }, ["call_id"], read=False, idempotent=False,
             ),
             self._tool(
                 "call_session_complete", "Record a provider call-completed event against the exact current call revision.",
@@ -359,7 +373,7 @@ class SalesMCPServer:
         if name == "call_consent_record":
             return json_content(self.callops.record_consent(
                 self._required(arguments, "call_id"), self._required(arguments, "status"),
-                self._required(arguments, "method"), self._required(arguments, "evidence_segment_id"),
+                self._required(arguments, "method"), str(arguments.get("evidence_segment_id") or ""),
                 self._required(arguments, "actor"),
             ))
         if name == "call_recording_ingest":
@@ -370,6 +384,11 @@ class SalesMCPServer:
             return json_content(self.callops.ingest_recording(
                 self._required(arguments, "call_id"), content,
                 self._required(arguments, "content_type"), int(arguments.get("duration_ms") or 0),
+            ))
+        if name == "call_session_cancel":
+            return json_content(self.callops.cancel_session(
+                self._required(arguments, "call_id"), str(arguments.get("reason") or ""),
+                bool(arguments.get("failure", False)),
             ))
         if name == "call_session_complete":
             return json_content(self.callops.complete_session(
@@ -625,9 +644,27 @@ class SalesMCPServer:
         expected_id = value.get("{}_id".format(entity_type))
         if expected_id:
             try:
-                return self.sales.get(entity_type, expected_id)
+                existing = self.sales.get(entity_type, expected_id)
             except ValueError:
-                pass
+                existing = None
+            if existing is not None:
+                conflicting = []
+                for name, expected in value.items():
+                    if name not in existing or expected is None or isinstance(expected, (dict, list, tuple)):
+                        continue
+                    current = existing[name]
+                    if isinstance(expected, str) or isinstance(current, str):
+                        if str(current or "").strip().lower() != str(expected or "").strip().lower():
+                            conflicting.append(name)
+                    elif current != expected:
+                        conflicting.append(name)
+                if conflicting:
+                    raise MCPProtocolError(
+                        -32009,
+                        "Existing {} record does not match the approved input".format(entity_type),
+                        {"fields": sorted(conflicting)},
+                    )
+                return existing
         if operation == "person.create":
             return self.sales.create_person(SalesPersonInput(**value))
         if operation == "deal.create":

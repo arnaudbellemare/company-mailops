@@ -22,6 +22,18 @@ from .sales import (
 
 SYNC_ENTITIES = {"person", "organization", "lead", "deal", "pipeline", "stage", "product", "activity", "document"}
 SYSTEM_FIELDS = {"company_id", "created_at", "updated_at", "deleted_at"}
+RELATION_FIELDS = {
+    "lead": (("person_id", "person"), ("organization_id", "organization")),
+    "deal": (
+        ("pipeline_id", "pipeline"), ("stage_id", "stage"),
+        ("person_id", "person"), ("organization_id", "organization"),
+    ),
+    "activity": (
+        ("person_id", "person"), ("organization_id", "organization"),
+        ("lead_id", "lead"), ("deal_id", "deal"),
+    ),
+    "stage": (("pipeline_id", "pipeline"),),
+}
 
 
 def payload_hash(value: Mapping[str, Any]) -> str:
@@ -80,6 +92,7 @@ class SalesSyncService:
                 results.append(self.apply_remote(provider_id, entity_type, dict(record), source))
             except Exception as exc:
                 raw = dict(record)
+                skippable = "already bound to different arguments" in str(exc)
                 operation_id = "sync-in:{}:{}:{}:invalid:{}".format(
                     provider_id, entity_type, source, payload_hash(raw)[:16],
                 )
@@ -88,7 +101,7 @@ class SalesSyncService:
                     payload_hash(raw),
                 )
                 self._finish_operation(operation_id, "failed", error=redact(str(exc)))
-                results.append(SyncResult(operation_id, "failed", entity_type, ""))
+                results.append(SyncResult(operation_id, "skipped" if skippable else "failed", entity_type, ""))
         if any(item.status == "failed" for item in results):
             self._set_cursor(provider_id, entity_type, status="failed", error="One or more records failed")
         else:
@@ -129,9 +142,18 @@ class SalesSyncService:
                 or prior["payload_hash"] != remote_hash
             ):
                 raise ValueError("Sync operation ID is already bound to different arguments")
+            conflict_id = self._operation_conflict(operation_id)
+            if prior["status"] == "conflict" and not conflict_id:
+                open_conflicts = self.state.rows(
+                    """SELECT conflict_id FROM sales_sync_conflicts WHERE company_id=? AND provider_id=?
+                    AND entity_type=? AND external_id=? AND status='open'
+                    ORDER BY detected_at DESC LIMIT 1""",
+                    (self.company_id, provider_id, entity_type, external_id),
+                )
+                conflict_id = open_conflicts[0]["conflict_id"] if open_conflicts else ""
             return SyncResult(
                 operation_id, prior["status"], entity_type, external_id,
-                prior["local_id"], self._operation_conflict(operation_id), True,
+                prior["local_id"], conflict_id, True,
             )
         self._begin_operation(
             operation_id, provider_id, "inbound", entity_type,
@@ -144,7 +166,21 @@ class SalesSyncService:
             local_id = str(reference.get("local_id") or "") if reference else ""
             if not local_id:
                 local_id = self._resolve_identity(provider_id, entity_type, external_id, record)
-            local = self._record(entity_type, local_id)
+            stage_scope = self._stage_pipeline(provider_id, {}, record) if entity_type == "stage" else ""
+            local = self._record(entity_type, local_id, stage_scope)
+            if local_id and local:
+                bound = self.state.rows(
+                    """SELECT external_id FROM sales_external_refs WHERE company_id=? AND provider_id=?
+                    AND entity_type=? AND local_id=?""",
+                    (self.company_id, provider_id, entity_type, local_id),
+                )
+                if bound and str(bound[0]["external_id"]) != external_id:
+                    conflict_id = self._record_conflict(
+                        operation_id, provider_id, entity_type, local_id, external_id,
+                        reference or {}, local, record, remote_hash,
+                    )
+                    self._finish_operation(operation_id, "conflict", local_id=local_id)
+                    return SyncResult(operation_id, "conflict", entity_type, external_id, local_id, conflict_id)
             if reference and local and not force and self._has_conflict(reference, local, remote_hash):
                 conflict_id = self._record_conflict(
                     operation_id, provider_id, entity_type, local_id, external_id,
@@ -157,7 +193,10 @@ class SalesSyncService:
             else:
                 canonical = self._canonical_fields(manifest, entity_type, record)
                 local_id = self._upsert_local(entity_type, local_id, canonical, record, provider_id)
-                current = self.sales.get(entity_type, local_id)
+                if entity_type == "stage":
+                    current = self._record(entity_type, local_id, stage_scope) or self.sales.get(entity_type, local_id)
+                else:
+                    current = self.sales.get(entity_type, local_id)
                 self.sales.set_external_ref(
                     provider_id, entity_type, local_id, external_id,
                     remote_version=version,
@@ -240,6 +279,7 @@ class SalesSyncService:
                         (call.approval_id, now_iso(), self.company_id, operation_id),
                     )
                 return {"operation": self._operation(operation_id), "approval_id": call.approval_id, "executed": False}
+            self._sync_outbound_reference(operation, record, call.result)
             self._finish_operation(operation_id, "succeeded", result=call.result)
             return {"operation": self._operation(operation_id), "result": call.result, "executed": True, "replayed": call.replayed}
         except Exception as exc:
@@ -262,6 +302,7 @@ class SalesSyncService:
         conflict = rows[0]
         if resolution not in {"accept_remote", "keep_local", "merge"}:
             raise ValueError("Unsupported conflict resolution")
+        outbound_operation_id = ""
         if resolution == "accept_remote":
             remote = json.loads(conflict["remote_json"])
             result = self.apply_remote(
@@ -274,16 +315,22 @@ class SalesSyncService:
         elif resolution == "merge":
             if not merged_fields:
                 raise ValueError("Merged fields are required")
-            self._update_local(conflict["entity_type"], conflict["local_id"], merged_fields, {})
+            self._update_local(
+                conflict["entity_type"], conflict["local_id"], dict(merged_fields), dict(merged_fields),
+            )
+            outbound_operation_id = "sync-resolution:{}:merge".format(conflict_id)
             self.enqueue_outbound(
                 conflict["provider_id"], conflict["entity_type"], conflict["local_id"],
-                operation_id="sync-resolution:{}:merge".format(conflict_id),
+                operation_id=outbound_operation_id,
             )
+            self._refresh_reference_baseline(conflict)
         else:
+            outbound_operation_id = "sync-resolution:{}:keep-local".format(conflict_id)
             self.enqueue_outbound(
                 conflict["provider_id"], conflict["entity_type"], conflict["local_id"],
-                operation_id="sync-resolution:{}:keep-local".format(conflict_id),
+                operation_id=outbound_operation_id,
             )
+            self._refresh_reference_baseline(conflict)
         timestamp = now_iso()
         with self.state.connect() as connection:
             connection.execute(
@@ -300,7 +347,30 @@ class SalesSyncService:
             {"resolution": resolution, "resolved_by": redact(resolved_by)},
             actor=redact(resolved_by), company_id=self.company_id,
         )
-        return self.state.rows("SELECT * FROM sales_sync_conflicts WHERE conflict_id=?", (conflict_id,))[0]
+        result_row = self.state.rows("SELECT * FROM sales_sync_conflicts WHERE conflict_id=?", (conflict_id,))[0]
+        result_row["outbound_operation_id"] = outbound_operation_id
+        return result_row
+
+    def _refresh_reference_baseline(self, conflict: Dict[str, Any]) -> None:
+        reference = self._external_ref(
+            conflict["provider_id"], conflict["entity_type"], conflict["external_id"],
+        )
+        if not reference:
+            return
+        current = self._record(conflict["entity_type"], conflict["local_id"])
+        if not current:
+            return
+        metadata = json.loads(reference.get("metadata_json") or "{}")
+        metadata["local_hash"] = self._local_hash(current)
+        with self.state.connect() as connection:
+            connection.execute(
+                """UPDATE sales_external_refs SET metadata_json=?,updated_at=?
+                WHERE company_id=? AND provider_id=? AND entity_type=? AND external_id=?""",
+                (
+                    canonical_json(metadata), now_iso(), self.company_id,
+                    conflict["provider_id"], conflict["entity_type"], conflict["external_id"],
+                ),
+            )
 
     def pull(self, provider_id: str, entity_type: str, limit: int = 100) -> Dict[str, Any]:
         if limit < 1 or limit > 500:
@@ -368,6 +438,10 @@ class SalesSyncService:
         if operation["direction"] == "outbound":
             return self.execute_outbound(operation_id, approval_id or operation["approval_id"])
         value = json.loads(operation.get("input_json") or "{}")
+        if ":invalid:" in operation_id or not value:
+            raise ValueError(
+                "Sync operation {} stored an invalid or empty inbound record and is not retryable".format(operation_id)
+            )
         result = self.apply_remote(
             operation["provider_id"], operation["entity_type"], value,
             "webhook" if ":webhook:" in operation_id else "delta",
@@ -415,6 +489,36 @@ class SalesSyncService:
             if isinstance(value, dict):
                 return value
         raise ValueError("Provider returned no structured CRM data")
+
+    def _sync_outbound_reference(
+        self, operation: Dict[str, Any], record: Dict[str, Any], result: Dict[str, Any],
+    ) -> None:
+        if operation["action"] == "delete":
+            return
+        entity_type = operation["entity_type"]
+        try:
+            payload = self._provider_result(result)
+        except ValueError:
+            payload = {}
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        external_id = str(operation["external_id"] or "")
+        if not external_id:
+            manifest = self.connector.adapters.manifest(operation["provider_id"])
+            provider_key = manifest.resources.get(entity_type, {}).get("field_mappings", {}).get(
+                ENTITY_TABLES[entity_type][1], "id",
+            )
+            external_id = str(data.get(provider_key) or data.get("id") or "")
+            if not external_id:
+                raise ValueError("Provider result is missing the created record ID")
+        reference = self._external_ref(operation["provider_id"], entity_type, external_id)
+        remote_hash = payload_hash(data) if data else str(reference.get("payload_hash") or "")
+        self.sales.set_external_ref(
+            operation["provider_id"], entity_type, operation["local_id"], external_id,
+            remote_version=str(data.get("update_time") or reference.get("remote_version") or ""),
+            remote_updated_at=str(data.get("update_time") or "") or None,
+            payload_hash=remote_hash,
+            metadata={"local_hash": self._local_hash(record), "source": "outbound"},
+        )
 
     def _manifest(self, provider_id: str, entity_type: str) -> Any:
         manifest = self.connector.adapters.manifest(provider_id)
@@ -482,9 +586,12 @@ class SalesSyncService:
         self, entity_type: str, local_id: str, fields: Dict[str, Any],
         remote: Dict[str, Any], provider_id: str,
     ) -> str:
-        if self._record(entity_type, local_id):
-            self._update_local(entity_type, local_id, fields, remote)
+        stage_scope = self._stage_pipeline(provider_id, fields, remote) if entity_type == "stage" else ""
+        if self._record(entity_type, local_id, stage_scope):
+            self._update_local(entity_type, local_id, fields, remote, provider_id)
             return local_id
+        if entity_type in {"lead", "deal", "activity"}:
+            self._translate_relations(provider_id, entity_type, fields)
         provenance = {"provider_payload_hash": payload_hash(remote)}
         if entity_type == "person":
             name = str(fields.pop("display_name", "") or remote.get("name") or "CRM person")
@@ -520,10 +627,12 @@ class SalesSyncService:
         elif entity_type == "deal":
             self.sales.create_deal(SalesDealInput(
                 title=str(fields.pop("title", "") or remote.get("title") or "CRM deal"),
-                deal_id=local_id, pipeline_id=str(fields.pop("pipeline_id")), stage_id=str(fields.pop("stage_id")),
+                deal_id=local_id, pipeline_id=str(fields.pop("pipeline_id", "") or ""),
+                stage_id=str(fields.pop("stage_id", "") or ""),
                 person_id=fields.pop("person_id", None), organization_id=fields.pop("organization_id", None),
                 owner_id=str(fields.pop("owner_id", "")), value_minor=fields.pop("value_minor", None),
-                currency=str(fields.pop("currency", "CAD")), probability=fields.pop("probability", None),
+                currency=str(fields.pop("currency", "CAD")),
+                probability=self._normalize_probability(fields.pop("probability", None)),
                 expected_close_at=fields.pop("expected_close_at", None), custom_fields=fields, provenance=provenance,
             ))
         elif entity_type == "activity":
@@ -604,6 +713,9 @@ class SalesSyncService:
                 )), {})
             if not pipeline_ref:
                 raise ValueError("Stage references an unsynchronized pipeline")
+            probability_value = self._normalize_probability(
+                fields.pop("probability", remote.get("deal_probability"))
+            )
             timestamp = now_iso()
             with self.state.connect() as connection:
                 connection.execute(
@@ -614,9 +726,7 @@ class SalesSyncService:
                         self.company_id, pipeline_ref["local_id"], local_id,
                         redact(str(fields.pop("name", "") or remote.get("name") or "CRM stage")),
                         int(fields.pop("position", remote.get("order_nr") or 0)),
-                        float(fields.pop("probability", remote.get("deal_probability") or 0)) / (
-                            100.0 if float(fields.get("probability", remote.get("deal_probability") or 0)) > 1 else 1.0
-                        ),
+                        float(probability_value or 0.0),
                         str(fields.pop("terminal_outcome", "none")), timestamp, timestamp,
                     ),
                 )
@@ -624,7 +734,10 @@ class SalesSyncService:
             raise ValueError("Remote create is not implemented for this entity")
         return local_id
 
-    def _update_local(self, entity_type: str, local_id: str, fields: Dict[str, Any], remote: Dict[str, Any]) -> None:
+    def _update_local(
+        self, entity_type: str, local_id: str, fields: Dict[str, Any],
+        remote: Dict[str, Any], provider_id: str = "",
+    ) -> None:
         if entity_type == "document":
             file_name = redact(str(
                 fields.get("file_name") or fields.get("title") or remote.get("name") or "CRM document"
@@ -649,23 +762,76 @@ class SalesSyncService:
                     ),
                 )
             return
+        fields = dict(fields)
+        if provider_id:
+            self._translate_relations(provider_id, entity_type, fields)
+        stage_pipeline = ""
+        if entity_type == "stage":
+            candidate = str(fields.pop("pipeline_id", "") or "")
+            if not candidate and provider_id:
+                candidate = self._stage_pipeline(provider_id, {}, remote)
+            if candidate and self._record("pipeline", candidate):
+                stage_pipeline = candidate
         table, key = ENTITY_TABLES[entity_type]
         columns = {row["name"] for row in self.state.rows("PRAGMA table_info({})".format(table))}
+        if "address_json" in columns and isinstance(fields.get("address"), dict):
+            fields["address_json"] = canonical_json(fields.pop("address"))
         allowed = {
             name: value for name, value in fields.items()
             if name in columns and name not in SYSTEM_FIELDS and name != key
         }
+        if entity_type in {"deal", "stage"} and "probability" in allowed:
+            probability_value = self._normalize_probability(allowed["probability"])
+            if probability_value is None:
+                allowed.pop("probability")
+            else:
+                allowed["probability"] = probability_value
+        leftover = {
+            name: value for name, value in fields.items()
+            if name not in columns and name not in SYSTEM_FIELDS and name != key and name != "address"
+        }
+        if leftover:
+            merge_column = "custom_fields_json" if "custom_fields_json" in columns else (
+                "metadata_json" if "metadata_json" in columns else ""
+            )
+            if merge_column:
+                current = self._record(entity_type, local_id, stage_pipeline)
+                merged = json.loads(current.get(merge_column) or "{}") if current else {}
+                merged.update(leftover)
+                allowed[merge_column] = canonical_json(merged)
         if "provenance_json" in columns:
             allowed["provenance_json"] = canonical_json({"provider_payload_hash": payload_hash(remote)})
         allowed["updated_at"] = now_iso()
         if "deleted_at" in columns:
             allowed["deleted_at"] = None
         assignments = ",".join("{}=?".format(name) for name in allowed)
+        clause = " AND pipeline_id=?" if stage_pipeline else ""
+        parameters = tuple(allowed.values()) + (self.company_id, local_id)
+        if stage_pipeline:
+            parameters += (stage_pipeline,)
         with self.state.connect() as connection:
             connection.execute(
-                "UPDATE {} SET {} WHERE company_id=? AND {}=?".format(table, assignments, key),
-                tuple(allowed.values()) + (self.company_id, local_id),
+                "UPDATE {} SET {} WHERE company_id=? AND {}=?{}".format(table, assignments, key, clause),
+                parameters,
             )
+        if entity_type == "person" and remote:
+            emails = remote.get("email") or remote.get("emails") or []
+            if isinstance(emails, str):
+                emails = [emails]
+            for index, item in enumerate(emails):
+                value = item.get("value") if isinstance(item, dict) else item
+                if not value:
+                    continue
+                existing_channel = self.state.rows(
+                    """SELECT channel_id FROM sales_person_channels WHERE company_id=?
+                    AND person_id=? AND channel_type='email' AND normalized_value=?""",
+                    (self.company_id, local_id, str(value).strip().lower()),
+                )
+                if not existing_channel:
+                    self.sales.add_person_channel(
+                        local_id, "email", str(value), primary=index == 0,
+                        provenance={"provider_payload_hash": payload_hash(remote)},
+                    )
 
     def _apply_tombstone(
         self, provider_id: str, entity_type: str, external_id: str,
@@ -705,12 +871,11 @@ class SalesSyncService:
     def _has_conflict(self, reference: Dict[str, Any], local: Dict[str, Any], remote_hash: str) -> bool:
         metadata = json.loads(reference.get("metadata_json") or "{}")
         base_local_hash = str(metadata.get("local_hash") or "")
-        return (
-            bool(reference.get("payload_hash"))
-            and remote_hash != reference["payload_hash"]
-            and bool(base_local_hash)
-            and self._local_hash(local) != base_local_hash
-        )
+        if not reference.get("payload_hash") or remote_hash == reference["payload_hash"]:
+            return False
+        if not base_local_hash:
+            return bool(local)
+        return self._local_hash(local) != base_local_hash
 
     def _record_conflict(
         self, operation_id: str, provider_id: str, entity_type: str, local_id: str,
@@ -746,15 +911,58 @@ class SalesSyncService:
         }
         return payload_hash(clean)
 
-    def _record(self, entity_type: str, local_id: str) -> Dict[str, Any]:
+    def _record(self, entity_type: str, local_id: str, pipeline_id: str = "") -> Dict[str, Any]:
         if not local_id:
             return {}
         table, key = ENTITY_TABLES[entity_type]
-        rows = self.state.rows(
-            "SELECT * FROM {} WHERE company_id=? AND {}=?".format(table, key),
-            (self.company_id, local_id),
-        )
+        query = "SELECT * FROM {} WHERE company_id=? AND {}=?".format(table, key)
+        parameters: Tuple[Any, ...] = (self.company_id, local_id)
+        if pipeline_id and entity_type == "stage":
+            query += " AND pipeline_id=?"
+            parameters += (pipeline_id,)
+        rows = self.state.rows(query, parameters)
         return rows[0] if rows else {}
+
+    @staticmethod
+    def _normalize_probability(value: Any) -> Optional[float]:
+        if value is None or value == "":
+            return None
+        number = float(value)
+        return number / 100.0 if number > 1 else number
+
+    def _relation_local_id(self, provider_id: str, entity_type: str, value: Any) -> str:
+        external = str(value or "")
+        if not external:
+            return external
+        reference = self._external_ref(provider_id, entity_type, external)
+        if reference:
+            return str(reference["local_id"])
+        candidate = deterministic_id(self.company_id, provider_id, entity_type, external)
+        if self._record(entity_type, candidate):
+            return candidate
+        return external
+
+    def _translate_relations(self, provider_id: str, entity_type: str, fields: Dict[str, Any]) -> None:
+        for name, relation in RELATION_FIELDS.get(entity_type, ()):
+            if name != ENTITY_TABLES[entity_type][1] and fields.get(name):
+                fields[name] = self._relation_local_id(provider_id, relation, fields[name])
+
+    def _stage_pipeline(
+        self, provider_id: str, fields: Mapping[str, Any], remote: Mapping[str, Any],
+    ) -> str:
+        external = str(fields.get("pipeline_id", "") or remote.get("pipeline_id") or "")
+        if not external:
+            return ""
+        reference = self._external_ref(provider_id, "pipeline", external)
+        if not reference:
+            reference = next(iter(self.state.rows(
+                """SELECT * FROM sales_external_refs WHERE company_id=? AND entity_type='pipeline'
+                AND external_id=? ORDER BY updated_at DESC LIMIT 1""",
+                (self.company_id, external),
+            )), {})
+        if reference:
+            return str(reference["local_id"])
+        return external if self._record("pipeline", external) else ""
 
     def _external_ref(self, provider_id: str, entity_type: str, external_id: str) -> Dict[str, Any]:
         rows = self.state.rows(

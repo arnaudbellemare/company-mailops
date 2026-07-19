@@ -240,7 +240,8 @@ class FixtureOutlookClient(OutlookClient):
         return [EmailMessage.from_graph(item) for item in items[:limit]]
 
     def set_categories(self, message_id: str, categories: List[str]) -> None:
-        self.raw[message_id]["categories"] = list(categories)
+        if message_id in self.raw:
+            self.raw[message_id]["categories"] = list(categories)
 
     def create_reply_draft(self, proposal: DraftProposal) -> str:
         draft_id = "draft-{}".format(len(self.drafts) + 1)
