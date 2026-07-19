@@ -185,7 +185,7 @@ class BusinessMemory:
         text = message.searchable_text
         candidates = [x for x in PLAYBOOKS if x["request_type"] == classification.request_type.value]
         if classification.request_type == RequestType.PAYMENT:
-            if re.search(r"paid|payé|payment received|paiement reçu", text, re.I):
+            if re.search(r"(?<![a-zA-Z])(?<!un)paid\b|(?<![a-zA-Zé])(?<!im)payé|payment received|paiement reçu", text, re.I):
                 return next(x for x in PLAYBOOKS if x["id"] == "payment-confirmed")
             if re.search(r"bank|banque|deposit|dépôt|depot", text, re.I):
                 return next(x for x in PLAYBOOKS if x["id"] == "missing-banking")

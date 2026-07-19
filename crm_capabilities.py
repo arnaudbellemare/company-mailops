@@ -25,7 +25,11 @@ PAGINATION_STYLES = {"none", "offset", "page", "cursor", "link"}
 def heuristic_tool_is_read_only(name: str) -> bool:
     tokens = re.split(r"[^a-z0-9]+", name.lower())
     read_verbs = {"get", "list", "search", "find", "read", "query", "lookup", "fetch", "describe"}
-    write_verbs = {"create", "update", "delete", "remove", "send", "write", "set", "schedule", "book", "cancel", "log", "add"}
+    write_verbs = {
+        "create", "update", "delete", "remove", "send", "write", "set", "schedule", "book",
+        "cancel", "log", "add", "purge", "archive", "merge", "deactivate", "revoke",
+        "restore", "assign", "transfer", "import", "upload", "sync", "execute",
+    }
     if any(value in write_verbs for value in tokens):
         return False
     return any(value in read_verbs for value in tokens)

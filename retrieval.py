@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import socket
 import sqlite3
 import struct
 import urllib.error
@@ -86,7 +87,7 @@ class OllamaEmbeddingClient:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, socket.timeout, TimeoutError, json.JSONDecodeError) as exc:
             raise RuntimeError("Local embedding service unavailable: {}".format(exc)) from exc
         vectors = payload.get("embeddings")
         if not isinstance(vectors, list) or len(vectors) != len(texts):
@@ -126,16 +127,14 @@ class EmbeddingIndexer:
 
     def index(self, batch_size: int = 32, limit: int = 0) -> Dict[str, Any]:
         rows = self.state.rows(
-            "SELECT id,subject,body_preview,topic FROM messages ORDER BY received_at,id"
-            + (" LIMIT ?" if limit else ""), (limit,) if limit else (),
+            """SELECT m.id,m.subject,m.body_preview,m.topic,e.content_hash AS indexed_hash
+            FROM messages m LEFT JOIN message_embeddings e
+            ON e.message_id=m.id AND e.model=?
+            ORDER BY m.received_at,m.id""",
+            (self.client.model,),
         )
-        existing = {
-            row["message_id"]: row["content_hash"] for row in self.state.rows(
-                "SELECT message_id,content_hash FROM message_embeddings WHERE model=?",
-                (self.client.model,),
-            )
-        }
-        pending = [row for row in rows if existing.get(row["id"]) != _content_hash(row)]
+        stale = [row for row in rows if row["indexed_hash"] != _content_hash(row)]
+        pending = stale[:limit] if limit else stale
         indexed = 0
         dimensions = 0
         for start in range(0, len(pending), max(1, batch_size)):
@@ -158,7 +157,7 @@ class EmbeddingIndexer:
                     indexed += 1
         return {
             "model": self.client.model, "messages": len(rows), "indexed": indexed,
-            "unchanged": len(rows) - len(pending), "dimensions": dimensions,
+            "unchanged": len(rows) - len(stale), "dimensions": dimensions,
             "outlook_reads": 0, "outlook_writes": 0,
         }
 
@@ -195,7 +194,7 @@ class HybridCorrespondenceRetriever:
         self.state = state
         self.company_id = company_id
         self.embedding_client = embedding_client
-        self._embedding_cache: Optional[Tuple[str, List[str], Any, Any]] = None
+        self._embedding_cache: Optional[Tuple[Tuple[str, int, int, int], List[str], Any, Any]] = None
 
     def _context(self, message_id: str, case_key: str) -> Dict[str, Any]:
         message = self.state.rows("SELECT * FROM messages WHERE id=?", (message_id,)) if message_id else []
@@ -239,20 +238,37 @@ class HybridCorrespondenceRetriever:
             query_vector = self.embedding_client.embed([query])[0]
         except RuntimeError as exc:
             return [], [str(exc)]
-        rows = self.state.rows(
-            "SELECT message_id,dimensions,vector_blob FROM message_embeddings WHERE model=?",
-            (self.embedding_client.model,),
-        )
-        if np is not None and rows:
-            if not self._embedding_cache or self._embedding_cache[0] != self.embedding_client.model:
+        if np is not None:
+            stats = self.state.rows(
+                """SELECT COUNT(*) AS row_count,COALESCE(MAX(rowid),0) AS max_rowid
+                FROM message_embeddings WHERE model=?""",
+                (self.embedding_client.model,),
+            )[0]
+            cache_key = (
+                self.embedding_client.model, len(query_vector),
+                int(stats["row_count"]), int(stats["max_rowid"]),
+            )
+            if not self._embedding_cache or self._embedding_cache[0] != cache_key:
+                rows = [
+                    row for row in self.state.rows(
+                        "SELECT message_id,dimensions,vector_blob FROM message_embeddings WHERE model=?",
+                        (self.embedding_client.model,),
+                    )
+                    if row["dimensions"] == len(query_vector)
+                ]
                 ids = [row["message_id"] for row in rows]
-                matrix = np.vstack([
-                    np.frombuffer(row["vector_blob"], dtype="<f4", count=row["dimensions"])
-                    for row in rows
-                ])
-                norms = np.linalg.norm(matrix, axis=1)
-                self._embedding_cache = (self.embedding_client.model, ids, matrix, norms)
+                if rows:
+                    matrix = np.vstack([
+                        np.frombuffer(row["vector_blob"], dtype="<f4", count=row["dimensions"])
+                        for row in rows
+                    ])
+                    norms = np.linalg.norm(matrix, axis=1)
+                else:
+                    matrix, norms = None, None
+                self._embedding_cache = (cache_key, ids, matrix, norms)
             _, ids, matrix, norms = self._embedding_cache
+            if not ids:
+                return [], ["No stored embeddings match the configured model; run retrieval-index."]
             query_array = np.asarray(query_vector, dtype=np.float32)
             denominator = norms * max(float(np.linalg.norm(query_array)), 1e-12)
             with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
@@ -260,6 +276,10 @@ class HybridCorrespondenceRetriever:
             scores = np.nan_to_num(scores, nan=-1.0, posinf=1.0, neginf=-1.0)
             indexes = np.argsort(scores)[::-1][:limit]
             return [(ids[int(index)], float(scores[int(index)])) for index in indexes], []
+        rows = self.state.rows(
+            "SELECT message_id,dimensions,vector_blob FROM message_embeddings WHERE model=?",
+            (self.embedding_client.model,),
+        )
         values = [
             (row["message_id"], _cosine(query_vector, _unpack_vector(row["vector_blob"], row["dimensions"])))
             for row in rows if row["dimensions"] == len(query_vector)
@@ -484,12 +504,13 @@ class HybridCorrespondenceRetriever:
         self, query: str, message_id: str = "", case_key: str = "",
         lane_limit: int = 3, candidate_limit: int = 30, record: bool = True,
     ) -> HybridRetrievalResult:
-        clean_query = redact(query.strip())
-        if not clean_query:
+        match_query = query.strip()
+        if not match_query:
             raise ValueError("Retrieval query cannot be empty")
+        clean_query = redact(match_query)
         context = self._context(message_id, case_key)
-        lexical = self._lexical(clean_query, 100)
-        semantic, warnings = self._semantic(clean_query, 100)
+        lexical = self._lexical(match_query, 100)
+        semantic, warnings = self._semantic(match_query, 100)
         graph = self._graph(context, 100)
         fused: Dict[str, Dict[str, float]] = {}
         for name, values, weight in (
@@ -499,7 +520,7 @@ class HybridCorrespondenceRetriever:
                 item = fused.setdefault(candidate_id, {"fusion": 0.0})
                 item["fusion"] += weight / (RRF_K + rank)
                 item[name] = raw_score
-        reranked = self._rerank(clean_query, context, fused, candidate_limit)
+        reranked = self._rerank(match_query, context, fused, candidate_limit)
 
         style: List[RetrievalHit] = []
         cases: List[RetrievalHit] = []
@@ -574,22 +595,33 @@ class HybridCorrespondenceRetriever:
         if not rows:
             raise ValueError("Unknown retrieval query")
         payload = json.loads(rows[0]["results_json"])
-        displayed: Dict[str, Tuple[str, int]] = {}
+        displayed: Dict[Tuple[str, str], int] = {}
         for lane, values in payload["lanes"].items():
             for rank, item in enumerate(values, 1):
-                displayed[item["source_id"]] = (lane, rank)
+                displayed[(lane, item["source_id"])] = rank
+        displayed_ids = {source_id for _, source_id in displayed}
+        message_lanes = {"previous_replies"}
         decisions: List[Tuple[str, str]] = []
         decisions.extend((item, "selected") for item in selected)
         decisions.extend((item, "rejected") for item in rejected)
         if none_useful:
             decisions.append(("", "none"))
         for candidate_id, _ in decisions:
-            if candidate_id and candidate_id not in displayed:
+            if candidate_id and candidate_id not in displayed_ids:
                 raise ValueError("Feedback candidate was not displayed")
         timestamp = now_iso()
         with self.state.connect() as connection:
             for candidate_id, decision in decisions:
-                lane, rank = displayed.get(candidate_id, ("previous_replies", 0))
+                if candidate_id:
+                    entries = [
+                        (lane, rank) for (lane, source_id), rank in displayed.items()
+                        if source_id == candidate_id and lane in message_lanes
+                    ]
+                    if not entries:
+                        continue
+                    lane, rank = entries[0]
+                else:
+                    lane, rank = "previous_replies", 0
                 connection.execute(
                     """INSERT INTO retrieval_feedback(
                     company_id,query_id,query_message_id,candidate_message_id,lane,decision,

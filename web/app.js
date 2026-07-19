@@ -67,13 +67,28 @@
       headers["Content-Type"] = "application/json";
       headers["X-MailOps-Token"] = mutationToken;
     }
-    const response = await fetch(path, { ...options, headers, cache: "no-store" });
+    let response = await fetch(path, { ...options, headers, cache: "no-store" });
+    if (response.status === 403 && options.method === "POST") {
+      const session = await fetch("/api/session", { cache: "no-store" });
+      if (session.ok) {
+        mutationToken = (await session.json()).mutation_token || "";
+        headers["X-MailOps-Token"] = mutationToken;
+        response = await fetch(path, { ...options, headers, cache: "no-store" });
+      }
+    }
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
     return payload;
   }
 
-  async function loadData({ quiet = false } = {}) {
+  function drawerInputActive() {
+    const body = $("#drawerBody");
+    if (!body || !$("#detailDrawer").classList.contains("is-open")) return false;
+    if (body.contains(document.activeElement)) return true;
+    return [...body.querySelectorAll("input")].some((input) => input.value !== input.defaultValue) || [...body.querySelectorAll("select")].some((select) => [...select.options].some((option) => option.selected !== option.defaultSelected));
+  }
+
+  async function loadData({ quiet = false, auto = false } = {}) {
     if (!quiet) { $("#loadingScreen").classList.remove("is-hidden"); $("#loadingScreen").setAttribute("aria-hidden", "false"); }
     $("#errorBanner").hidden = true;
     try {
@@ -84,7 +99,8 @@
       renderMobileView();
       if (state.selectedId) {
         const stillExists = state.data.cards.some((card) => card.id === state.selectedId);
-        if (stillExists) await loadDetail(state.selectedId); else closeDrawer();
+        if (!stillExists) closeDrawer();
+        else if (!(auto && drawerInputActive())) await loadDetail(state.selectedId);
       }
     } catch (error) {
       $("#errorMessage").textContent = error.message;
@@ -639,7 +655,11 @@
       search.addEventListener("input", (event) => { state.mobileSearch = event.target.value; renderMobileView(); });
     }
     const documentSearch = $("#mobileDocumentSearch");
-    if (documentSearch) documentSearch.addEventListener("input", (event) => { state.documentSearch = event.target.value; renderMobileView(); });
+    if (documentSearch) {
+      documentSearch.focus({ preventScroll: true });
+      documentSearch.setSelectionRange(documentSearch.value.length, documentSearch.value.length);
+      documentSearch.addEventListener("input", (event) => { state.documentSearch = event.target.value; renderMobileView(); });
+    }
   }
 
   function updateConnectionState() {
@@ -845,6 +865,7 @@
     } catch (error) {
       card.column = previous;
       renderBoard();
+      if (state.selectedId === id) renderDrawer();
       toast(error.message);
     }
   }
@@ -855,7 +876,8 @@
     $("#editTitle").value = card.title;
     $("#editPriority").value = card.priority;
     $("#editAssignee").value = card.assignee;
-    $("#editDue").value = card.due_at ? new Date(card.due_at).toISOString().slice(0, 16) : "";
+    const due = card.due_at ? new Date(card.due_at) : null;
+    $("#editDue").value = due && !Number.isNaN(due.valueOf()) ? new Date(due.getTime() - due.getTimezoneOffset() * 60000).toISOString().slice(0, 16) : "";
     $("#editDrawer").classList.add("is-open");
     $("#editDrawer").setAttribute("aria-hidden", "false");
     $("#editDrawer").removeAttribute("inert");
@@ -932,9 +954,9 @@
   window.addEventListener("online", () => { updateConnectionState(); loadData({ quiet: true }); });
   window.addEventListener("offline", updateConnectionState);
   document.addEventListener("keydown", (event) => { if (event.key === "Escape") { if (!$("#documentReviewOverlay").hidden) closeDocumentReview(); else if ($("#editDrawer").classList.contains("is-open")) closeEditor(); else closeDrawer(); } });
-  document.addEventListener("click", (event) => { if (!$("#filterPopover").hidden && !$("#filterPopover").contains(event.target) && event.target !== $("#filterButton")) { $("#filterPopover").hidden = true; $("#filterButton").setAttribute("aria-expanded", "false"); } });
+  document.addEventListener("click", (event) => { if (!$("#filterPopover").hidden && !$("#filterPopover").contains(event.target) && !(event.target instanceof Element && event.target.closest("#filterButton"))) { $("#filterPopover").hidden = true; $("#filterButton").setAttribute("aria-expanded", "false"); } });
 
   loadData();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/service-worker.js").catch(() => {});
-  setInterval(() => { if (document.visibilityState === "visible" && !$("#editDrawer").classList.contains("is-open") && $("#documentReviewOverlay").hidden) loadData({ quiet: true }); }, 60000);
+  setInterval(() => { if (document.visibilityState === "visible" && !$("#editDrawer").classList.contains("is-open") && $("#documentReviewOverlay").hidden) loadData({ quiet: true, auto: true }); }, 60000);
 })();

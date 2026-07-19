@@ -131,10 +131,13 @@ class FrankenOCRAdapter:
             run_store.mkdir(mode=0o700)
             environment = os.environ.copy()
             environment["FOCR_RUN_STORE"] = str(run_store)
-            process = subprocess.run(
-                [self.binary, "ocr", str(source), "--json"],
-                capture_output=True, check=False, timeout=240, env=environment,
-            )
+            try:
+                process = subprocess.run(
+                    [self.binary, "ocr", str(source), "--json"],
+                    capture_output=True, check=False, timeout=240, env=environment,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("FrankenOCR local extraction failed") from exc
             if process.returncode:
                 raise ValueError("FrankenOCR local extraction failed")
             try:
@@ -299,10 +302,10 @@ class DocumentRepository:
                 )[:240]
                 metadata_revision = "provider:{}".format(provider_revision)
                 existing = connection.execute(
-                    "SELECT document_revision FROM outlook_attachments WHERE company_id=? AND document_id=?",
+                    "SELECT provider_revision FROM outlook_attachments WHERE company_id=? AND document_id=?",
                     (self.company_id, document_id),
                 ).fetchone()
-                changed = bool(existing and existing["document_revision"] != metadata_revision)
+                changed = bool(existing and existing["provider_revision"] != provider_revision)
                 connection.execute(
                     """INSERT INTO outlook_attachments(
                     company_id,document_id,message_id,provider_attachment_id,attachment_kind,
@@ -377,7 +380,7 @@ class DocumentRepository:
         with self.state.connect() as connection:
             connection.execute(
                 """UPDATE outlook_attachments SET reconciliation_status='failed',last_error=?
-                WHERE company_id=? AND message_id=?""",
+                WHERE company_id=? AND message_id=? AND reconciliation_status!='verified'""",
                 (redact(detail)[:500], self.company_id, message_id),
             )
 
@@ -386,7 +389,8 @@ class DocumentRepository:
             """SELECT a.*,m.subject,m.sender,m.source_folder,m.received_at,m.topic,m.web_link,
             m.task_key,tl.bead_id,tl.dedupe_key
             FROM outlook_attachments a JOIN messages m ON m.id=a.message_id
-            LEFT JOIN task_links tl ON tl.source_message_id=m.id
+            LEFT JOIN task_links tl ON tl.dedupe_key=(
+                SELECT MIN(dedupe_key) FROM task_links WHERE source_message_id=m.id)
             WHERE a.company_id=? AND a.document_id=?""",
             (self.company_id, document_id),
         )
@@ -399,7 +403,8 @@ class DocumentRepository:
             """SELECT a.*,m.subject,m.sender,m.source_folder,m.received_at,m.topic,m.web_link,
             m.task_key,tl.bead_id,tl.dedupe_key
             FROM outlook_attachments a JOIN messages m ON m.id=a.message_id
-            LEFT JOIN task_links tl ON tl.source_message_id=m.id
+            LEFT JOIN task_links tl ON tl.dedupe_key=(
+                SELECT MIN(dedupe_key) FROM task_links WHERE source_message_id=m.id)
             WHERE a.company_id=? AND a.is_inline=0 AND a.reconciliation_status!='missing'
             ORDER BY m.received_at DESC,a.file_name""",
             (self.company_id,),
@@ -786,10 +791,13 @@ class LocalDocumentExtractor:
     def _pdf_words(self, content: bytes) -> Tuple[List[WordBox], int]:
         if not self.pdftotext:
             raise ValueError("Local PDF text extraction is not installed")
-        process = subprocess.run(
-            [self.pdftotext, "-bbox", "-", "-"], input=content, capture_output=True,
-            check=False, timeout=45,
-        )
+        try:
+            process = subprocess.run(
+                [self.pdftotext, "-bbox", "-", "-"], input=content, capture_output=True,
+                check=False, timeout=45,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Local PDF text extraction failed") from exc
         if process.returncode:
             raise ValueError("Local PDF text extraction failed")
         try:
@@ -819,10 +827,13 @@ class LocalDocumentExtractor:
     def _image_words(self, content: bytes) -> Tuple[List[WordBox], int]:
         if not self.tesseract:
             raise ValueError("Local image OCR is not installed")
-        process = subprocess.run(
-            [self.tesseract, "stdin", "stdout", "-l", "eng", "tsv"], input=content,
-            capture_output=True, check=False, timeout=60,
-        )
+        try:
+            process = subprocess.run(
+                [self.tesseract, "stdin", "stdout", "-l", "eng", "tsv"], input=content,
+                capture_output=True, check=False, timeout=60,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Local image OCR failed") from exc
         if process.returncode:
             raise ValueError("Local image OCR failed")
         lines = process.stdout.decode("utf-8", errors="replace").splitlines()

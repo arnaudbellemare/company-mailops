@@ -98,17 +98,32 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class PipedriveClient:
-    def __init__(self, access_token: str, base_url: str, timeout: float = 20.0) -> None:
-        if not access_token:
-            raise ValueError("PIPEDRIVE_ACCESS_TOKEN is required")
+    def __init__(self, access_token: str, base_url: str, timeout: float = 20.0, api_token: str = "") -> None:
+        if not access_token and not api_token:
+            raise ValueError(
+                "Pipedrive credentials are required: set PIPEDRIVE_API_TOKEN (x-api-token header, "
+                "takes precedence) or PIPEDRIVE_ACCESS_TOKEN (OAuth Bearer, requires a company-domain "
+                "PIPEDRIVE_BASE_URL such as https://yourcompany.pipedrive.com)"
+            )
         parsed = urllib.parse.urlparse(base_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("Pipedrive base URL must be HTTP(S)")
         if parsed.scheme != "https" and parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("Non-loopback Pipedrive endpoints require HTTPS")
+        if not api_token and parsed.hostname == "api.pipedrive.com":
+            raise ValueError(
+                "PIPEDRIVE_ACCESS_TOKEN (OAuth Bearer) requires a company-domain PIPEDRIVE_BASE_URL "
+                "such as https://yourcompany.pipedrive.com"
+            )
         self.access_token = access_token
+        self.api_token = api_token
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+
+    def _auth_headers(self) -> Dict[str, str]:
+        if self.api_token:
+            return {"x-api-token": self.api_token}
+        return {"Authorization": "Bearer " + self.access_token}
 
     def call(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         route = TOOL_ROUTES.get(tool_name)
@@ -124,28 +139,37 @@ class PipedriveClient:
             return self._upload(path, arguments)
         payload = public_arguments(arguments)
         if route.method == "GET":
-            query = urllib.parse.urlencode(payload, doseq=True)
+            query = urllib.parse.urlencode(query_arguments(payload), doseq=True)
             path = path + ("?" + query if query else "")
             return self._request(route.method, path, None)
         return self._request(route.method, path, payload or None)
 
     def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
-        request = urllib.request.Request(
-            self.base_url + path, data=body, method=method,
-            headers={
-                "Authorization": "Bearer " + self.access_token,
-                "Accept": "application/json",
-                **({"Content-Type": "application/json"} if body is not None else {}),
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                raw = response.read()
-                return json.loads(raw.decode("utf-8")) if raw else {"success": True}
-        except urllib.error.HTTPError as exc:
-            detail = exc.read(2000).decode("utf-8", errors="replace")
-            raise RuntimeError("Pipedrive request failed ({}): {}".format(exc.code, detail))
+        for attempt in range(4):
+            request = urllib.request.Request(
+                self.base_url + path, data=body, method=method,
+                headers={
+                    **self._auth_headers(),
+                    "Accept": "application/json",
+                    **({"Content-Type": "application/json"} if body is not None else {}),
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    raw = response.read()
+                    return json.loads(raw.decode("utf-8")) if raw else {"success": True}
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and attempt < 3:
+                    try:
+                        delay = min(30.0, max(0.0, float(exc.headers.get("Retry-After") or "")))
+                    except ValueError:
+                        delay = 2.0
+                    time.sleep(delay)
+                    continue
+                detail = exc.read(2000).decode("utf-8", errors="replace")
+                raise RuntimeError("Pipedrive request failed ({}): {}".format(exc.code, detail))
+        raise RuntimeError("Pipedrive request failed: retry limit exceeded")
 
     def _download(self, path: str, destination_path: str) -> Dict[str, Any]:
         destination = Path(destination_path).expanduser()
@@ -153,10 +177,28 @@ class PipedriveClient:
             raise ValueError("destination_path must use an existing directory")
         request = urllib.request.Request(
             self.base_url + path, method="GET",
-            headers={"Authorization": "Bearer " + self.access_token},
+            headers=self._auth_headers(),
         )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            payload = response.read()
+        opener = urllib.request.build_opener(_NoRedirectHandler)
+        try:
+            with opener.open(request, timeout=self.timeout) as response:
+                payload = response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in {301, 302, 303, 307, 308}:
+                detail = exc.read(2000).decode("utf-8", errors="replace")
+                raise RuntimeError("Pipedrive request failed ({}): {}".format(exc.code, detail))
+            location = exc.headers.get("Location") or ""
+            if not location:
+                raise RuntimeError("Pipedrive download redirect is missing a Location header")
+            location = urllib.parse.urljoin(self.base_url + path, location)
+            try:
+                with urllib.request.urlopen(
+                    urllib.request.Request(location, method="GET"), timeout=self.timeout,
+                ) as response:
+                    payload = response.read()
+            except urllib.error.HTTPError as inner:
+                detail = inner.read(2000).decode("utf-8", errors="replace")
+                raise RuntimeError("Pipedrive request failed ({}): {}".format(inner.code, detail))
         destination.write_bytes(payload)
         return {"success": True, "destination_path": str(destination), "bytes": len(payload)}
 
@@ -182,13 +224,17 @@ class PipedriveClient:
         request = urllib.request.Request(
             self.base_url + path, data=b"".join(chunks), method="POST",
             headers={
-                "Authorization": "Bearer " + self.access_token,
+                **self._auth_headers(),
                 "Accept": "application/json",
                 "Content-Type": "multipart/form-data; boundary=" + boundary,
             },
         )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(2000).decode("utf-8", errors="replace")
+            raise RuntimeError("Pipedrive request failed ({}): {}".format(exc.code, detail))
 
 
 class PipedriveMCPServer:
@@ -261,6 +307,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser().parse_args(argv)
     server = PipedriveMCPServer(PipedriveClient(
         os.environ.get("PIPEDRIVE_ACCESS_TOKEN", ""), args.base_url, args.timeout,
+        os.environ.get("PIPEDRIVE_API_TOKEN", ""),
     ))
     for line in sys.stdin:
         try:

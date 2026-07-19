@@ -7,7 +7,9 @@ import re
 import selectors
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -152,6 +154,8 @@ class MCPStdioClient:
         self.timeout = timeout
         self.process: Optional[subprocess.Popen[str]] = None
         self.sequence = 0
+        self.stderr_tail: deque = deque(maxlen=200)
+        self._stderr_thread: Optional[threading.Thread] = None
 
     def __enter__(self) -> "MCPStdioClient":
         environment = dict(os.environ)
@@ -168,8 +172,29 @@ class MCPStdioClient:
             text=True,
             bufsize=1,
         )
-        self._initialize()
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(self.process,), daemon=True,
+        )
+        self._stderr_thread.start()
+        try:
+            self._initialize()
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
         return self
+
+    def _drain_stderr(self, process: "subprocess.Popen[str]") -> None:
+        try:
+            if process.stderr:
+                for line in process.stderr:
+                    self.stderr_tail.append(line)
+        except (ValueError, OSError):
+            pass
+
+    def _stderr_text(self) -> str:
+        if self._stderr_thread:
+            self._stderr_thread.join(timeout=0.2)
+        return "".join(self.stderr_tail)[-1000:]
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         if not self.process:
@@ -202,13 +227,15 @@ class MCPStdioClient:
         try:
             while time.monotonic() < deadline:
                 if self.process.poll() is not None:
-                    error = self.process.stderr.read(1000) if self.process.stderr else ""
+                    error = self._stderr_text()
                     raise MCPError("CRM MCP server exited: {}".format(error.strip() or self.process.returncode))
                 events = selector.select(max(0.0, deadline - time.monotonic()))
                 if not events:
                     break
                 line = self.process.stdout.readline()
                 if not line:
+                    if self.process.poll() is None:
+                        time.sleep(0.05)
                     continue
                 try:
                     value = json.loads(line)
@@ -241,7 +268,14 @@ class MCPStdioClient:
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def tools(self) -> List[Dict[str, Any]]:
-        return list(self._rpc("tools/list").get("tools") or [])
+        result: List[Dict[str, Any]] = []
+        cursor = ""
+        while True:
+            value = self._rpc("tools/list", {"cursor": cursor} if cursor else None)
+            result.extend(value.get("tools") or [])
+            cursor = str(value.get("nextCursor") or "")
+            if not cursor:
+                return result
 
     def call(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         return self._rpc("tools/call", {"name": name, "arguments": arguments})

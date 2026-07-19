@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -140,22 +141,45 @@ class CRMConnector:
                     or receipt["arguments_hash"] != rows[0]["arguments_hash"]
                 ):
                     raise ValueError("CRM execution receipt conflicts with the approved operation")
+                if not receipt["result_json"]:
+                    raise RuntimeError("CRM execution for this approval is already in progress")
                 return CRMCallResult(
                     integration_id, tool_name, False, True,
                     json.loads(receipt["result_json"]), approval_id, True,
                 )
-        with MCPStdioClient(self.registry.get(integration_id), timeout) as client:
-            result = client.call(tool_name, arguments)
+            try:
+                with self.state.connect() as connection:
+                    connection.execute(
+                        """INSERT INTO crm_tool_executions(
+                        approval_id,company_id,integration_id,tool_name,arguments_hash,
+                        result_json,executed_at) VALUES(?,?,?,?,?,'',?)""",
+                        (
+                            approval_id, self.company_id, integration_id, tool_name,
+                            rows[0]["arguments_hash"], now_iso(),
+                        ),
+                    )
+            except sqlite3.IntegrityError:
+                raise RuntimeError("CRM execution for this approval is already in progress")
+        try:
+            with MCPStdioClient(self.registry.get(integration_id), timeout) as client:
+                result = client.call(tool_name, arguments)
+            if result.get("isError"):
+                raise RuntimeError(
+                    "CRM tool call failed: {}".format(canonical_json(result.get("content") or result))
+                )
+        except Exception:
+            if not read_only:
+                with self.state.connect() as connection:
+                    connection.execute(
+                        "DELETE FROM crm_tool_executions WHERE approval_id=? AND result_json=''",
+                        (approval_id,),
+                    )
+            raise
         if not read_only:
             with self.state.connect() as connection:
                 connection.execute(
-                    """INSERT INTO crm_tool_executions(
-                    approval_id,company_id,integration_id,tool_name,arguments_hash,
-                    result_json,executed_at) VALUES(?,?,?,?,?,?,?)""",
-                    (
-                        approval_id, self.company_id, integration_id, tool_name,
-                        rows[0]["arguments_hash"], canonical_json(result), now_iso(),
-                    ),
+                    "UPDATE crm_tool_executions SET result_json=?,executed_at=? WHERE approval_id=?",
+                    (canonical_json(result), now_iso(), approval_id),
                 )
         self.state.record_audit(
             "crm.tool.read" if read_only else "crm.tool.write",

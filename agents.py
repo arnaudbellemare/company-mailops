@@ -126,8 +126,7 @@ class AgentSupervisor:
                     """INSERT INTO routine_assignments(
                     company_id,routine_id,role_id,cadence,review_mode,enabled,config_json,updated_at)
                     VALUES(?,?,?,?, 'review_only',1,'{}',?)
-                    ON CONFLICT(company_id,routine_id) DO UPDATE SET
-                    role_id=excluded.role_id,cadence=excluded.cadence,updated_at=excluded.updated_at""",
+                    ON CONFLICT(company_id,routine_id) DO NOTHING""",
                     (self.company_id, routine_id, role_id, cadence, timestamp),
                 )
 

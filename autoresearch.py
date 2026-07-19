@@ -276,7 +276,7 @@ def freeze_dataset(source_db: str, output: str, gold_file: str) -> Dict[str, Any
             "paid" if "Paid" in workflow else "overdue" if "Overdue" in workflow
             else "unpaid" if "Unpaid" in workflow else "none"
         )
-        invoice_source = "trusted_invoice_event" if invoice or invoice_state != "none" else "unlabeled"
+        invoice_source = "trusted_invoice_event" if invoice else "derived_workflow_state" if invoice_state != "none" else "unlabeled"
         routing = assignments.get(case_key, {})
         routing_label = routing.get("squad_id") if routing.get("routing_status") == "approved" else None
         playbook_label = recommendation.get("playbook_id") if recommendation else None
@@ -335,7 +335,7 @@ def freeze_dataset(source_db: str, output: str, gold_file: str) -> Dict[str, Any
         },
         "label_policy": {
             "keeper_eligible": ["gold", "observed_reply", "observed_task", "automated_reference", "trusted_invoice_event", "operator"],
-            "not_keeper_eligible": ["production_snapshot", "unlabeled"],
+            "not_keeper_eligible": ["production_snapshot", "derived_workflow_state", "unlabeled"],
         },
     }
     _write_json(manifest_path, manifest)
@@ -391,29 +391,27 @@ def _dedupe_key(message: EmailMessage, classification: Classification, candidate
 
 
 def _routing(classification: Classification, candidate: Candidate) -> str:
-    if candidate.routing_mode == "request_first":
-        mapping = {
-            RequestType.PAYMENT: "finance", RequestType.CONTRACTOR: "maintenance",
-            RequestType.SAFETY: "maintenance", RequestType.TENANT: "leasing",
-            RequestType.BOARD: "board-legal", RequestType.LEGAL: "board-legal",
-        }
-        if classification.request_type in mapping:
-            return mapping[classification.request_type]
-    if classification.topic in (Topic.FINANCE, Topic.INVOICES):
-        return "finance"
-    if classification.topic == Topic.CONTRACTORS or classification.request_type == RequestType.SAFETY:
-        return "maintenance"
-    if classification.topic == Topic.TENANTS:
-        return "leasing"
-    if classification.request_type in (RequestType.BOARD, RequestType.LEGAL):
-        return "board-legal"
-    return "operations"
+    mapping = {
+        RequestType.PAYMENT: "finance", RequestType.CONTRACTOR: "maintenance",
+        RequestType.SAFETY: "maintenance", RequestType.TENANT: "leasing",
+        RequestType.BOARD: "board-legal", RequestType.LEGAL: "board-legal",
+    }
+    if candidate.routing_mode == "request_first" and classification.request_type in mapping:
+        return mapping[classification.request_type]
+    squad = mapping.get(classification.request_type, "operations")
+    if classification.topic == Topic.CONTRACTORS:
+        squad = "maintenance"
+    elif classification.topic == Topic.TENANTS:
+        squad = "leasing"
+    elif classification.topic in (Topic.FINANCE, Topic.INVOICES):
+        squad = "finance"
+    return squad
 
 
 def _playbook(classification: Classification, message: EmailMessage, candidate: Candidate) -> str:
     text = message.searchable_text
     if classification.request_type == RequestType.PAYMENT:
-        if re.search(r"paid|pay[eé]|payment received|paiement re[cç]u", text, re.I):
+        if re.search(r"(?<![a-zA-Z])(?<!un)paid\b|(?<![a-zA-Zé])(?<!im)pay[eé]|payment received|paiement re[cç]u", text, re.I):
             return "payment-confirmed"
         if re.search(r"bank|banque|deposit|d[eé]p[oô]t", text, re.I):
             return "missing-banking"
@@ -434,7 +432,6 @@ def _playbook(classification: Classification, message: EmailMessage, candidate: 
     mapping = {
         RequestType.CONTRACTOR: "maintenance-intake", RequestType.TENANT: "access-coordination",
         RequestType.BOARD: "board-approval", RequestType.LEGAL: "coowner-documents",
-        RequestType.SAFETY: "maintenance-intake",
     }
     return mapping.get(classification.request_type, "complaint-acknowledgement")
 

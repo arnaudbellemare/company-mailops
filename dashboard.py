@@ -134,7 +134,13 @@ class ExecutiveDashboard:
             "",
             "## Highest-priority cases",
         ]
-        for case in (data["overdue_cases"] + data["requires_action"])[:15]:
+        seen_case_keys = set()
+        priority_cases = []
+        for case in data["overdue_cases"] + data["requires_action"]:
+            if case["case_key"] not in seen_case_keys:
+                seen_case_keys.add(case["case_key"])
+                priority_cases.append(case)
+        for case in priority_cases[:15]:
             lines.append("- {} — {} — due {}".format(case["case_key"], case["title"], case.get("deadline") or "not set"))
         lines.extend(["", "## Waiting on others"])
         for case in data["waiting_on_others"][:10]:

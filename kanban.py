@@ -935,7 +935,10 @@ class KanbanHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         body = path.read_bytes()
-        content_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        if path.suffix == ".webmanifest":
+            content_type = "application/manifest+json"
+        else:
+            content_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type + ("; charset=utf-8" if content_type.startswith("text/") else ""))
         self.send_header("Content-Length", str(len(body)))
@@ -960,7 +963,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'self'; sandbox")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'self'; sandbox allow-scripts")
         self.end_headers()
         self.wfile.write(payload.content)
 

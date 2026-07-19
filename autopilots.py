@@ -39,21 +39,27 @@ class AutopilotService:
     def definitions(self) -> List[Dict[str, Any]]:
         return self.state.rows("SELECT * FROM autopilots ORDER BY name")
 
+    def _effective_hours(self, definition: Dict[str, Any]) -> float:
+        assignment = self.state.rows(
+            "SELECT cadence FROM routine_assignments WHERE company_id=? AND routine_id=?",
+            (self.supervisor.company_id, definition["id"]),
+        )
+        return float({"hourly": 1, "daily": 24, "weekly": 168}.get(
+            str(assignment[0]["cadence"]) if assignment else "", float(definition["hours"]),
+        ))
+
     def _due(self, definition: Dict[str, Any], now: datetime) -> bool:
         row = self.state.rows("SELECT enabled,last_run_at FROM autopilots WHERE autopilot_id=?", (definition["id"],))[0]
         if not row["enabled"]:
             return False
         assignment = self.state.rows(
-            "SELECT enabled,cadence FROM routine_assignments WHERE company_id=? AND routine_id=?",
+            "SELECT enabled FROM routine_assignments WHERE company_id=? AND routine_id=?",
             (self.supervisor.company_id, definition["id"]),
         )
         if assignment and not assignment[0]["enabled"]:
             return False
         last = parse_time(str(row["last_run_at"] or ""))
-        hours = {"hourly": 1, "daily": 24, "weekly": 168}.get(
-            str(assignment[0]["cadence"]) if assignment else "", float(definition["hours"]),
-        )
-        return not last or now - last >= timedelta(hours=float(hours))
+        return not last or now - last >= timedelta(hours=self._effective_hours(definition))
 
     def _alert(self, definition: Dict[str, Any], match: Dict[str, Any]) -> bool:
         _, created = self.state.upsert_autopilot_alert(
@@ -68,7 +74,8 @@ class AutopilotService:
         rows = self.state.rows(
             """SELECT c.case_key,c.title,c.waiting_for,MAX(cm.occurred_at) AS last_activity
             FROM cases c JOIN case_messages cm ON cm.case_key=c.case_key
-            JOIN task_links tl ON tl.dedupe_key=c.case_key
+            JOIN task_links tl ON (tl.dedupe_key=c.case_key
+              OR tl.source_message_id IN (SELECT message_id FROM case_messages WHERE case_key=c.case_key))
             WHERE c.status='waiting' AND tl.status!='closed' AND cm.occurred_at>=?
             GROUP BY c.case_key HAVING MAX(cm.occurred_at)<=?""", (recent, cutoff),
         )
@@ -89,8 +96,9 @@ class AutopilotService:
     def _contractors(self, now: datetime) -> Iterable[Dict[str, Any]]:
         horizon = (now + timedelta(hours=48)).isoformat()
         rows = self.state.rows(
-            """SELECT c.case_key,c.title,c.deadline FROM cases c
-            JOIN task_links tl ON tl.dedupe_key=c.case_key
+            """SELECT DISTINCT c.case_key,c.title,c.deadline FROM cases c
+            JOIN task_links tl ON (tl.dedupe_key=c.case_key
+              OR tl.source_message_id IN (SELECT message_id FROM case_messages WHERE case_key=c.case_key))
             WHERE c.request_type='contractor' AND c.status!='done' AND tl.status!='closed'
             AND c.deadline>=? AND c.deadline<=?""", (now.isoformat(), horizon),
         )
@@ -112,7 +120,8 @@ class AutopilotService:
         rows = self.state.rows(
             """SELECT DISTINCT c.case_key,c.title,c.deadline FROM cases c
             JOIN case_messages cm ON cm.case_key=c.case_key JOIN messages m ON m.id=cm.message_id
-            JOIN task_links tl ON tl.dedupe_key=c.case_key
+            JOIN task_links tl ON (tl.dedupe_key=c.case_key
+              OR tl.source_message_id IN (SELECT message_id FROM case_messages WHERE case_key=c.case_key))
             WHERE c.status!='done' AND tl.status!='closed' AND c.deadline IS NOT NULL AND c.deadline<?
             AND (LOWER(m.subject||' '||m.body_preview) LIKE '%safety%'
               OR LOWER(m.subject||' '||m.body_preview) LIKE '%sécurité%'
@@ -186,7 +195,7 @@ class AutopilotService:
                 status, detail = "ok", "{} review item(s); {} newly created".format(len(matches), created)
             except Exception as exc:
                 matches, created, status, detail = [], 0, "error", str(exc)
-            next_run = current + timedelta(hours=float(definition["hours"]))
+            next_run = current + timedelta(hours=self._effective_hours(definition))
             self.state.record_autopilot_run(definition["id"], started, status, len(matches), created, detail, next_run.isoformat())
             agent_run_error = ""
             try:
