@@ -123,6 +123,24 @@ Both defect passes found latent traps at the seam. Either commit to one-DB-per-c
 core (a migration project). Drifting between the two is where the next tenant bug
 comes from.
 
+### 4.7 Status update (same night)
+
+Items 4.1–4.3's quick wins are **done**: three fix commits plus repo-root widening are
+deployed via `scripts/deploy-mailops.sh` (tests gate the deploy; scripts/config ship
+too; only the resident kanban service is force-restarted). Nightly integrity-checked
+DB backup (02:30, 14-day retention — first run verified, 217 MB) and nightly
+`retrieval-index` (03:00) are installed. Scanned PDFs now rasterize into the vision
+lane (10-page cap) with correct page numbers. Docs and the `company-mailops` skill
+describe the OCR lane and citability rules; the installed skill copy is synced.
+
+Known wrinkle, accepted: if kanban's process start races a long DB operation, its
+startup seed can exceed the 10 s busy timeout and the first spawn dies; launchd
+relaunches it and the service comes up healthy. Observed only when a deploy restart
+coincided with a manually triggered backup; the nightly schedule does not reproduce it.
+
+Still open: the decisions (multi-tenant posture, send path, CRM integration), CallOps
+telephony, CI, JS tests, and the deliberate deferred-defect list.
+
 ## 5. Suggested order of work
 
 1. **Commit + deploy + restart services** (closes 4.1, likely cures the autopilot
