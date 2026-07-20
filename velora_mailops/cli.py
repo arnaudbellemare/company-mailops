@@ -654,6 +654,38 @@ def command_document_ocr_configure(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_tagging_evaluate(args: argparse.Namespace) -> int:
+    from .semantic_tags import evaluate_holdout
+    report = evaluate_holdout(
+        StateStore(args.db), args.model, limit=args.limit,
+        neighbours=args.neighbours, vote_threshold=args.threshold,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def command_tagging_review(args: argparse.Namespace) -> int:
+    from .semantic_tags import review_fallback
+    report = review_fallback(
+        StateStore(args.db), args.company, args.model, limit=args.limit,
+        neighbours=args.neighbours, vote_threshold=args.threshold,
+    )
+    if args.summary_only:
+        report["suggestions"] = report["suggestions"][:10]
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def command_tagging_apply(args: argparse.Namespace) -> int:
+    from .semantic_tags import apply_suggestions
+    report = apply_suggestions(
+        StateStore(args.db), args.company, args.model, actor=args.by, limit=args.limit,
+        neighbours=args.neighbours, vote_threshold=args.threshold,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def command_retrieval_index(args: argparse.Namespace) -> int:
     client = OllamaEmbeddingClient(args.model, args.endpoint, timeout=args.timeout)
     result = EmbeddingIndexer(StateStore(args.db), client).index(args.batch_size, args.limit)
@@ -1016,6 +1048,20 @@ def parser() -> argparse.ArgumentParser:
     ocr_config.add_argument("--disable", action="store_true")
     ocr_config.add_argument("--by", required=True)
     ocr_config.set_defaults(func=command_document_ocr_configure)
+    tagging_shared = dict(default=None)
+    tagging_eval = sub.add_parser("tagging-evaluate", help="Holdout evaluation: can embedding-kNN recover the rule-anchored topics?")
+    tagging_review = sub.add_parser("tagging-review", help="Shadow report: semantic tag suggestions for fallback-classified mail (read-only)")
+    tagging_apply = sub.add_parser("tagging-apply", help="Retag fallback messages whose suggestion clears the vote threshold; audited per message")
+    for item in (tagging_eval, tagging_review, tagging_apply):
+        item.add_argument("--model", default=DEFAULT_EMBEDDING_MODEL)
+        item.add_argument("--limit", type=int, default=200)
+        item.add_argument("--neighbours", type=int, default=12)
+        item.add_argument("--threshold", type=float, default=0.7)
+    tagging_eval.set_defaults(func=command_tagging_evaluate)
+    tagging_review.add_argument("--summary-only", action="store_true")
+    tagging_review.set_defaults(func=command_tagging_review)
+    tagging_apply.add_argument("--by", required=True)
+    tagging_apply.set_defaults(func=command_tagging_apply)
     retrieval_index = sub.add_parser("retrieval-index", help="Index private messages with tenant-local semantic embeddings")
     retrieval_index.add_argument("--model", default=DEFAULT_EMBEDDING_MODEL)
     retrieval_index.add_argument("--endpoint", default="http://127.0.0.1:11434")

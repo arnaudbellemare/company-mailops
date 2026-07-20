@@ -35,7 +35,11 @@ from velora_mailops.models import (
 )
 from velora_mailops.pipedrive_mcp import PipedriveClient, PipedriveMCPServer
 from velora_mailops.privacy import redact, sanitize_audit_payload
+from velora_mailops.retrieval import _pack_vector
 from velora_mailops.sales_sync import SalesSyncService
+from velora_mailops.semantic_tags import (
+    SemanticTagAssist, apply_suggestions, evaluate_holdout,
+)
 from velora_mailops.tasks import due_date
 
 
@@ -531,6 +535,101 @@ class RemainingFindingsTest(unittest.TestCase):
     def test_alert_status_values_are_bounded(self):
         self.assertIn("resolved", ALERT_STATUSES)
         self.assertNotIn("arbitrary-status", ALERT_STATUSES)
+
+
+class SemanticTagAssistTest(unittest.TestCase):
+    """Embedding-kNN tag assist: pool weighting, corroboration, and abstention."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "state.db"))
+        self.model = "test-embed"
+        now = datetime(2026, 7, 19, tzinfo=timezone.utc).isoformat()
+        with self.state.connect() as connection:
+            def add(mid, topic, rule, conf, sender, vector, folder="inbox"):
+                connection.execute(
+                    """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,
+                    subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,
+                    task_key,web_link,last_seen_at,source_folder,body_preview,language,
+                    recipients_json,has_attachments)
+                    VALUES(?,?,?,?,?,?,?,?,'[]','[]',?,?,'','',?,?,?,'en','[]',0)""",
+                    (mid, mid, "cv-" + mid, now, sender, mid, mid, topic, conf, rule, now, folder, mid),
+                )
+                connection.execute(
+                    """INSERT INTO message_embeddings(message_id,model,dimensions,vector_blob,
+                    content_hash,updated_at) VALUES(?,?,?,?,?,?)""",
+                    (mid, self.model, len(vector), _pack_vector(vector), mid, now),
+                )
+            # Anchored pool: a dominant Reports cluster and a small Invoices cluster.
+            for index in range(8):
+                add("report-{}".format(index), "Reports", "connecteam-report", 0.99,
+                    "noreply@reports.example", [1.0, 0.0, 0.05 * index])
+            for index in range(2):
+                add("invoice-{}".format(index), "Invoices", "square-invoice-created", 0.99,
+                    "billing@squareup.example", [0.0, 1.0, 0.05 * index])
+            # Fallback message semantically near the invoice cluster, sent from the
+            # invoice cluster's domain.
+            add("target-corroborated", "Business / Partnerships", "fallback-review", 0.62,
+                "billing@squareup.example", [0.02, 0.98, 0.0])
+            # Fallback message genuinely between the clusters, from an unknown
+            # human domain: neither cluster wins a clear vote and no signal
+            # corroborates, so the assist must abstain.
+            add("target-uncorroborated", "Tenants / Leasing", "fallback-review", 0.62,
+                "someone@tenant.example", [0.45, 0.62, 0.64])
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _assist(self):
+        return SemanticTagAssist(self.state, self.model, neighbours=6, vote_threshold=0.55)
+
+    def test_corroborated_suggestion_is_made_with_evidence(self):
+        suggestion = self._assist().suggest("target-corroborated")
+        self.assertIsNotNone(suggestion)
+        self.assertEqual(suggestion.suggested_topic, "Invoices")
+        self.assertTrue(any("sender_domain_in_topic" in s for s in suggestion.signals))
+        self.assertTrue(suggestion.neighbours)
+
+    def test_uncorroborated_ambiguous_message_abstains(self):
+        # Near the cluster but from an unknown domain and below the strict
+        # similarity bar: the assist must stay silent rather than guess.
+        suggestion = self._assist().suggest("target-uncorroborated")
+        self.assertIsNone(suggestion)
+
+    def test_attachment_facts_count_as_corroboration(self):
+        suggestion = self._assist().suggest(
+            "target-uncorroborated", attachment_topics=["Invoices"],
+        )
+        self.assertIsNotNone(suggestion)
+        self.assertIn("attachment_fact:Invoices", suggestion.signals)
+
+    def test_anchored_messages_are_never_second_guessed(self):
+        self.assertIsNone(self._assist().suggest("report-0"))
+        # report-0 is not fallback-classified, so apply must never touch it —
+        # suggest() returning None is what guarantees that upstream.
+
+    def test_holdout_recovers_anchored_labels(self):
+        report = evaluate_holdout(self.state, self.model, limit=50, neighbours=6, vote_threshold=0.55)
+        self.assertEqual(report["pool_size"], 10)
+        self.assertIsNotNone(report["precision_when_deciding"])
+        self.assertGreaterEqual(report["precision_when_deciding"], 0.9)
+
+    def test_apply_only_touches_fallback_and_audits(self):
+        report = apply_suggestions(
+            self.state, "gestion-velora", self.model, actor="operator",
+            limit=50, neighbours=6, vote_threshold=0.55,
+        )
+        applied_ids = {item["message_id"] for item in report["applied"]}
+        self.assertIn("target-corroborated", applied_ids)
+        row = self.state.rows("SELECT topic, rule_id FROM messages WHERE id='target-corroborated'")[0]
+        self.assertEqual(row["topic"], "Invoices")
+        self.assertEqual(row["rule_id"], "semantic-assist")
+        untouched = self.state.rows("SELECT topic FROM messages WHERE id='report-0'")[0]
+        self.assertEqual(untouched["topic"], "Reports")
+        audits = self.state.rows(
+            "SELECT COUNT(*) AS count FROM audit_events WHERE action='tagging.semantic.apply'"
+        )[0]["count"]
+        self.assertEqual(audits, len(applied_ids))
 
 
 if __name__ == "__main__":

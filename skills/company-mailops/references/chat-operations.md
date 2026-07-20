@@ -70,3 +70,14 @@ Supported board columns are `triage`, `today`, `in_progress`, `waiting`, and `do
   line-level box and are citable; `unlimited-ocr-ollama-text` facts have `citable: false`
   and an empty bbox — treat them as leads requiring human verification, never as proof
   of an amount, invoice state, or commitment.
+
+## Semantic tag assist
+
+- 43% of mail lands on the `fallback-review` rule; the assist votes a better topic
+  using each message's local embedding against rule-anchored neighbours, plus
+  attachment-fact and sender-domain corroboration. It never overrides an anchored
+  rule's verdict and abstains without corroboration or an unambiguous match.
+- `tagging-evaluate` — holdout: can the kNN recover the trusted labels? (go/no-go)
+- `tagging-review` — read-only shadow report of suggestions with neighbour evidence.
+- `tagging-apply --by <operator>` — retags accepted fallback messages; every change
+  audited as `tagging.semantic.apply` with its evidence, reversible via the audit trail.
