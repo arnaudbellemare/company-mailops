@@ -48,10 +48,24 @@ Extraction runs only when the operator chooses **Extract facts**. It uses local 
 - `tesseract` TSV output for image OCR.
 - optional `FrankenOCR` structured JSON as an offline fallback when a scanned PDF or complex image
   yields no usable text. MailOps does not download its model automatically.
+- optional **vision OCR** as the last lane: a local model (e.g. `frob/unlimited-ocr:Q8_0`)
+  served by the loopback Ollama daemon. Off unless configured with
+  `document-ocr-configure --model <tag> --by <operator>` (loopback endpoint enforced;
+  `--disable` turns it off; every change is audited as `document.ocr.configure`).
+  Scanned PDFs are rasterized page by page with `pdftoppm` (first 10 pages) before
+  entering this lane.
 
 No document is sent to a cloud OCR service. Initial field patterns cover invoice number, unit,
 amount, and due date. Every proposal records confidence, page, normalized bounding rectangle,
 source excerpt, extractor/version, document revision, and extraction revision.
+
+Vision-OCR grounding and citability: the model's `ocr` task prompt returns grounded
+lines (`text [x1, y1, x2, y2]…` in a 0–1000 space), so facts from grounded output carry
+a real **line-level** box and remain citable (extractor `unlimited-ocr-ollama`). Output
+with no parseable boxes degrades to extractor `unlimited-ocr-ollama-text`: its facts
+have an empty bbox and `citable: false`, and must be treated like Loci answers without
+source-level citations — leads that require human verification, never proof of a
+business fact.
 
 The evidence review surface follows a source-and-facts split:
 

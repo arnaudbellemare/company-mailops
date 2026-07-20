@@ -36,8 +36,11 @@ case "${1:-}" in
   autopilots)
     exec /usr/bin/python3 -m velora_mailops --db var/mailops.db autopilots-run
     ;;
+  retrieval-index)
+    exec /usr/bin/python3 -m velora_mailops --db var/mailops.db retrieval-index
+    ;;
   *)
-    echo "usage: $0 {sync|backfill|daily|followups|weekly|review|autopilots}" >&2
+    echo "usage: $0 {sync|backfill|daily|followups|weekly|review|autopilots|retrieval-index}" >&2
     exit 64
     ;;
 esac

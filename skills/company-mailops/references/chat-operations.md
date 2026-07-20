@@ -56,3 +56,17 @@ Supported board columns are `triage`, `today`, `in_progress`, `waiting`, and `do
 - “Remind me to call the client” → create/deduplicate the Beads follow-up and preview/import `voice-propose --intent schedule_callback` for the native reminder.
 - “Book the visit Tuesday” → create the Beads visit follow-up and preview/import `voice-propose --intent schedule_appointment`; exact time, attendees, and location remain reviewed.
 - “Read me the client status” → `client-brief --speak`; Commander-1 cleans dictation, while local macOS TTS plays the result as a separate stage.
+
+## Document evidence and OCR
+
+- Attachment facts (invoice number, unit, amount, due date) come from the local extraction
+  chain: `pdftotext -bbox` → `tesseract` → optional FrankenOCR → optional vision OCR
+  (loopback Ollama). Nothing is sent to a cloud OCR service.
+- The vision lane is enabled per company with
+  `document-ocr-configure --model <ollama-tag> --by <operator>` and disabled with
+  `--disable`; changes are audited as `document.ocr.configure`. Scanned PDFs are
+  rasterized (first 10 pages) before entering this lane.
+- Trust facts by their citability: extractor `unlimited-ocr-ollama` facts carry a real
+  line-level box and are citable; `unlimited-ocr-ollama-text` facts have `citable: false`
+  and an empty bbox — treat them as leads requiring human verification, never as proof
+  of an amount, invoice state, or commitment.
