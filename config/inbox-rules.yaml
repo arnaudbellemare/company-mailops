@@ -1,0 +1,136 @@
+version: 1
+mode: shadow
+mailbox: info@gestionvelora.com
+
+defaults:
+  preserve_existing_categories: true
+  auto_send: false
+  auto_delete: false
+  move_messages: false
+  low_confidence_category: Needs Review
+
+rules:
+  - id: square-invoice-paid
+    priority: 10
+    match:
+      from: invoicing@messaging.squareup.com
+      subject_any: ["Paiement d’une facture", "Invoice payment", "facture payée"]
+    add_categories: [Invoices, Paid]
+    remove_categories: [Unpaid, Overdue]
+    task:
+      action: update
+      key: "square:{invoice_number}"
+      close_only_when: "payment reconciled and fulfillment complete"
+
+  - id: square-invoice-created
+    priority: 20
+    match:
+      from: invoicing@messaging.squareup.com
+      subject_any: ["Création d’une nouvelle facture", "New invoice"]
+    add_categories: [Invoices, Unpaid]
+    task:
+      action: upsert
+      key: "square:{invoice_number}"
+
+  - id: square-invoice-reminder-or-failure
+    priority: 30
+    match:
+      from: invoicing@messaging.squareup.com
+      subject_any: ["rappel", "reminder", "failed", "échec"]
+    add_categories: [Invoices, Unpaid, Action Needed]
+    task:
+      action: upsert
+      key: "square:{invoice_number}"
+
+  - id: upperbee-deposit-error
+    priority: 40
+    match:
+      from: noreply@upperbee.com
+      subject_any: ["Erreur pendant l'encaissement d'un dépôt", "deposit error"]
+    add_categories: [Finance / Payments, Action Needed]
+    task:
+      action: upsert
+      key: "upperbee-deposit:{deposit_id}"
+
+  - id: upperbee-actions-required
+    priority: 50
+    match:
+      from: noreply@upperbee.com
+      subject_regex: "^[0-9]+ actions required$"
+    add_categories: [Reports, Action Needed]
+    task:
+      action: decompose
+      child_key: "upperbee-request:{request_id}"
+
+  - id: connecteam-report
+    priority: 60
+    match:
+      from: noreply@reports.connecteam.com
+    add_categories: [Reports]
+    task:
+      action: none_unless_exception
+
+  - id: expedibox-system
+    priority: 70
+    match:
+      from: postmaster@notice.expedibox.com
+    add_categories: [Reports]
+    task:
+      action: none_unless_human_failure
+
+  - id: social-notifications
+    priority: 80
+    match:
+      from_domain_any:
+        - linkedin.com
+        - instagram.com
+        - facebookmail.com
+        - luma-mail.com
+        - eventbrite.com
+    add_categories: [Social]
+    task:
+      action: none
+
+  - id: financial-exception
+    priority: 90
+    match:
+      from_domain_any: [payments.interac.ca, hydro.qc.ca, stripe.com, desjardins.com]
+      subject_any: ["expire", "failed", "échec", "responsabilité", "overdue", "suspension"]
+    add_categories: [Finance / Payments, Action Needed]
+    task:
+      action: upsert
+      key: "finance:{sender}:{normalized_subject}"
+
+  - id: human-request
+    priority: 1000
+    match:
+      sender_type: human
+      request_signal: true
+    add_categories: [Action Needed]
+    topic: classify_from_context
+    task:
+      action: upsert
+      key_order:
+        - external_request_id
+        - outlook_conversation_id
+        - "{property}:{unit}:{request_type}:{requester}"
+
+workflow_transitions:
+  approved_reply_sent:
+    remove_categories: [Action Needed, Draft Ready]
+    add_categories: [Waiting on Reply]
+  verified_resolution:
+    remove_categories: [Action Needed, Waiting on Reply, Draft Ready, Needs Review]
+    add_categories: [Done]
+  draft_created:
+    add_categories: [Draft Ready]
+  follow_up_due:
+    remove_categories: [Waiting on Reply]
+    add_categories: [Action Needed]
+
+slas:
+  safety_or_lockout: {first_review_hours: 1, follow_up_hours: 4}
+  payment_or_legal_deadline: {first_review_hours: 4, follow_up_hours: 24}
+  tenant_or_coowner: {first_review_business_hours: 8, follow_up_business_hours: 16}
+  contractor: {first_review_business_hours: 8, follow_up_business_hours: 24}
+  board_decision: {first_review_business_hours: 8, follow_up: agreed_checkpoint}

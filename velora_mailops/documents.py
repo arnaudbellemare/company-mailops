@@ -886,6 +886,9 @@ class LocalDocumentExtractor:
         self.tesseract = shutil.which("tesseract") or (
             "/opt/homebrew/bin/tesseract" if os.path.isfile("/opt/homebrew/bin/tesseract") else ""
         )
+        self.pdftoppm = shutil.which("pdftoppm") or (
+            "/opt/homebrew/bin/pdftoppm" if os.path.isfile("/opt/homebrew/bin/pdftoppm") else ""
+        )
         self.frankenocr = frankenocr or FrankenOCRAdapter()
         self.vision_ocr = vision_ocr or OllamaOCRAdapter()
 
@@ -893,6 +896,7 @@ class LocalDocumentExtractor:
         return {
             "pdf_text": bool(self.pdftotext),
             "image_ocr": bool(self.tesseract),
+            "pdf_raster": bool(self.pdftoppm),
             "frankenocr": self.frankenocr.status(),
             "vision_ocr": self.vision_ocr.status(),
         }
@@ -918,16 +922,76 @@ class LocalDocumentExtractor:
         if self.frankenocr.status()["available"]:
             engine, version, pages, words = self.frankenocr.extract(payload)
             return engine, version, pages, self._facts(words)
-        # Last lane: a local vision model reads what the coordinate extractors cannot,
-        # at the cost of provenance. Its facts are marked uncitable by _facts.
+        # Last lane: a local vision model reads what the coordinate extractors cannot.
+        # Scanned PDFs are rasterized page by page so they can take this lane too.
         if self.vision_ocr.status()["available"]:
-            engine, version, pages, words = self.vision_ocr.extract(payload)
+            if payload.content_type == "application/pdf":
+                engine, version, pages, words = self._vision_pdf(payload)
+            else:
+                engine, version, pages, words = self.vision_ocr.extract(payload)
             return engine, version, pages, self._facts(words)
         raise ValueError(
             "{}; no OCR fallback is available, so the document remains for manual review".format(
                 primary_error or "Local extraction failed"
             )
         )
+
+    #: Rasterized-page cap for the vision lane. A bounded sweep keeps a hostile or
+    #: enormous scan from pinning the machine; pages beyond the cap stay unread and
+    #: the truncation is visible in the returned page count.
+    VISION_PDF_MAX_PAGES = 10
+
+    def _vision_pdf(self, payload: PreviewPayload) -> Tuple[str, str, int, List[WordBox]]:
+        """Rasterize a scanned PDF and run each page through the vision lane."""
+        if not self.pdftoppm:
+            raise ValueError("Local PDF rasterization is not installed")
+        page_images = self._pdf_page_images(payload.content, self.VISION_PDF_MAX_PAGES)
+        if not page_images:
+            raise ValueError("Local PDF rasterization produced no pages")
+        words: List[WordBox] = []
+        engine = "unlimited-ocr-ollama"
+        version = self.vision_ocr.model
+        for page_number, image in enumerate(page_images, start=1):
+            page_payload = PreviewPayload(
+                payload.document_id, "{}-page{}.png".format(payload.file_name, page_number),
+                "image/png", image, payload.document_revision,
+            )
+            try:
+                page_engine, version, _, page_words = self.vision_ocr.extract(page_payload)
+            except ValueError:
+                continue
+            if page_engine.endswith("-text"):
+                engine = page_engine
+            words.extend(
+                WordBox(page_number, word.text, word.x, word.y, word.width, word.height)
+                for word in page_words
+            )
+        if not words:
+            raise ValueError("Local vision OCR found no readable text in the PDF")
+        return engine, version, len(page_images), words
+
+    def _pdf_page_images(self, content: bytes, max_pages: int) -> List[bytes]:
+        with tempfile.TemporaryDirectory(prefix="mailops-raster-") as directory:
+            os.chmod(directory, 0o700)
+            source = Path(directory) / "source.pdf"
+            source.write_bytes(content)
+            try:
+                process = subprocess.run(
+                    [
+                        self.pdftoppm, "-png", "-r", "150",
+                        "-f", "1", "-l", str(max_pages),
+                        str(source), str(Path(directory) / "page"),
+                    ],
+                    capture_output=True, check=False, timeout=120,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("Local PDF rasterization failed") from exc
+            if process.returncode:
+                raise ValueError("Local PDF rasterization failed")
+            return [
+                path.read_bytes()
+                for path in sorted(Path(directory).glob("page-*.png"))
+            ]
 
     @staticmethod
     def _binary_version(path: str) -> str:

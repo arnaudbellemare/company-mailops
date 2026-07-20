@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.gestionvelora.mailops.kanban</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-m</string>
+    <string>velora_mailops.kanban</string>
+    <string>--db</string>
+    <string>/Users/cno/Library/Application Support/GestionVeloraMailOps/var/mailops.db</string>
+    <string>--workspace</string>
+    <string>/Users/cno/Documents/Codex/2026-07-16/outlook-email-plugin-outlook-email-openai</string>
+    <string>--host</string><string>127.0.0.1</string>
+    <string>--port</string><string>8765</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONPATH</key><string>/Users/cno/Library/Application Support/GestionVeloraMailOps</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/Users/cno/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>MS_GRAPH_TENANT_ID</key><string>083236bf-8a33-410c-8ebf-d5bc09b53f12</string>
+    <key>MS_GRAPH_CLIENT_ID</key><string>8865e8b7-955e-463f-bc43-702d3efa4021</string>
+    <key>MS_GRAPH_MAILBOX</key><string>info@gestionvelora.com</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>/Users/cno/Library/Application Support/GestionVeloraMailOps/var/log/kanban.log</string>
+  <key>StandardErrorPath</key><string>/Users/cno/Library/Application Support/GestionVeloraMailOps/var/log/kanban.error.log</string>
+</dict>
+</plist>

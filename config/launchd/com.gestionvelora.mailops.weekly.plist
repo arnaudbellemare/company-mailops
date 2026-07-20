@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.gestionvelora.mailops.weekly</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/zsh</string>
+    <string>/Users/cno/Library/Application Support/GestionVeloraMailOps/scripts/run_mailops.sh</string>
+    <string>weekly</string>
+  </array>
+  <key>StartCalendarInterval</key><dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>8</integer><key>Minute</key><integer>30</integer></dict>
+  <key>StandardOutPath</key><string>/Users/cno/Library/Application Support/GestionVeloraMailOps/var/log/weekly.log</string>
+  <key>StandardErrorPath</key><string>/Users/cno/Library/Application Support/GestionVeloraMailOps/var/log/weekly.error.log</string>
+</dict></plist>

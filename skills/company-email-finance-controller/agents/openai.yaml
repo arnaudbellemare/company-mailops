@@ -1,0 +1,4 @@
+interface:
+  display_name: "Company Email Finance Controller"
+  short_description: "Reconcile invoice and payment email workflows"
+  default_prompt: "Review invoice and payment email cases, reconcile evidence, and prepare approval-safe finance actions."

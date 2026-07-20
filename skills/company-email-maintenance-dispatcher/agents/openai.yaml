@@ -1,0 +1,4 @@
+interface:
+  display_name: "Company Email Maintenance Dispatcher"
+  short_description: "Coordinate maintenance, contractors, and safety"
+  default_prompt: "Review maintenance email cases, coordinate evidence-backed next actions, and escalate safety or approval-sensitive decisions."

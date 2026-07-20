@@ -1,0 +1,43 @@
+#!/bin/zsh
+set -eu
+
+ROOT="${0:A:h:h}"
+BEADS_WORKSPACE="/Users/cno/Documents/Codex/2026-07-16/outlook-email-plugin-outlook-email-openai"
+export PYTHONPATH="$ROOT"
+export PATH="/Users/cno/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export MS_GRAPH_TENANT_ID="083236bf-8a33-410c-8ebf-d5bc09b53f12"
+export MS_GRAPH_CLIENT_ID="8865e8b7-955e-463f-bc43-702d3efa4021"
+
+mkdir -p "$ROOT/var/log"
+cd "$ROOT"
+
+case "${1:-}" in
+  sync)
+    exec /usr/bin/python3 -m velora_mailops --db var/mailops.db graph-sync \
+      --mailbox info@gestionvelora.com --folders inbox sentitems --limit 100 \
+      --workspace "$BEADS_WORKSPACE" --beads-parent gvmail-p0x --create-tasks --summary-only
+    ;;
+  backfill)
+    exec /usr/bin/python3 -m velora_mailops --db var/mailops.db graph-sync \
+      --mailbox info@gestionvelora.com --folders inbox sentitems --limit 10000 --summary-only --preview-only
+    ;;
+  daily)
+    exec /usr/bin/python3 -m velora_mailops --db var/mailops.db daily-summary
+    ;;
+  followups)
+    exec /usr/bin/python3 -m velora_mailops --db var/mailops.db followups
+    ;;
+  weekly)
+    exec /usr/bin/python3 -m velora_mailops --db var/mailops.db weekly-summary
+    ;;
+  review)
+    exec /usr/bin/python3 -m velora_mailops --db var/mailops.db shadow-review --days 7
+    ;;
+  autopilots)
+    exec /usr/bin/python3 -m velora_mailops --db var/mailops.db autopilots-run
+    ;;
+  *)
+    echo "usage: $0 {sync|backfill|daily|followups|weekly|review|autopilots}" >&2
+    exit 64
+    ;;
+esac

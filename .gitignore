@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+var/
+work/
+outputs/
+.beads/
+.memoire/
+velora_mailops/.memoire/
+*.log

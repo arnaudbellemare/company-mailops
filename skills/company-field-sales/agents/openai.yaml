@@ -1,0 +1,4 @@
+interface:
+  display_name: "Company Field Sales"
+  short_description: "Run field sales from chat or voice"
+  default_prompt: "Use $company-field-sales to review my sales day and safely progress the next client actions."

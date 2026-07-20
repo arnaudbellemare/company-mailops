@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "velora-mailops"
+version = "0.1.0"
+description = "Tenant-scoped, approval-first company email and task operations"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+velora-mailops = "velora_mailops.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["velora_mailops*"]
