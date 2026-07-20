@@ -28,7 +28,10 @@ def due_date(message: EmailMessage, classification: Classification) -> datetime:
         except ValueError:
             return fallback
         if message.received_at.date() <= parsed.date() <= (message.received_at + timedelta(days=730)).date():
-            return parsed
+            # A bare date parses to midnight, which for a same-day deadline is already
+            # in the past — the task would be created overdue and remind immediately.
+            # Read a bare date as the end of that day, never earlier than receipt.
+            return max(parsed + timedelta(hours=23, minutes=59), message.received_at)
     return fallback
 
 

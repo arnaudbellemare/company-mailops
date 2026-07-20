@@ -21,6 +21,31 @@ from .sales import SalesActivityInput, SalesRecordService, normalize_channel, st
 MAX_RECORDING_BYTES = 100 * 1024 * 1024
 CALL_STATES = {"proposed", "approved", "media_ready", "ringing", "active", "completed", "failed", "cancelled"}
 SPEAKER_ROLES = {"agent", "customer", "prospect", "unknown"}
+# Statuses in which a call is live enough to accept transcript or recording data.
+# `completed`, `cancelled`, and `failed` are deliberately excluded.
+LIVE_CALL_STATUSES = {"media_ready", "ringing", "active"}
+_FALSE_TEXT = {"false", "0", "no", "off", "none", "null", ""}
+
+
+def _attested(value: Any) -> bool:
+    """Strict truthiness for an operator attestation.
+
+    ``bool("false")`` is ``True``, which would let the string "false" satisfy a
+    do-not-call check, so textual negatives are resolved explicitly.
+    """
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE_TEXT
+    return bool(value)
+
+
+def _confidence(value: Any) -> float:
+    """Transcript confidence, tolerating an explicit null or unparseable value."""
+    if value is None:
+        return 1.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 1.0
 
 
 def _parse_json(value: Any, fallback: Any) -> Any:
@@ -224,7 +249,10 @@ class CallOpsService:
                 raise ValueError("Outbound call is blocked by the contact consent state")
             if "granted" in statuses:
                 outbound_basis = "crm_phone_consent_granted"
-            elif bool(arguments.get("do_not_call_checked")) and str(arguments.get("contact_basis") or "").strip():
+            elif _attested(arguments.get("do_not_call_checked")) and str(arguments.get("contact_basis") or "").strip():
+                # Calling-window rules govern cold outreach. Returning a call from a
+                # contact who has granted consent is deliberately not restricted.
+                self._require_allowed_hours(policy)
                 outbound_basis = redact(str(arguments.get("contact_basis")))[:500]
             else:
                 raise ValueError("Outbound prospecting requires a documented contact basis and do-not-call check")
@@ -319,7 +347,9 @@ class CallOpsService:
             ).rowcount
         if not updated:
             current = self._session(call_id)
-            if current["status"] not in {"media_ready", "ringing", "active", "completed"}:
+            # A finished call must not report itself newly media_ready; only a session
+            # already in a live state is a tolerable idempotent replay.
+            if current["status"] not in LIVE_CALL_STATUSES:
                 raise ValueError("Call session is {} and cannot become media_ready".format(current["status"]))
         result = {
             "status": "media_ready", "call_id": call_id, "approval_id": approval_id,
@@ -330,10 +360,45 @@ class CallOpsService:
         self._record_execution(exact["operation_id"], approval_id, request, "call.session.start", result)
         return result
 
+    def _require_allowed_hours(self, policy: Mapping[str, Any], now: Optional[datetime] = None) -> None:
+        """Enforce the calling window the company policy declares.
+
+        ``allowed_hours_json`` was seeded but never checked, so the outbound
+        time-window control the policy implies did not exist. An unparseable or
+        absent window is treated as "no restriction" rather than a hard block.
+        """
+        window = _parse_json(policy["allowed_hours_json"] if "allowed_hours_json" in policy.keys() else "", {})
+        if not isinstance(window, dict):
+            return
+        span = str(window.get("weekdays") or "").strip()
+        if not span or "-" not in span:
+            return
+        moment = now or datetime.now(timezone.utc)
+        zone = str(window.get("timezone") or "").strip()
+        if zone:
+            try:
+                from zoneinfo import ZoneInfo
+
+                moment = moment.astimezone(ZoneInfo(zone))
+            except Exception:
+                return
+        try:
+            start_text, end_text = span.split("-", 1)
+            start = datetime.strptime(start_text.strip(), "%H:%M").time()
+            end = datetime.strptime(end_text.strip(), "%H:%M").time()
+        except ValueError:
+            return
+        if moment.weekday() >= 5 or not (start <= moment.time() <= end):
+            raise ValueError(
+                "Outbound calling is outside the {} window allowed by company policy".format(span)
+            )
+
     def append_transcript(self, call_id: str, ingestion_id: str, segments: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         session = self._session(call_id)
-        if session["status"] not in {"media_ready", "ringing", "active", "completed"}:
-            raise ValueError("Call transcript cannot be added before session approval")
+        # Appending after completion bumps the transcript revision and silently
+        # invalidates any in-flight outcome proposal, so a finished call is closed.
+        if session["status"] not in LIVE_CALL_STATUSES:
+            raise ValueError("Call session is {} and cannot accept transcript segments".format(session["status"]))
         if not segments or len(segments) > 100:
             raise ValueError("Provide between one and 100 transcript segments")
         ingestion_id = stable_id("transcript-batch", ingestion_id)
@@ -396,7 +461,7 @@ class CallOpsService:
                             redact(str(raw.get("speaker_label") or role))[:120], role, start_ms, end_ms,
                             redact(raw_text)[:10000], redact(cleaned)[:10000],
                             str(raw.get("language") or session["language"] or "")[:20],
-                            min(1.0, max(0.0, float(raw.get("confidence", 1.0)))),
+                            min(1.0, max(0.0, _confidence(raw.get("confidence", 1.0)))),
                             int(bool(raw.get("is_final", True))), timestamp,
                         ),
                     )
@@ -462,6 +527,10 @@ class CallOpsService:
 
     def ingest_recording(self, call_id: str, content: bytes, reported_type: str, duration_ms: int = 0) -> Dict[str, Any]:
         session = self._session(call_id)
+        # Assert the session lifecycle independently rather than relying on the
+        # transcript gate: a cancelled or unapproved call must never accept audio.
+        if session["status"] not in LIVE_CALL_STATUSES:
+            raise ValueError("Call session is {} and cannot accept a recording".format(session["status"]))
         if session["consent_status"] != "granted" or session["recording_state"] not in {"consented", "recording", "stored"}:
             raise ValueError("Recording ingestion requires explicit recorded consent")
         if not content or len(content) > MAX_RECORDING_BYTES:
@@ -612,7 +681,10 @@ class CallOpsService:
                         WHERE c.company_id=? AND c.channel_type='email' AND c.normalized_value=? AND p.deleted_at IS NULL""",
                         (self.company_id, email.lower()),
                     ):
-                        candidates.append({"person_id": row["person_id"], "display_name": row["display_name"], "confidence": 0.95, "evidence": "email_spoken_in_call"})
+                        # An address merely spoken during a call is a lead, not proof of
+                        # identity: the speaker may be naming a third party. Kept below
+                        # the auto-resolve threshold so a human confirms it.
+                        candidates.append({"person_id": row["person_id"], "display_name": row["display_name"], "confidence": 0.6, "evidence": "email_spoken_in_call"})
             unique = {item["person_id"]: item for item in sorted(candidates, key=lambda item: item["confidence"])}
             ranked = sorted(unique.values(), key=lambda item: (-item["confidence"], item["display_name"]))
             if len(ranked) == 1 and ranked[0]["confidence"] >= 0.95:

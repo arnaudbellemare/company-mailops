@@ -82,8 +82,12 @@ def normalize_subject(subject: str) -> str:
 
 
 class BusinessMemory:
-    def __init__(self, state: StateStore, seed_playbooks: bool = True) -> None:
+    def __init__(
+        self, state: StateStore, seed_playbooks: bool = True,
+        company_id: str = "gestion-velora",
+    ) -> None:
         self.state = state
+        self.company_id = company_id
         for squad in SQUADS:
             self.state.seed_squad(squad)
         if seed_playbooks:
@@ -214,7 +218,7 @@ class BusinessMemory:
         approved = bool(stored and stored[0]["approved"])
         draft = DraftGenerator().propose(message, classification)
         settings_rows = self.state.rows(
-            "SELECT settings_json FROM companies WHERE company_id='gestion-velora'"
+            "SELECT settings_json FROM companies WHERE company_id=?", (self.company_id,)
         )
         settings = json.loads(settings_rows[0]["settings_json"] or "{}") if settings_rows else {}
         retrieval = None
@@ -227,7 +231,9 @@ class BusinessMemory:
                     endpoint=str(settings.get("retrieval_embedding_endpoint") or "http://127.0.0.1:11434"),
                     timeout=2.0,
                 )
-            retrieval = HybridCorrespondenceRetriever(self.state, embedding_client=embedding_client).retrieve(
+            retrieval = HybridCorrespondenceRetriever(
+                self.state, company_id=self.company_id, embedding_client=embedding_client,
+            ).retrieve(
                 "{}\n{}".format(normalize_subject(message.subject), message.body_preview[:1200]),
                 message_id=message.id, case_key=case_key, lane_limit=3, candidate_limit=30,
             )
@@ -265,7 +271,11 @@ class BusinessMemory:
         missing = []
         for fact in playbook["required_facts"]:
             simple = fact.lower().replace(" date", "")
-            if simple not in text and not (
+            # Match on a word boundary: an unbounded substring test reports "unit" as
+            # present because the body says "community", silently concluding a required
+            # fact is known and dropping it from the approval reasons.
+            present = bool(re.search(r"\b{}\b".format(re.escape(simple)), text))
+            if not present and not (
                 fact == "unit" and classification.extracted.get("unit")
             ):
                 missing.append(fact)

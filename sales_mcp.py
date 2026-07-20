@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from .agents import AgentSupervisor, canonical_json
+from .agents import AgentSupervisor, argument_hash, canonical_json
 from .beads import BeadsTaskStore, TaskStore
 from .callops import CallOpsService
 from .crm import CRMConnector
@@ -545,6 +545,10 @@ class SalesMCPServer:
         }
         executed = self._execution(operation_id)
         if executed:
+            # Check the binding before reporting success: reusing an executed operation
+            # id with different input must be rejected, not answered with the old result.
+            if executed["arguments_hash"] != argument_hash(exact):
+                raise MCPProtocolError(-32009, "Operation id is already bound to different arguments")
             return {
                 "status": "already_executed", "operation_id": operation_id,
                 "approval_id": executed["approval_id"],

@@ -26,6 +26,7 @@ from .outlook import GraphOutlookClient, OutlookClient
 
 
 COLUMNS = ("triage", "today", "in_progress", "waiting", "done")
+ALERT_STATUSES = ("open", "acknowledged", "resolved", "dismissed")
 STATIC_ROOT = Path(__file__).resolve().parent / "web"
 
 
@@ -96,8 +97,8 @@ class BeadsClient:
             arguments.extend(["--priority", str(priority)])
         if "due_at" in changes:
             due_at = str(changes["due_at"] or "")
-            if due_at:
-                parse_time(due_at) or (_ for _ in ()).throw(ValueError("Due date is invalid"))
+            if due_at and not parse_time(due_at):
+                raise ValueError("Due date is invalid")
             arguments.extend(["--due", due_at])
         if "assignee" in changes:
             arguments.extend(["--assignee", str(changes["assignee"] or "")[:120]])
@@ -115,6 +116,7 @@ class KanbanService:
         outlook: Optional[OutlookClient] = None,
     ) -> None:
         self.state = StateStore(db_path)
+        self.company_id = company_id
         self.supervisor = AgentSupervisor(self.state, company_id)
         self.playbooks = PlaybookSupervisor(self.state, company_id)
         for squad in SQUADS:
@@ -174,8 +176,10 @@ class KanbanService:
         client_followups = {row["bead_id"]: row for row in self.state.rows(
             """SELECT f.*,j.integration_id,j.external_client_ref,j.display_name,j.pipeline_id,
             j.stage_id,j.status AS journey_status,j.next_action,j.next_action_due_at,j.owner AS journey_owner
-            FROM client_followups f JOIN client_journeys j ON j.journey_id=f.journey_id
-            WHERE f.bead_id!=''"""
+            FROM client_followups f JOIN client_journeys j
+              ON j.company_id=f.company_id AND j.journey_id=f.journey_id
+            WHERE f.company_id=? AND f.bead_id!=''""",
+            (self.company_id,),
         )}
         participants: Dict[str, List[Dict[str, Any]]] = {}
         for row in self.state.rows(
@@ -203,7 +207,7 @@ class KanbanService:
         if str(issue.get("status")) == "in_progress":
             return "in_progress"
         due = parse_time(str(issue.get("due_at") or link.get("due_at") or ""))
-        if int(issue.get("priority", 4)) <= 1 or (due and due <= datetime.now(timezone.utc) + timedelta(hours=24)):
+        if int(issue.get("priority") if issue.get("priority") is not None else 4) <= 1 or (due and due <= datetime.now(timezone.utc) + timedelta(hours=24)):
             return "today"
         return "triage"
 
@@ -235,7 +239,7 @@ class KanbanService:
                 "description": redact(str(issue.get("description") or "")),
                 "status": str(issue.get("status") or "open"),
                 "column": column,
-                "priority": int(issue.get("priority", 4)),
+                "priority": int(issue.get("priority") if issue.get("priority") is not None else 4),
                 "labels": list(issue.get("labels") or []),
                 "assignee": str(issue.get("assignee") or ""),
                 "due_at": str(issue.get("due_at") or link.get("due_at") or ""),
@@ -324,7 +328,7 @@ class KanbanService:
             "columns": list(COLUMNS),
             "cards": cards,
             "counts": {column: sum(card["column"] == column for card in cards) for column in COLUMNS},
-            "docket": ExecutiveDashboard(self.state).data()["counts"],
+            "docket": ExecutiveDashboard(self.state, self.company_id).data()["counts"],
             "open_alerts": self.state.rows("SELECT COUNT(*) AS value FROM autopilot_alerts WHERE status='open'")[0]["value"],
             "agent_supervision": self.supervisor.overview(),
         }
@@ -858,6 +862,8 @@ class KanbanService:
         return {"case_key": case_key, "approved": bool(changes.get("approved"))}
 
     def alert_status(self, alert_id: int, status: str) -> Dict[str, Any]:
+        if status not in ALERT_STATUSES:
+            raise ValueError("Unknown alert status")
         self.state.resolve_autopilot_alert(alert_id, status)
         return {"id": alert_id, "status": status}
 
@@ -912,6 +918,7 @@ class KanbanService:
 class KanbanHandler(BaseHTTPRequestHandler):
     service: KanbanService
     mutation_token: str
+    allowed_hosts: frozenset = frozenset()
 
     def log_message(self, format_value: str, *args: Any) -> None:
         message = format_value % args
@@ -967,7 +974,30 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload.content)
 
+    def _origin_allowed(self) -> bool:
+        """Reject DNS-rebinding and cross-site calls against the local dashboard.
+
+        The mutation token alone is not a defence: it is vended by an unauthenticated
+        GET, so a page that has rebound a hostname to this loopback socket can read it
+        and then mutate. Pinning the Host header to the address we actually bound, and
+        refusing cross-site fetches, closes that path.
+        """
+        if str(self.headers.get("Sec-Fetch-Site", "")).lower() in ("cross-site", "same-site"):
+            return False
+        host = str(self.headers.get("Host", "")).strip().lower()
+        if not host:
+            return False
+        return host in self.allowed_hosts
+
+    def _guard(self) -> bool:
+        if self._origin_allowed():
+            return True
+        self._json({"error": "Untrusted request origin"}, HTTPStatus.FORBIDDEN)
+        return False
+
     def do_GET(self) -> None:
+        if not self._guard():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         parts = [urllib.parse.unquote(value) for value in path.split("/") if value]
@@ -1014,7 +1044,9 @@ class KanbanHandler(BaseHTTPRequestHandler):
             self._json({"error": redact(str(exc))}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _body(self) -> Dict[str, Any]:
-        if self.headers.get("X-MailOps-Token") != self.mutation_token:
+        if not secrets.compare_digest(
+            str(self.headers.get("X-MailOps-Token") or ""), str(self.mutation_token)
+        ):
             raise PermissionError("Invalid mutation token")
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0 or length > 65536:
@@ -1025,6 +1057,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
         return value
 
     def do_POST(self) -> None:
+        if not self._guard():
+            return
         path = urllib.parse.urlparse(self.path).path
         parts = [urllib.parse.unquote(value) for value in path.split("/") if value]
         try:
@@ -1064,6 +1098,27 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def allowed_hosts(host: str, port: int) -> frozenset:
+    """Host header values accepted for the address the dashboard is bound to.
+
+    A bare hostname (no port) is accepted only on the default port, mirroring how a
+    browser omits :80/:443. Binding to a wildcard address cannot be pinned to one
+    name, so the loopback names are allowed and any other name is refused.
+    """
+    loopback = {"127.0.0.1", "localhost", "::1", "[::1]"}
+    names = {host.lower()}
+    if host.lower() in loopback or host in ("0.0.0.0", "::", ""):
+        # The operator may reach a loopback socket by any of its names, so accepting
+        # one of them must accept all of them.
+        names = set(loopback)
+    values = set()
+    for name in names:
+        values.add("{}:{}".format(name, port))
+        if port in (80, 443):
+            values.add(name)
+    return frozenset(values)
+
+
 def main() -> int:
     args = parser().parse_args()
     graph_configured = bool(
@@ -1075,6 +1130,7 @@ def main() -> int:
     handler = type("ConfiguredKanbanHandler", (KanbanHandler,), {
         "service": service,
         "mutation_token": secrets.token_urlsafe(32),
+        "allowed_hosts": allowed_hosts(args.host, args.port),
     })
     server = ThreadingHTTPServer((args.host, args.port), handler)
     print("Gestion Velora MailOps Kanban: http://{}:{}".format(args.host, args.port), flush=True)

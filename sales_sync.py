@@ -102,8 +102,14 @@ class SalesSyncService:
                 )
                 self._finish_operation(operation_id, "failed", error=redact(str(exc)))
                 results.append(SyncResult(operation_id, "skipped" if skippable else "failed", entity_type, ""))
-        if any(item.status == "failed" for item in results):
-            self._set_cursor(provider_id, entity_type, status="failed", error="One or more records failed")
+        unapplied = [item for item in results if item.status in ("failed", "skipped")]
+        if unapplied:
+            # "skipped" records were never applied either, so advancing the cursor past
+            # them would drop them permanently — they are never re-fetched.
+            self._set_cursor(
+                provider_id, entity_type, status="failed",
+                error="{} record(s) were not applied".format(len(unapplied)),
+            )
         else:
             self._set_cursor(
                 provider_id, entity_type, status="idle", cursor=cursor,
@@ -347,7 +353,10 @@ class SalesSyncService:
             {"resolution": resolution, "resolved_by": redact(resolved_by)},
             actor=redact(resolved_by), company_id=self.company_id,
         )
-        result_row = self.state.rows("SELECT * FROM sales_sync_conflicts WHERE conflict_id=?", (conflict_id,))[0]
+        result_row = self.state.rows(
+            "SELECT * FROM sales_sync_conflicts WHERE conflict_id=? AND company_id=?",
+            (conflict_id, self.company_id),
+        )[0]
         result_row["outbound_operation_id"] = outbound_operation_id
         return result_row
 
@@ -892,8 +901,14 @@ class SalesSyncService:
     def _has_conflict(self, reference: Dict[str, Any], local: Dict[str, Any], remote_hash: str) -> bool:
         metadata = json.loads(reference.get("metadata_json") or "{}")
         base_local_hash = str(metadata.get("local_hash") or "")
-        if not reference.get("payload_hash") or remote_hash == reference["payload_hash"]:
+        if not reference.get("payload_hash"):
             return False
+        if remote_hash == reference["payload_hash"]:
+            # Remote is unchanged (typically a webhook redelivery under a fresh event
+            # id, which the operation-id guard does not dedupe). It carries no new
+            # information, so applying it would silently overwrite any local edit made
+            # since the last sync. Diverged local state is the only conflict here.
+            return bool(base_local_hash) and self._local_hash(local) != base_local_hash
         if not base_local_hash:
             return bool(local)
         return self._local_hash(local) != base_local_hash
@@ -910,7 +925,12 @@ class SalesSyncService:
         )
         if existing:
             return existing[0]["conflict_id"]
-        conflict_id = "conflict-{}".format(hashlib.sha256(operation_id.encode()).hexdigest()[:24])
+        # conflict_id is a global primary key, but the operation id is built only from
+        # provider/entity/external id — values that collide across tenants sharing a
+        # database (CRM record ids are per-account). The company must be in the hash.
+        conflict_id = "conflict-{}".format(
+            hashlib.sha256("{}:{}".format(self.company_id, operation_id).encode()).hexdigest()[:24]
+        )
         with self.state.connect() as connection:
             connection.execute(
                 """INSERT INTO sales_sync_conflicts(
@@ -961,7 +981,10 @@ class SalesSyncService:
         candidate = deterministic_id(self.company_id, provider_id, entity_type, external)
         if self._record(entity_type, candidate):
             return candidate
-        return external
+        # The related entity is not synced yet. Returning the raw external id here would
+        # write a foreign id into a local relation column, referencing nothing and
+        # breaking the later outbound translation. Drop the link instead.
+        return ""
 
     def _translate_relations(self, provider_id: str, entity_type: str, fields: Dict[str, Any]) -> None:
         for name, relation in RELATION_FIELDS.get(entity_type, ()):

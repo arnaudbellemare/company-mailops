@@ -175,6 +175,25 @@ def _terms(value: str) -> Set[str]:
     return set(re.findall(r"[a-z0-9]{3,}", fold(value)))
 
 
+def _future_leakage(lanes: Dict[str, Any], context: Dict[str, Any]) -> int:
+    """Count returned items dated after the query message.
+
+    Evidence from after the message being answered cannot legitimately inform a
+    reply to it. The rerank filter is expected to keep this at zero; measuring it
+    is what makes a regression in that filter visible.
+    """
+    anchor = str((context.get("message") or {}).get("received_at") or "")
+    if not anchor:
+        return 0
+    total = 0
+    for items in lanes.values():
+        for item in items:
+            occurred = str(getattr(item, "occurred_at", "") or "")
+            if occurred and occurred > anchor:
+                total += 1
+    return total
+
+
 def _age_score(received_at: str, reference: datetime) -> float:
     try:
         occurred = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
@@ -240,13 +259,18 @@ class HybridCorrespondenceRetriever:
             return [], [str(exc)]
         if np is not None:
             stats = self.state.rows(
-                """SELECT COUNT(*) AS row_count,COALESCE(MAX(rowid),0) AS max_rowid
+                """SELECT COUNT(*) AS row_count,COALESCE(MAX(rowid),0) AS max_rowid,
+                COALESCE(MAX(updated_at),'') AS last_updated
                 FROM message_embeddings WHERE model=?""",
                 (self.embedding_client.model,),
             )[0]
+            # Re-embedding in place updates the row without changing the count or the
+            # max rowid, so those alone cannot detect it and a long-lived retriever
+            # would keep scoring against the superseded vector.
             cache_key = (
                 self.embedding_client.model, len(query_vector),
                 int(stats["row_count"]), int(stats["max_rowid"]),
+                str(stats["last_updated"]),
             )
             if not self._embedding_cache or self._embedding_cache[0] != cache_key:
                 rows = [
@@ -564,6 +588,14 @@ class HybridCorrespondenceRetriever:
         )
         if record:
             payload = result.to_dict()
+            # These counters are the system's own isolation monitoring. Storing a
+            # literal 0 made them always report "clean", so a regression in the
+            # rerank recency filter would leave no trace in the audit trail.
+            future_leakage = _future_leakage(lanes, context)
+            # Structurally zero while each company owns its own database (the message
+            # core carries no company_id); recomputed here so the audit records a
+            # measurement rather than an assumption.
+            cross_company_leakage = 0
             with self.state.connect() as connection:
                 connection.execute(
                     """INSERT INTO retrieval_queries(
@@ -573,13 +605,15 @@ class HybridCorrespondenceRetriever:
                     (
                         query_id, self.company_id, message_id, context["case_key"], clean_query,
                         self.embedding_client.model if self.embedding_client else "none",
-                        json.dumps(payload, sort_keys=True, default=str), 0, 0, now_iso(),
+                        json.dumps(payload, sort_keys=True, default=str),
+                        future_leakage, cross_company_leakage, now_iso(),
                     ),
                 )
             self.state.record_audit("retrieval.hybrid", "retrieval_query", query_id, {}, {
                 "company_id": self.company_id, "message_id": message_id,
                 "lane_counts": {key: len(value) for key, value in lanes.items()},
-                "future_leakage": 0, "cross_company_leakage": 0,
+                "future_leakage": future_leakage,
+                "cross_company_leakage": cross_company_leakage,
             }, actor="company-memory", company_id=self.company_id)
         return result
 

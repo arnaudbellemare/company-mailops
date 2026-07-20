@@ -29,6 +29,12 @@ def heuristic_tool_is_read_only(name: str) -> bool:
         "create", "update", "delete", "remove", "send", "write", "set", "schedule", "book",
         "cancel", "log", "add", "purge", "archive", "merge", "deactivate", "revoke",
         "restore", "assign", "transfer", "import", "upload", "sync", "execute",
+        # Money and commitment verbs. Omitting these let a name such as
+        # "get_invoice_and_charge" read as read-only and skip approval entirely.
+        "charge", "pay", "payment", "refund", "bill", "issue", "confirm", "quote",
+        "promise", "commit", "sign", "approve", "reject", "convert", "close", "post",
+        "submit", "apply", "process", "capture", "void", "credit", "debit", "move",
+        "subscribe", "unsubscribe", "enable", "disable", "grant", "reset", "rotate",
     }
     if any(value in write_verbs for value in tokens):
         return False

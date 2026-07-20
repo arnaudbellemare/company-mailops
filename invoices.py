@@ -18,6 +18,11 @@ def extract_customer(value: str) -> str:
     return ""
 
 
+def sender_domain(message: EmailMessage) -> str:
+    address = str(getattr(message.sender, "address", "") or "")
+    return address.split("@", 1)[1].strip().lower() if "@" in address else ""
+
+
 def invoice_event(message: EmailMessage, classification: Classification) -> Optional[InvoiceEvent]:
     number = classification.extracted.get("invoice_number") or extract_invoice_number(message.subject)
     if not number or classification.invoice_state == InvoiceState.NONE:
@@ -27,10 +32,15 @@ def invoice_event(message: EmailMessage, classification: Classification) -> Opti
     lowered = fold(text)
     if state == InvoiceState.UNPAID and re.search(r"overdue|past due|en retard|echue|impayee", lowered):
         state = InvoiceState.OVERDUE
+    # Invoice numbers are only unique per vendor, so two vendors can both send "1001".
+    # When no customer can be extracted the sender domain stands in, which lets the
+    # existing customer-mismatch guard flag the collision for review instead of letting
+    # one vendor's "paid" silently overwrite another's overdue invoice.
+    customer = extract_customer(message.subject) or sender_domain(message)
     return InvoiceEvent(
         key="square:{}".format(number),
         invoice_number=number,
-        customer=extract_customer(message.subject),
+        customer=customer,
         amount=InvoiceEvent.amount_from_text(message.body_preview),
         state=state,
         message_id=message.id,

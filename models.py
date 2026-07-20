@@ -223,19 +223,46 @@ class InvoiceEvent:
     @classmethod
     def amount_from_text(cls, text: str) -> Optional[Decimal]:
         value = text or ""
-        matches = re.findall(r"(?:\$\s*([0-9][0-9\s.,]*[0-9])|([0-9]{1,3}(?:[ .][0-9]{3})*(?:[.,][0-9]{2}))\s*\$)", value)
+        # The trailing-dollar form is the local convention ("1 234,50 $"). Its cents
+        # group must be optional and comma grouping allowed, or "12 000 $" and
+        # "12,000$" are read as no amount at all.
+        matches = re.findall(
+            r"(?:\$\s*([0-9][0-9\s.,]*[0-9])"
+            r"|((?:[0-9]{1,3}(?:[ .,][0-9]{3})+|[0-9]+)(?:[.,][0-9]{2})?)\s*\$)",
+            value,
+        )
         if not matches:
             return None
         before, after = matches[-1]
-        raw = (before or after).replace(" ", "")
-        if "," in raw and "." not in raw:
-            raw = raw.replace(",", ".")
-        elif "," in raw and "." in raw:
-            raw = raw.replace(",", "")
+        raw = (before or after).replace(" ", "").replace("\u00a0", "")  # NBSP is common in mailed amounts
         try:
-            return Decimal(raw)
+            return Decimal(cls._normalize_separators(raw))
         except InvalidOperation:
             return None
+
+    @staticmethod
+    def _normalize_separators(raw: str) -> str:
+        """Resolve ',' and '.' groupings into a single decimal point.
+
+        A separator followed by exactly three digits is a thousands grouping, so
+        "$12,000" is twelve thousand rather than twelve. When both separators are
+        present the right-most one is the decimal point, which covers both
+        "1,234.56" and the European "1.234,56".
+        """
+        has_comma = "," in raw
+        has_dot = "." in raw
+        if has_comma and has_dot:
+            decimal_sep = "," if raw.rfind(",") > raw.rfind(".") else "."
+            thousands_sep = "." if decimal_sep == "," else ","
+            return raw.replace(thousands_sep, "").replace(decimal_sep, ".")
+        if not has_comma and not has_dot:
+            return raw
+        separator = "," if has_comma else "."
+        if raw.count(separator) > 1:
+            return raw.replace(separator, "")
+        if len(raw.split(separator)[1]) == 3:
+            return raw.replace(separator, "")
+        return raw.replace(separator, ".")
 
 
 @dataclass

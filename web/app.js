@@ -798,7 +798,8 @@
           <label><span>Operational squad</span><select name="squad_id">${squads.map((squad) => `<option value="${escapeHtml(squad.squad_id)}" ${squad.squad_id === assignment.squad_id ? "selected" : ""}>${escapeHtml(squad.name)}</option>`).join("")}</select></label>
           <label class="assignment-watchers"><span>Watchers · comma separated</span><input name="watchers" value="${escapeHtml(assignment.watchers.join(", "))}" placeholder="Board, accountant, contractor…"></label>
           <p class="routing-reason"><strong>MailOps recommends:</strong> ${escapeHtml(assignment.routing_reason)} · ${Math.round(assignment.routing_confidence * 100)}% confidence. Sensitive routing remains reviewable.</p>
-          <button class="primary-button" type="submit">${assignment.routing_status === "approved" ? "Save approved routing" : "Approve routing"}</button>
+          <label class="assignment-approve"><input type="checkbox" name="approved" value="1" ${assignment.routing_status === "approved" ? "checked" : ""}> <span>Approve this routing as the operator</span></label>
+          <button class="primary-button" type="submit">Save routing</button>
         </form>
       </section>
       <section class="analysis-card"><div class="analysis-head"><h3>Autopilot review queue</h3><span>${alerts.filter((alert) => alert.status === "open").length} open</span></div>
@@ -835,10 +836,13 @@
     event.preventDefault();
     const card = currentCard();
     const data = new FormData(event.currentTarget);
-    const payload = { owner: String(data.get("owner") || "").trim(), squad_id: data.get("squad_id"), watchers: String(data.get("watchers") || "").split(",").map((value) => value.trim()).filter(Boolean), approved: true };
+    // Approval is an explicit operator act: editing a watcher must not silently
+    // record a sensitive assignment as operator-approved.
+    const approved = data.get("approved") !== null;
+    const payload = { owner: String(data.get("owner") || "").trim(), squad_id: data.get("squad_id"), watchers: String(data.get("watchers") || "").split(",").map((value) => value.trim()).filter(Boolean), approved };
     try {
       await api(`/api/tasks/${encodeURIComponent(card.id)}/assign`, { method: "POST", body: JSON.stringify(payload) });
-      toast("Routing approved and responsibility saved");
+      toast(approved ? "Routing approved and responsibility saved" : "Routing saved as a recommendation");
       await loadData({ quiet: true });
     } catch (error) { toast(error.message); }
   }

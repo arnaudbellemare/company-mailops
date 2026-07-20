@@ -10,7 +10,7 @@ AUTOPILOTS: List[Dict[str, Any]] = [
     {"id": "waiting-48h", "name": "48-hour follow-up", "description": "Flags active cases waiting more than 48 hours for an external reply.", "cadence": "hourly", "hours": 1},
     {"id": "overdue-invoices", "name": "Morning overdue invoice review", "description": "Builds a review queue for unpaid, overdue, or uncertain invoices.", "cadence": "daily", "hours": 24},
     {"id": "contractor-reminders", "name": "Contractor work reminders", "description": "Flags contractor work due in the next 48 hours.", "cadence": "hourly", "hours": 1},
-    {"id": "monday-board-summary", "name": "Monday board summary", "description": "Prepares a weekly board docket every Monday.", "cadence": "weekly", "hours": 24},
+    {"id": "monday-board-summary", "name": "Monday board summary", "description": "Prepares a weekly board docket every Monday.", "cadence": "weekly", "hours": 24, "weekday": 0},
     {"id": "safety-escalation", "name": "Safety escalation", "description": "Escalates overdue unresolved safety cases for review.", "cadence": "hourly", "hours": 1},
     {"id": "insurance-expiry", "name": "Insurance expiry review", "description": "Flags insurance documents with a detected expiry in the next 45 days.", "cadence": "daily", "hours": 24},
     {"id": "client-followup-reminders", "name": "Client follow-up reminders", "description": "Flags due CRM callbacks, visits, appointments, and other client next actions.", "cadence": "hourly", "hours": 1},
@@ -30,11 +30,12 @@ def parse_time(value: str) -> Optional[datetime]:
 class AutopilotService:
     """Deterministic, review-only reminder checks; never mutates Outlook."""
 
-    def __init__(self, state: StateStore) -> None:
+    def __init__(self, state: StateStore, company_id: str = "gestion-velora") -> None:
         self.state = state
+        self.company_id = company_id
         for definition in AUTOPILOTS:
             self.state.seed_autopilot(definition)
-        self.supervisor = AgentSupervisor(state)
+        self.supervisor = AgentSupervisor(state, company_id)
 
     def definitions(self) -> List[Dict[str, Any]]:
         return self.state.rows("SELECT * FROM autopilots ORDER BY name")
@@ -59,6 +60,12 @@ class AutopilotService:
         if assignment and not assignment[0]["enabled"]:
             return False
         last = parse_time(str(row["last_run_at"] or ""))
+        anchor = definition.get("weekday")
+        if anchor is not None:
+            # A weekday-anchored routine must be judged by the calendar, not by elapsed
+            # hours: a rolling 168h window pins it to whatever weekday it first ran, so
+            # a first run on a Thursday means the Monday check never fires again.
+            return now.weekday() == anchor and (not last or last.date() < now.date())
         return not last or now - last >= timedelta(hours=self._effective_hours(definition))
 
     def _alert(self, definition: Dict[str, Any], match: Dict[str, Any]) -> bool:
@@ -161,9 +168,10 @@ class AutopilotService:
         rows = self.state.rows(
             """SELECT f.followup_id,f.journey_id,f.title,f.action_type,f.due_at,f.bead_id,
             j.display_name,j.stage_id FROM client_followups f
-            JOIN client_journeys j ON j.journey_id=f.journey_id
-            WHERE f.status='open' AND f.due_at<=? ORDER BY f.due_at""",
-            (now.isoformat(),),
+            JOIN client_journeys j
+              ON j.company_id=f.company_id AND j.journey_id=f.journey_id
+            WHERE f.company_id=? AND f.status='open' AND f.due_at<=? ORDER BY f.due_at""",
+            (self.company_id, now.isoformat()),
         )
         for row in rows:
             yield {

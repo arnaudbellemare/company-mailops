@@ -7,6 +7,18 @@ from typing import Any, Dict, List, Optional
 from .models import TaskCandidate
 
 
+def _positional(value: str) -> str:
+    """Neutralise a leading dash so an email subject cannot become a CLI option.
+
+    The title is passed as a bare positional argument, so a subject such as
+    "--dry-run: roof leak" would otherwise be parsed as a flag. A trailing "--"
+    separator is not usable here because the runner appends "--json" after the
+    arguments it is given.
+    """
+    text = (value or "").strip()
+    return text.lstrip("-").strip() or "Untitled task"
+
+
 class TaskStore(ABC):
     @abstractmethod
     def upsert(self, candidate: TaskCandidate) -> str:
@@ -59,7 +71,8 @@ class BeadsTaskStore(TaskStore):
         if source_existing:
             return str(source_existing["id"])
         arguments = [
-            "create", candidate.title, "--type", "task", "--priority", str(candidate.priority),
+            "create", _positional(candidate.title), "--type", "task",
+            "--priority", str(candidate.priority),
             "--description", candidate.description, "--labels", ",".join(candidate.labels),
             "--external-ref", external, "--due", candidate.due_at.isoformat(),
         ]

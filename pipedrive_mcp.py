@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .crm_capabilities import heuristic_tool_is_read_only as tool_is_read_only
+
 
 @dataclass(frozen=True)
 class ToolRoute:
@@ -171,6 +173,25 @@ class PipedriveClient:
                 raise RuntimeError("Pipedrive request failed ({}): {}".format(exc.code, detail))
         raise RuntimeError("Pipedrive request failed: retry limit exceeded")
 
+    def _require_safe_download_host(self, url: str) -> None:
+        """Refuse a redirect that leaves https or points at a private address."""
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https":
+            raise RuntimeError("Pipedrive download redirect must stay on https")
+        host = (parsed.hostname or "").lower()
+        if not host:
+            raise RuntimeError("Pipedrive download redirect has no host")
+        if host in {"localhost", "metadata.google.internal"} or host.endswith(".local"):
+            raise RuntimeError("Pipedrive download redirect targets a local host")
+        try:
+            import ipaddress
+
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return
+        if address.is_private or address.is_loopback or address.is_link_local or address.is_reserved:
+            raise RuntimeError("Pipedrive download redirect targets a private address")
+
     def _download(self, path: str, destination_path: str) -> Dict[str, Any]:
         destination = Path(destination_path).expanduser()
         if not destination_path or not destination.parent.is_dir():
@@ -191,6 +212,11 @@ class PipedriveClient:
             if not location:
                 raise RuntimeError("Pipedrive download redirect is missing a Location header")
             location = urllib.parse.urljoin(self.base_url + path, location)
+            # The redirect target comes from the upstream response, so it must be
+            # constrained: an unchecked urlopen here will happily fetch
+            # http://169.254.169.254/... or an internal service and write the body to
+            # destination_path.
+            self._require_safe_download_host(location)
             try:
                 with urllib.request.urlopen(
                     urllib.request.Request(location, method="GET"), timeout=self.timeout,
@@ -258,7 +284,12 @@ class PipedriveMCPServer:
                 required.append("file_path")
             result.append({
                 "name": name,
-                "description": "Pipedrive {} {} through the approval-aware MailOps adapter.".format(route.method, route.path),
+                "description": "Pipedrive {} {}. {}".format(
+                    route.method, route.path,
+                    "Read-only." if tool_is_read_only(name)
+                    else "WRITE — refused by this adapter; it must go through the "
+                         "approval-bound MailOps CRM connector.",
+                ),
                 "inputSchema": {
                     "type": "object", "properties": properties, "required": required,
                     "additionalProperties": True,
@@ -281,7 +312,17 @@ class PipedriveMCPServer:
                 result = {"tools": self.tools()}
             elif method == "tools/call":
                 params = request.get("params") or {}
-                value = self.client.call(str(params.get("name") or ""), dict(params.get("arguments") or {}))
+                tool_name = str(params.get("name") or "")
+                # This standalone server has no proposal/approval machinery. The approved
+                # path for a CRM write is crm.py's connector, which binds an approval to
+                # the exact integration, tool, and arguments. Serving writes here would be
+                # a silent bypass of that gate, so they are refused outright.
+                if not tool_is_read_only(tool_name):
+                    raise ValueError(
+                        "{} is a write tool: route it through the approval-bound MailOps "
+                        "CRM connector, which this standalone adapter does not provide".format(tool_name)
+                    )
+                value = self.client.call(tool_name, dict(params.get("arguments") or {}))
                 result = {
                     "content": [{"type": "text", "text": json.dumps(value, sort_keys=True)}],
                     "structuredContent": value,

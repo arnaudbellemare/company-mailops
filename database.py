@@ -3,6 +3,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -1404,6 +1405,19 @@ SCHEMA_MIGRATIONS = (
 )
 
 
+def amounts_differ(stored: Any, current: Any) -> bool:
+    """Compare invoice amounts by value, not by their string form.
+
+    Amounts are persisted as ``str(Decimal)``, so "100" and "100.00" are the same
+    amount despite differing textually. Comparing the text raised false
+    needs-review exceptions on an unchanged invoice.
+    """
+    try:
+        return Decimal(str(stored)) != Decimal(str(current))
+    except (InvalidOperation, ValueError):
+        return str(stored) != str(current)
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -1791,7 +1805,13 @@ class StateStore:
                 VALUES(?,?,?,?,?,?,?,?,?)""",
                 (
                     case_key, occurred_at or now_iso(), event_type, redact(title), redact(detail),
-                    redact(actor), source_type, source_id, json.dumps(metadata or {}, sort_keys=True, default=str),
+                    redact(actor), source_type, source_id,
+                    # Callers pass raw request bodies here (the board edit drawer posts the
+                    # whole change set), so the metadata needs the same redaction as the
+                    # surrounding title/detail rather than being stored verbatim.
+                    json.dumps(
+                        sanitize_audit_payload(metadata or {}), sort_keys=True, default=str,
+                    ),
                 ),
             )
             return bool(cursor.rowcount)
@@ -1878,6 +1898,10 @@ class StateStore:
     def claim_due_followups(self, now: datetime, cooldown_hours: int = 24) -> List[Dict[str, Any]]:
         cutoff = (now - timedelta(hours=cooldown_hours)).isoformat()
         with self.connect() as connection:
+            # This is a claim, so the read and the mark must be one atomic unit.
+            # Without it two overlapping runs (the docs note the dashboard and the
+            # scheduled sync can overlap) both see the same rows and remind twice.
+            connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
                 """SELECT dedupe_key,bead_id,source_message_id,due_at,status,last_reminded_at
                 FROM task_links
@@ -1907,7 +1931,7 @@ class StateStore:
             if row and event.occurred_at.isoformat() < row["occurred_at"]:
                 state = InvoiceState(row["state"])
                 ignored = True
-            elif row and row["amount"] and event.amount is not None and row["amount"] != str(event.amount):
+            elif row and row["amount"] and event.amount is not None and amounts_differ(row["amount"], event.amount):
                 state = InvoiceState.NEEDS_REVIEW
             elif row and row["customer"] and event.customer and row["customer"].lower() != event.customer.lower():
                 state = InvoiceState.NEEDS_REVIEW

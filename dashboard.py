@@ -6,8 +6,9 @@ from .database import StateStore
 
 
 class ExecutiveDashboard:
-    def __init__(self, state: StateStore) -> None:
+    def __init__(self, state: StateStore, company_id: str = "gestion-velora") -> None:
         self.state = state
+        self.company_id = company_id
 
     def data(self, now: datetime = None) -> Dict[str, Any]:
         now = now or datetime.now(timezone.utc)
@@ -86,15 +87,19 @@ class ExecutiveDashboard:
         client_followups = self.state.rows(
             """SELECT f.followup_id,f.title,f.action_type,f.due_at,f.bead_id,
             j.journey_id,j.display_name,j.stage_id FROM client_followups f
-            JOIN client_journeys j ON j.journey_id=f.journey_id
-            WHERE f.status='open' ORDER BY f.due_at LIMIT 50"""
+            JOIN client_journeys j
+              ON j.company_id=f.company_id AND j.journey_id=f.journey_id
+            WHERE f.company_id=? AND f.status='open' ORDER BY f.due_at LIMIT 50""",
+            (self.company_id,),
         )
         client_followup_count = self.state.rows(
-            "SELECT COUNT(*) AS count FROM client_followups WHERE status='open'"
+            "SELECT COUNT(*) AS count FROM client_followups WHERE company_id=? AND status='open'",
+            (self.company_id,),
         )[0]["count"]
         client_followup_overdue = self.state.rows(
-            "SELECT COUNT(*) AS count FROM client_followups WHERE status='open' AND due_at<?",
-            (now.isoformat(),),
+            """SELECT COUNT(*) AS count FROM client_followups
+            WHERE company_id=? AND status='open' AND due_at<?""",
+            (self.company_id, now.isoformat()),
         )[0]["count"]
         return {
             "generated_at": now.isoformat(),

@@ -51,15 +51,17 @@ class MailOperationsEngine:
         state: StateStore,
         rules: RuleEngine,
         drafts: Optional[DraftGenerator] = None,
+        company_id: str = "gestion-velora",
     ) -> None:
         self.outlook = outlook
         self.tasks = tasks
         self.state = state
         self.rules = rules
+        self.company_id = company_id
         self.drafts = drafts or DraftGenerator()
         self.invoices = InvoiceReconciler(state)
         self.folders = FolderPlanner(state)
-        self.memory = BusinessMemory(state)
+        self.memory = BusinessMemory(state, company_id=company_id)
         self.last_attachment_sync: Dict[str, object] = {"messages": 0, "attachments": 0, "failures": 0}
 
     def process_message(self, message: EmailMessage, options: EngineOptions = None) -> ProcessResult:

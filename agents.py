@@ -204,11 +204,13 @@ class AgentSupervisor:
                     (next_daily_reset(), now_iso(), self.company_id, role_id),
                 )
             current.update({"used_runs": 0, "used_external_calls": 0, "used_cost_cents": 0})
-        if current["max_runs"] and current["used_runs"] + 1 > current["max_runs"]:
+        # A limit of zero means zero allowed, not "unlimited": an operator who zeroes a
+        # budget is halting the role, so the cap must still be compared.
+        if current["used_runs"] + 1 > current["max_runs"]:
             raise ValueError("Daily run budget exceeded")
-        if current["max_external_calls"] and current["used_external_calls"] + external_calls > current["max_external_calls"]:
+        if current["used_external_calls"] + external_calls > current["max_external_calls"]:
             raise ValueError("Daily external-call budget exceeded")
-        if current["max_cost_cents"] and current["used_cost_cents"] + cost_cents > current["max_cost_cents"]:
+        if current["used_cost_cents"] + cost_cents > current["max_cost_cents"]:
             raise ValueError("Daily cost budget exceeded")
         run_id = "run-{}".format(uuid.uuid4().hex)
         timestamp = now_iso()
