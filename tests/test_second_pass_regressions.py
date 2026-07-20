@@ -6,10 +6,13 @@ Each test corresponds to a finding in
 
 import json
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -630,6 +633,51 @@ class SemanticTagAssistTest(unittest.TestCase):
             "SELECT COUNT(*) AS count FROM audit_events WHERE action='tagging.semantic.apply'"
         )[0]["count"]
         self.assertEqual(audits, len(applied_ids))
+
+
+class KanbanStartupRetryTest(unittest.TestCase):
+    """Startup must ride over a transient DB lock instead of crashing (and rotating
+    the mutation token, which surfaced to operators as a failed document preview)."""
+
+    def test_retries_on_locked_database_then_succeeds(self):
+        import velora_mailops.kanban as kanban
+
+        calls = {"n": 0}
+        sentinel = object()
+
+        def flaky(db, workspace, company, outlook=None):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise sqlite3.OperationalError("database is locked")
+            return sentinel
+
+        args = types.SimpleNamespace(db="x", workspace="y", company="z")
+        with mock.patch.object(kanban, "KanbanService", flaky):
+            result = kanban._build_service_with_retry(args, None, attempts=5, delay=0.0)
+        self.assertIs(result, sentinel)
+        self.assertEqual(calls["n"], 3)
+
+    def test_non_lock_errors_are_not_swallowed(self):
+        import velora_mailops.kanban as kanban
+
+        def broken(db, workspace, company, outlook=None):
+            raise sqlite3.OperationalError("no such table: cases")
+
+        args = types.SimpleNamespace(db="x", workspace="y", company="z")
+        with mock.patch.object(kanban, "KanbanService", broken):
+            with self.assertRaises(sqlite3.OperationalError):
+                kanban._build_service_with_retry(args, None, attempts=3, delay=0.0)
+
+    def test_gives_up_after_exhausting_attempts(self):
+        import velora_mailops.kanban as kanban
+
+        def always_locked(db, workspace, company, outlook=None):
+            raise sqlite3.OperationalError("database is locked")
+
+        args = types.SimpleNamespace(db="x", workspace="y", company="z")
+        with mock.patch.object(kanban, "KanbanService", always_locked):
+            with self.assertRaises(RuntimeError):
+                kanban._build_service_with_retry(args, None, attempts=2, delay=0.0)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -1119,6 +1120,32 @@ def allowed_hosts(host: str, port: int) -> frozenset:
     return frozenset(values)
 
 
+def _build_service_with_retry(args: argparse.Namespace, outlook: Optional[OutlookClient],
+                              attempts: int = 12, delay: float = 1.0) -> KanbanService:
+    """Construct the service, riding over transient startup write contention.
+
+    Several processes (the dashboard, scheduled jobs, and per-session MCP servers)
+    share one SQLite database, and startup runs an idempotent seed. A momentary
+    "database is locked" there must not kill the process: crashing rotates the
+    in-memory mutation token and refuses in-flight requests, which surfaces to the
+    operator as a preview that "could not be opened". Retry instead of dying.
+    """
+    last: Optional[Exception] = None
+    for attempt in range(attempts):
+        try:
+            return KanbanService(args.db, args.workspace, args.company, outlook=outlook)
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower():
+                raise
+            last = exc
+            print(
+                "kanban startup: database busy, retrying ({}/{})".format(attempt + 1, attempts),
+                flush=True,
+            )
+            time.sleep(min(delay * (attempt + 1), 8.0))
+    raise RuntimeError("kanban could not open the database after {} attempts: {}".format(attempts, last))
+
+
 def main() -> int:
     args = parser().parse_args()
     graph_configured = bool(
@@ -1126,7 +1153,7 @@ def main() -> int:
         or (os.environ.get("MS_GRAPH_TENANT_ID") and os.environ.get("MS_GRAPH_CLIENT_ID"))
     )
     outlook = GraphOutlookClient(mailbox=args.mailbox) if graph_configured else None
-    service = KanbanService(args.db, args.workspace, args.company, outlook=outlook)
+    service = _build_service_with_retry(args, outlook)
     handler = type("ConfiguredKanbanHandler", (KanbanHandler,), {
         "service": service,
         "mutation_token": secrets.token_urlsafe(32),

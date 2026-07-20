@@ -67,7 +67,23 @@
       headers["Content-Type"] = "application/json";
       headers["X-MailOps-Token"] = mutationToken;
     }
-    let response = await fetch(path, { ...options, headers, cache: "no-store" });
+    let response;
+    try {
+      response = await fetch(path, { ...options, headers, cache: "no-store" });
+    } catch (networkError) {
+      // A refused connection (the local service briefly restarting) rejects the
+      // fetch rather than returning a status. Wait a moment and retry once, and
+      // re-mint the token in case the restart rotated it.
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      if (options.method === "POST") {
+        const session = await fetch("/api/session", { cache: "no-store" }).catch(() => null);
+        if (session && session.ok) {
+          mutationToken = (await session.json()).mutation_token || "";
+          headers["X-MailOps-Token"] = mutationToken;
+        }
+      }
+      response = await fetch(path, { ...options, headers, cache: "no-store" });
+    }
     if (response.status === 403 && options.method === "POST") {
       const session = await fetch("/api/session", { cache: "no-store" });
       if (session.ok) {
