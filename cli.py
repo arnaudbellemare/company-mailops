@@ -81,7 +81,9 @@ def make_engine(args: argparse.Namespace, fixture: bool = False) -> MailOperatio
             folders=getattr(args, "folders", ("inbox",)),
         )
         tasks = BeadsTaskStore(args.workspace, args.beads_parent)
-    return MailOperationsEngine(outlook, tasks, state, rules)
+    return MailOperationsEngine(
+        outlook, tasks, state, rules, company_id=getattr(args, "company", "gestion-velora"),
+    )
 
 
 def command_fixture_run(args: argparse.Namespace) -> int:
@@ -145,7 +147,7 @@ def command_summary(args: argparse.Namespace, weekly: bool = False) -> int:
     service = SummaryService(state)
     print(service.weekly() if weekly else service.daily())
     if not weekly:
-        print("\n" + ExecutiveDashboard(state).markdown())
+        print("\n" + ExecutiveDashboard(state, args.company).markdown())
     return 0
 
 
@@ -277,27 +279,32 @@ def command_feedback_record(args: argparse.Namespace) -> int:
 
 def command_playbooks(args: argparse.Namespace) -> int:
     state = StateStore(args.db)
-    BusinessMemory(state)
+    BusinessMemory(state, company_id=args.company)
     print(json.dumps(state.rows("SELECT * FROM playbooks ORDER BY name"), indent=2))
     return 0
 
 
 def command_playbook_approve(args: argparse.Namespace) -> int:
     state = StateStore(args.db)
-    BusinessMemory(state)
+    BusinessMemory(state, company_id=args.company)
     state.approve_playbook(args.id, approved=not args.revoke)
     print(json.dumps({"playbook_id": args.id, "approved": not args.revoke}, indent=2))
     return 0
 
 
 def command_dashboard(args: argparse.Namespace) -> int:
-    dashboard = ExecutiveDashboard(StateStore(args.db))
+    dashboard = ExecutiveDashboard(StateStore(args.db), args.company)
     print(json.dumps(dashboard.data(), indent=2) if args.json else dashboard.markdown())
     return 0
 
 
 def command_learning_report(args: argparse.Namespace) -> int:
-    print(json.dumps(BusinessMemory(StateStore(args.db), seed_playbooks=False).learning_report(), indent=2))
+    print(json.dumps(
+        BusinessMemory(
+            StateStore(args.db), seed_playbooks=False, company_id=args.company,
+        ).learning_report(),
+        indent=2,
+    ))
     return 0
 
 
@@ -307,13 +314,13 @@ def command_quality_report(args: argparse.Namespace) -> int:
 
 
 def command_autopilots_run(args: argparse.Namespace) -> int:
-    result = AutopilotService(StateStore(args.db)).run(force=args.force)
+    result = AutopilotService(StateStore(args.db), args.company).run(force=args.force)
     print(json.dumps(result, indent=2))
     return 0 if all(item["status"] == "ok" for item in result["checks"]) else 1
 
 
 def command_autopilots_list(args: argparse.Namespace) -> int:
-    service = AutopilotService(StateStore(args.db))
+    service = AutopilotService(StateStore(args.db), args.company)
     print(json.dumps(service.definitions(), indent=2))
     return 0
 
@@ -615,6 +622,32 @@ def command_retrieval_configure(args: argparse.Namespace) -> int:
         )
     state.record_audit(
         "retrieval.configure", "company", args.company, before, settings,
+        actor=args.by, company_id=args.company,
+    )
+    print(json.dumps(settings, indent=2))
+    return 0
+
+
+def command_document_ocr_configure(args: argparse.Namespace) -> int:
+    if not args.endpoint.startswith(("http://127.0.0.1:", "http://localhost:")):
+        raise ValueError("Document OCR endpoint must be loopback")
+    state = StateStore(args.db)
+    rows = state.rows("SELECT settings_json FROM companies WHERE company_id=?", (args.company,))
+    if not rows:
+        raise ValueError("Unknown company")
+    settings = json.loads(rows[0]["settings_json"] or "{}")
+    before = dict(settings)
+    settings.update({
+        "document_ocr_model": "" if args.disable else args.model,
+        "document_ocr_endpoint": args.endpoint.rstrip("/"),
+    })
+    with state.connect() as connection:
+        connection.execute(
+            "UPDATE companies SET settings_json=?,updated_at=? WHERE company_id=?",
+            (json.dumps(settings, sort_keys=True), datetime.now(timezone.utc).isoformat(), args.company),
+        )
+    state.record_audit(
+        "document.ocr.configure", "company", args.company, before, settings,
         actor=args.by, company_id=args.company,
     )
     print(json.dumps(settings, indent=2))
@@ -977,6 +1010,12 @@ def parser() -> argparse.ArgumentParser:
     retrieval_config.add_argument("--enable-production", action="store_true", help="Use hybrid evidence in draft recommendations; omit to keep shadow-only")
     retrieval_config.add_argument("--by", required=True)
     retrieval_config.set_defaults(func=command_retrieval_configure)
+    ocr_config = sub.add_parser("document-ocr-configure", help="Configure the optional tenant-local vision-OCR second lane (uncitable facts; loopback Ollama only)")
+    ocr_config.add_argument("--model", required=True, help="Ollama model tag, e.g. frob/unlimited-ocr:q8_0; ignored with --disable")
+    ocr_config.add_argument("--endpoint", default="http://127.0.0.1:11434")
+    ocr_config.add_argument("--disable", action="store_true")
+    ocr_config.add_argument("--by", required=True)
+    ocr_config.set_defaults(func=command_document_ocr_configure)
     retrieval_index = sub.add_parser("retrieval-index", help="Index private messages with tenant-local semantic embeddings")
     retrieval_index.add_argument("--model", default=DEFAULT_EMBEDDING_MODEL)
     retrieval_index.add_argument("--endpoint", default="http://127.0.0.1:11434")

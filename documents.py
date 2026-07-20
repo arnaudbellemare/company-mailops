@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import urllib.error
+import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -73,6 +77,130 @@ class WordBox:
     y: float
     width: float
     height: float
+
+
+#: Extractors whose output carries no page coordinates. Facts they produce cannot
+#: support a citation, so they are leads that require human verification — the same
+#: rule supervision.md applies to Loci answers without source-level citations.
+#: The grounded vision lane ("unlimited-ocr-ollama") is NOT listed: its "ocr" task
+#: prompt returns per-line boxes, which is real, operator-verifiable provenance.
+#: Only its degraded no-boxes-parsed variant is uncitable.
+UNCITABLE_EXTRACTORS = frozenset({"unlimited-ocr-ollama-text"})
+
+
+def extraction_is_citable(extractor: str) -> bool:
+    return str(extractor or "") not in UNCITABLE_EXTRACTORS
+
+
+class OllamaOCRAdapter:
+    """Optional local vision-model OCR through an already-running Ollama daemon.
+
+    This is a *second lane* for scans and handwriting the classic extractors cannot
+    read. DeepSeek-OCR-derived models answer the bare "ocr" task prompt with
+    grounded lines — ``text [x1, y1, x2, y2]CONTENT`` in a 0–1000 normalized
+    space — so their facts carry a real line-level box and stay citable. When a
+    response contains no parseable boxes, the lane degrades to boxless words and
+    the facts are marked uncitable.
+
+    Disabled unless a model is explicitly configured. The endpoint is restricted to
+    loopback, mirroring OllamaEmbeddingClient: document bytes never leave the host,
+    and MailOps neither downloads models nor calls a hosted service.
+    """
+
+    GROUNDED_LINE = re.compile(r"text\s*\[(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\]\s*(\S.*)")
+
+    def __init__(
+        self, model: str = "", endpoint: str = "http://127.0.0.1:11434",
+        timeout: float = 180.0,
+    ) -> None:
+        self.model = str(model or "")
+        self.endpoint = str(endpoint or "").rstrip("/")
+        self.timeout = timeout
+        if self.model and not self.endpoint.startswith(("http://127.0.0.1:", "http://localhost:")):
+            raise ValueError("Document OCR endpoint must be loopback")
+
+    def status(self) -> Dict[str, Any]:
+        available = bool(self.model)
+        return {
+            "installed": available,
+            "available": available,
+            "mode": "local_optional_second_lane",
+            "model_downloaded_by_mailops": False,
+            "cloud_upload": False,
+            "citable": "line_grounded",
+            "model": self.model,
+            "endpoint": self.endpoint if available else "",
+            "reason": (
+                "ready; grounded output carries line-level boxes, ungrounded output stays uncitable"
+                if available
+                else "No local OCR model is configured; coordinate-based extraction remains active"
+            ),
+        }
+
+    def version(self) -> str:
+        return self.model or "unavailable"
+
+    def extract(self, payload: PreviewPayload) -> Tuple[str, str, int, List[WordBox]]:
+        if not self.status()["available"]:
+            raise ValueError("Local vision OCR is not configured")
+        if not payload.content_type.startswith("image/"):
+            raise ValueError("Local vision OCR accepts images only")
+        request = urllib.request.Request(
+            self.endpoint + "/api/generate",
+            data=json.dumps({
+                "model": self.model,
+                # The bare task prompt puts DeepSeek-OCR derivatives in grounding
+                # mode; instruction-style prompts yield empty or ungrounded output.
+                "prompt": "ocr",
+                "images": [base64.b64encode(payload.content).decode("ascii")],
+                "stream": False,
+                "options": {"temperature": 0},
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, socket.timeout, TimeoutError, json.JSONDecodeError) as exc:
+            raise ValueError("Local vision OCR is unavailable: {}".format(exc)) from exc
+        text = str(result.get("response") or "").strip()
+        if not text:
+            raise ValueError("Local vision OCR found no readable text")
+        words = self.parse_words(text)
+        if not words:
+            raise ValueError("Local vision OCR found no readable text")
+        grounded = any(word.width > 0.0 or word.height > 0.0 for word in words)
+        engine = "unlimited-ocr-ollama" if grounded else "unlimited-ocr-ollama-text"
+        return engine, self.model, 1, words
+
+    @classmethod
+    def parse_words(cls, text: str) -> List[WordBox]:
+        """Parse grounded ``text [x1, y1, x2, y2]CONTENT`` lines into word boxes.
+
+        Coordinates arrive in the model's 0–1000 normalized space and every word
+        on a line shares the line's box — coarser than tesseract's per-word
+        geometry, but genuine provenance an operator can check against the page.
+        Output with no parseable boxes degrades to boxless words; geometry is
+        zeroed rather than guessed, because a fabricated coordinate would look
+        like provenance the model never provided.
+        """
+        boxed: List[WordBox] = []
+        for line in str(text or "").splitlines():
+            for match in cls.GROUNDED_LINE.finditer(line):
+                x1, y1, x2, y2 = (min(1.0, max(0.0, int(match.group(i)) / 1000.0)) for i in range(1, 5))
+                width = max(0.0, x2 - x1)
+                height = max(0.0, y2 - y1)
+                if width <= 0.0 or height <= 0.0:
+                    continue
+                for token in match.group(5).split():
+                    boxed.append(WordBox(1, token, x1, y1, width, height))
+        if boxed:
+            return boxed[:20000]
+        return [
+            WordBox(1, token, 0.0, 0.0, 0.0, 0.0)
+            for token in str(text or "").split()
+            if token
+        ][:20000]
 
 
 class FrankenOCRAdapter:
@@ -297,6 +425,13 @@ class DocumentRepository:
                     "type": str(raw.get("contentType") or ""),
                     "size": int(raw.get("size") or 0),
                 }, sort_keys=True).encode("utf-8")).hexdigest()
+                # NOTE: when the provider supplies neither an etag nor a modified time,
+                # the metadata digest is the only available signal, so replacing a file
+                # with a different document of identical name/type/size is not detected
+                # and previously extracted facts stand until a fresh preview re-inspects
+                # it. Deliberately not "fixed" by randomising this value: that would make
+                # every sync look changed and re-wipe reviewed extractions. A real fix
+                # needs a content hash captured at download time.
                 provider_revision = str(
                     raw.get("@odata.etag") or raw.get("lastModifiedDateTime") or "metadata:{}".format(metadata_digest)
                 )[:240]
@@ -721,7 +856,14 @@ class LocalDocumentExtractor:
         ),
         (
             "amount",
-            re.compile(r"(?:total|montant|amount|balance|solde)\s*[:\-]?\s*((?:CAD|USD)?\s*\$?\s*\d[\d ,.]*[,.]\d{2}\s*\$?)", re.I),
+            # The cents group must stay optional and thousands groups must be matched
+            # whole: requiring a trailing [,.]\d{2} truncated "12,000" to "12,00" and
+            # missed a whole-dollar "500" entirely.
+            re.compile(
+                r"(?:total|montant|amount|balance|solde)\s*[:\-]?\s*"
+                r"((?:CAD|USD)?\s*\$?\s*(?:\d{1,3}(?:[ ,.]\d{3})+|\d+)(?:[,.]\d{2})?\s*\$?)",
+                re.I,
+            ),
             0.86,
             "financial",
         ),
@@ -733,7 +875,11 @@ class LocalDocumentExtractor:
         ),
     )
 
-    def __init__(self, frankenocr: Optional[FrankenOCRAdapter] = None) -> None:
+    def __init__(
+        self,
+        frankenocr: Optional[FrankenOCRAdapter] = None,
+        vision_ocr: Optional[OllamaOCRAdapter] = None,
+    ) -> None:
         self.pdftotext = shutil.which("pdftotext") or (
             "/opt/homebrew/bin/pdftotext" if os.path.isfile("/opt/homebrew/bin/pdftotext") else ""
         )
@@ -741,12 +887,14 @@ class LocalDocumentExtractor:
             "/opt/homebrew/bin/tesseract" if os.path.isfile("/opt/homebrew/bin/tesseract") else ""
         )
         self.frankenocr = frankenocr or FrankenOCRAdapter()
+        self.vision_ocr = vision_ocr or OllamaOCRAdapter()
 
     def status(self) -> Dict[str, Any]:
         return {
             "pdf_text": bool(self.pdftotext),
             "image_ocr": bool(self.tesseract),
             "frankenocr": self.frankenocr.status(),
+            "vision_ocr": self.vision_ocr.status(),
         }
 
     def extract(self, payload: PreviewPayload) -> Tuple[str, str, int, List[Dict[str, Any]]]:
@@ -770,8 +918,13 @@ class LocalDocumentExtractor:
         if self.frankenocr.status()["available"]:
             engine, version, pages, words = self.frankenocr.extract(payload)
             return engine, version, pages, self._facts(words)
+        # Last lane: a local vision model reads what the coordinate extractors cannot,
+        # at the cost of provenance. Its facts are marked uncitable by _facts.
+        if self.vision_ocr.status()["available"]:
+            engine, version, pages, words = self.vision_ocr.extract(payload)
+            return engine, version, pages, self._facts(words)
         raise ValueError(
-            "{}; FrankenOCR fallback is unavailable, so the document remains for manual review".format(
+            "{}; no OCR fallback is available, so the document remains for manual review".format(
                 primary_error or "Local extraction failed"
             )
         )
@@ -840,8 +993,22 @@ class LocalDocumentExtractor:
         if not lines:
             return [], 1
         rows = [line.split("\t") for line in lines[1:] if line.strip()]
-        width = max([int(row[6]) + int(row[8]) for row in rows if len(row) >= 12] or [1])
-        height = max([int(row[7]) + int(row[9]) for row in rows if len(row) >= 12] or [1])
+
+        def _extent(near: int, size: int) -> int:
+            # A single malformed geometry field must skip its row, exactly as the word
+            # loop below does, rather than abort the whole document extraction.
+            values = []
+            for row in rows:
+                if len(row) < 12:
+                    continue
+                try:
+                    values.append(int(row[near]) + int(row[size]))
+                except (TypeError, ValueError):
+                    continue
+            return max(values or [1])
+
+        width = _extent(6, 8)
+        height = _extent(7, 9)
         words: List[WordBox] = []
         for row in rows:
             if len(row) < 12 or not row[11].strip():
@@ -891,6 +1058,12 @@ class LocalDocumentExtractor:
                     y = min([word.y for word in matched] or [0.0])
                     x2 = max([word.x + word.width for word in matched] or [0.0])
                     y2 = max([word.y + word.height for word in matched] or [0.0])
+                    # A lane with no geometry (a vision model returning prose) must not
+                    # be given a 0,0,0,0 box: that reads as "top-left corner" rather
+                    # than "no provenance". Emit no box and mark the fact uncitable.
+                    citable = any(
+                        word.width > 0.0 or word.height > 0.0 for word in matched
+                    )
                     facts.append({
                         "field_key": field_key,
                         "proposed_value": value,
@@ -902,7 +1075,8 @@ class LocalDocumentExtractor:
                             "y": round(max(0.0, min(1.0, y)), 6),
                             "width": round(max(0.0, min(1.0 - x, x2 - x)), 6),
                             "height": round(max(0.0, min(1.0 - y, y2 - y)), 6),
-                        },
+                        } if citable else {},
+                        "citable": citable,
                         "source_text": redact(match.group(0))[:500],
                         "sensitivity": sensitivity,
                     })
@@ -917,7 +1091,27 @@ class DocumentExtractionService:
         self.company_id = company_id
         self.repository = DocumentRepository(state, company_id)
         self.preview = DocumentPreviewService(state, outlook, company_id)
-        self.extractor = LocalDocumentExtractor()
+        self.extractor = LocalDocumentExtractor(vision_ocr=self._vision_ocr())
+
+    def _vision_ocr(self) -> OllamaOCRAdapter:
+        """Build the optional vision-OCR lane from this company's settings.
+
+        Off unless ``document_ocr_model`` is set, matching how the retrieval lane
+        opts into local embeddings.
+        """
+        rows = self.state.rows(
+            "SELECT settings_json FROM companies WHERE company_id=?", (self.company_id,)
+        )
+        settings = json.loads(rows[0]["settings_json"] or "{}") if rows else {}
+        try:
+            return OllamaOCRAdapter(
+                model=str(settings.get("document_ocr_model") or ""),
+                endpoint=str(settings.get("document_ocr_endpoint") or "http://127.0.0.1:11434"),
+            )
+        except ValueError:
+            # A non-loopback endpoint is a configuration error, not a reason to fail
+            # every extraction: fall back to the coordinate lanes with OCR disabled.
+            return OllamaOCRAdapter()
 
     def status(self) -> Dict[str, Any]:
         return self.extractor.status()
