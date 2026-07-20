@@ -1,6 +1,7 @@
 import hashlib
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -1405,6 +1406,11 @@ SCHEMA_MIGRATIONS = (
 )
 
 
+#: Times to retry acquiring the write lock for an immediate transaction before
+#: giving up. Bounded so a genuinely wedged database still surfaces an error.
+_IMMEDIATE_LOCK_ATTEMPTS = 40
+
+
 def amounts_differ(stored: Any, current: Any) -> bool:
     """Compare invoice amounts by value, not by their string form.
 
@@ -1429,14 +1435,33 @@ class StateStore:
         self.initialize()
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        # The dashboard and scheduled sync may briefly overlap. Give SQLite a
-        # bounded opportunity to finish the active writer instead of surfacing
-        # an immediate, operator-visible "database is locked" failure.
+    def connect(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        # The dashboard, scheduled jobs, and per-session MCP servers share this
+        # database. Give SQLite a bounded opportunity to finish the active writer
+        # instead of surfacing an immediate, operator-visible "database is locked".
         connection = sqlite3.connect(str(self.path), timeout=10.0)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=10000")
+        if immediate:
+            # A transaction that SELECTs and then writes takes a read snapshot first
+            # and only upgrades to a write on the INSERT. In WAL mode that upgrade
+            # fails with an *immediate* SQLITE_BUSY (busy_timeout does not wait on the
+            # snapshot conflict) if another writer committed in between — which is how
+            # a startup seed crashes the whole process under contention. BEGIN
+            # IMMEDIATE takes the write lock up front, where busy_timeout *does* wait.
+            # Once it succeeds the whole transaction is protected, so retrying only the
+            # acquisition (never the caller's block) makes writes robust even when the
+            # busy_timeout itself is exhausted under sustained contention.
+            for attempt in range(_IMMEDIATE_LOCK_ATTEMPTS):
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() or attempt == _IMMEDIATE_LOCK_ATTEMPTS - 1:
+                        connection.close()
+                        raise
+                    time.sleep(0.1 * (attempt + 1))
         try:
             yield connection
             connection.commit()
@@ -1444,6 +1469,27 @@ class StateStore:
             connection.close()
 
     def initialize(self) -> None:
+        # initialize() runs on every StateStore construction — the dashboard, each
+        # scheduled job, and every per-session MCP server. Re-running the schema DDL
+        # and migrations each time is a startup write that collides with other
+        # processes and, in WAL mode, can fail outright. When the database is already
+        # at the current version, verify that with a read (readers never lock) and
+        # skip the writes entirely.
+        expected = max((version for version, _, _ in SCHEMA_MIGRATIONS), default=0)
+        try:
+            with self.connect() as connection:
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                ready = connection.execute("SELECT 1 FROM companies LIMIT 1").fetchone()
+                if version == expected and ready:
+                    # Still verify applied migration checksums — this is read-only when
+                    # the database is current (every migration hits the checksum-compare
+                    # branch), so tamper/corruption detection is preserved without the
+                    # write-heavy schema rebuild that causes startup lock contention.
+                    self._apply_schema_migrations(connection)
+                    return
+        except sqlite3.OperationalError:
+            # Fresh (no tables yet) or momentarily locked: fall through and build.
+            pass
         with self.connect() as connection:
             connection.executescript(SCHEMA)
             timestamp = now_iso()
@@ -1897,11 +1943,10 @@ class StateStore:
 
     def claim_due_followups(self, now: datetime, cooldown_hours: int = 24) -> List[Dict[str, Any]]:
         cutoff = (now - timedelta(hours=cooldown_hours)).isoformat()
-        with self.connect() as connection:
+        with self.connect(immediate=True) as connection:
             # This is a claim, so the read and the mark must be one atomic unit.
             # Without it two overlapping runs (the docs note the dashboard and the
             # scheduled sync can overlap) both see the same rows and remind twice.
-            connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
                 """SELECT dedupe_key,bead_id,source_message_id,due_at,status,last_reminded_at
                 FROM task_links

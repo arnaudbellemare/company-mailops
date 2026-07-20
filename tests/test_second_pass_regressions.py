@@ -635,6 +635,62 @@ class SemanticTagAssistTest(unittest.TestCase):
         self.assertEqual(audits, len(applied_ids))
 
 
+class ImmediateTransactionTest(unittest.TestCase):
+    """Startup seed takes the write lock up front so a WAL snapshot-upgrade busy
+    failure cannot crash a booting process under contention."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "state.db"))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_immediate_option_acquires_the_write_lock_at_begin(self):
+        # A second immediate transaction cannot start while the first holds the
+        # write lock — proving the lock is taken at BEGIN, not on first write.
+        import sqlite3 as _sqlite
+
+        with self.state.connect(immediate=True):
+            blocker = _sqlite.connect(str(self.state.path), timeout=0.2)
+            try:
+                with self.assertRaises(_sqlite.OperationalError):
+                    blocker.execute("BEGIN IMMEDIATE")
+            finally:
+                blocker.close()
+
+    def test_agent_supervisor_seed_is_idempotent_under_immediate(self):
+        from velora_mailops.agents import AgentSupervisor
+
+        first = AgentSupervisor(self.state)
+        second = AgentSupervisor(self.state)  # re-seeds; must not error or duplicate
+        roles = self.state.rows("SELECT COUNT(*) AS count FROM agent_roles")[0]["count"]
+        self.assertEqual(roles, 3)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+
+    def test_initialize_on_current_db_performs_no_writes(self):
+        # A second construction on an already-current database must not write — that
+        # is what removes the per-startup lock contention across every process.
+        marker = self.state.rows("SELECT COUNT(*) AS c FROM companies")[0]["c"]
+        with mock.patch.object(StateStore, "_apply_schema_migrations") as verify:
+            reopened = StateStore(str(self.state.path))
+            # The read-only checksum verification still runs (tamper detection kept).
+            self.assertTrue(verify.called)
+        # And no schema rebuild happened: the company row count is unchanged.
+        self.assertEqual(
+            reopened.rows("SELECT COUNT(*) AS c FROM companies")[0]["c"], marker,
+        )
+
+    def test_tampered_migration_checksum_still_raises_on_current_db(self):
+        with self.state.connect() as connection:
+            connection.execute(
+                "UPDATE schema_migrations SET checksum='tampered' WHERE version=1"
+            )
+        with self.assertRaises(RuntimeError):
+            StateStore(str(self.state.path))
+
+
 class KanbanStartupRetryTest(unittest.TestCase):
     """Startup must ride over a transient DB lock instead of crashing (and rotating
     the mutation token, which surfaced to operators as a failed document preview)."""

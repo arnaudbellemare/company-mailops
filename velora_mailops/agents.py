@@ -91,7 +91,10 @@ class AgentSupervisor:
 
     def seed(self) -> None:
         timestamp = now_iso()
-        with self.state.connect() as connection:
+        # Runs on every process startup and mixes a SELECT with INSERTs, so it takes
+        # the write lock up front to avoid the WAL snapshot-upgrade busy failure that
+        # otherwise crashes a booting process under contention.
+        with self.state.connect(immediate=True) as connection:
             company = connection.execute(
                 "SELECT company_id FROM companies WHERE company_id=?", (self.company_id,)
             ).fetchone()
