@@ -326,6 +326,16 @@ class RoadLoopMCPTests(SalesMCPContractTests):
         self.assertEqual(closed["result"]["status"], "done")
         self.assertIn("offer", closed["result"]["next_action"].lower())
 
+    def test_deal_move_over_mcp_closes_and_reports(self):
+        self.seed_road()
+        result = self.approve_and_execute(self.call("sales_write_propose", {
+            "operation_id": "op-move-1", "operation": "deal.move",
+            "input": {"deal_id": "deal-road", "stage_id": "stage-closed-won",
+                      "by": "Arnaud Bellemare"},
+            "evidence": [{"type": "operator", "id": "voice"}], "reason": "Signed at the notary",
+        }))
+        self.assertEqual(result["result"]["status"], "won")
+
     def test_road_writes_never_default_the_record_id(self):
         response = self.request("tools/call", {"name": "sales_write_propose", "arguments": {
             "operation_id": "op-bad-1", "operation": "deal.next_action",

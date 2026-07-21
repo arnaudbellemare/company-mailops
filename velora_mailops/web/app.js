@@ -746,6 +746,98 @@
 
   const DEAL_STATE_LABELS = { on_track: "On track", stale: "Stale", overdue: "Overdue", rotting: "No next action" };
 
+  async function openDealDrawer(dealId) {
+    const drawer = $("#dealDrawer");
+    drawer.classList.add("is-open");
+    drawer.setAttribute("aria-hidden", "false");
+    drawer.removeAttribute("inert");
+    $("#dealDrawerBody").innerHTML = `<p class="drawer-loading">Loading…</p>`;
+    try {
+      const detail = await api(`/api/deals/${encodeURIComponent(dealId)}`);
+      renderDealDrawer(detail);
+    } catch (error) {
+      $("#dealDrawerBody").innerHTML = `<p class="drawer-loading">${escapeHtml(error.message)}</p>`;
+    }
+  }
+
+  function closeDealDrawer() {
+    const drawer = $("#dealDrawer");
+    drawer.classList.remove("is-open");
+    drawer.setAttribute("aria-hidden", "true");
+    drawer.setAttribute("inert", "");
+  }
+
+  function renderDealDrawer(detail) {
+    const deal = detail.deal;
+    const health = deal.health || {};
+    const client = detail.client;
+    $("#dealDrawerKicker").textContent = `${health.stage || deal.stage_id} · ${DEAL_STATE_LABELS[health.state] || deal.status}`;
+    $("#dealDrawerTitle").textContent = deal.title;
+    const dueValue = deal.next_action_due_at ? new Date(deal.next_action_due_at).toISOString().slice(0, 16) : "";
+    // Everything editable sits at the top, one control per decision, big
+    // targets: this is the in-the-car surface. Lists of evidence come after.
+    $("#dealDrawerBody").innerHTML = `
+      <div class="deal-edit-block">
+        <label class="drawer-field">Stage
+          <select id="dealStageSelect">${detail.stages.map((stage) =>
+            `<option value="${escapeHtml(stage.stage_id)}" ${stage.stage_id === deal.stage_id ? "selected" : ""}>${escapeHtml(stage.name)}${stage.terminal_outcome !== "none" ? " (closes the deal)" : ""}</option>`).join("")}</select>
+        </label>
+        <label class="drawer-field">Next action
+          <input id="dealActionInput" value="${escapeHtml(deal.next_action || "")}" placeholder="${escapeHtml(health.suggested_action || "What happens next?")}">
+        </label>
+        <label class="drawer-field">Due
+          <input id="dealDueInput" type="datetime-local" value="${dueValue}">
+        </label>
+        <div class="deal-edit-actions">
+          ${health.suggested_action && !deal.next_action ? `<button type="button" id="dealUseSuggestion">Use: ${escapeHtml(health.suggested_action)}</button>` : ""}
+          <button type="button" id="dealSaveAction">Save next action</button>
+        </div>
+        <p class="deal-drawer-hint" id="dealDrawerHint">${health.reason ? escapeHtml(health.reason) : ""}</p>
+      </div>
+      ${client ? `<h3>Client</h3><p class="deal-client-line"><strong>${escapeHtml(client.person.display_name)}</strong>${client.channels.length ? ` · ${escapeHtml(client.channels[0].value)}` : ""}</p>
+      ${client.visits.length ? `<h3>Visits</h3>${client.visits.slice(0, 5).map((visit) => `<p class="deal-list-line">${escapeHtml(visit.subject)} — ${escapeHtml(visit.outcome || visit.status)}</p>`).join("")}` : ""}
+      ${client.documents.length ? `<h3>Documents</h3>${client.documents.slice(0, 6).map((doc) => `<p class="deal-list-line">${escapeHtml(doc.title)}</p>`).join("")}` : ""}
+      ${client.cases.length ? `<h3>Email cases</h3>${client.cases.slice(0, 5).map((item) => `<p class="deal-list-line">${escapeHtml(item.title)}</p>`).join("")}` : ""}` : ""}
+    `;
+    $("#dealStageSelect").addEventListener("change", async (event) => {
+      const stageId = event.target.value;
+      const chosen = detail.stages.find((stage) => stage.stage_id === stageId);
+      let lossReason = "";
+      if (chosen?.terminal_outcome === "lost") {
+        lossReason = prompt("Why was it lost? (optional)") || "";
+      }
+      try {
+        await api(`/api/deals/${encodeURIComponent(deal.deal_id)}/move`, {
+          method: "POST",
+          body: JSON.stringify({ stage_id: stageId, loss_reason: lossReason, by: "Operator" }),
+        });
+        await loadData({ quiet: true });
+        renderDeals();
+        openDealDrawer(deal.deal_id);
+      } catch (error) {
+        $("#dealDrawerHint").textContent = error.message;
+      }
+    });
+    const saveAction = async (action) => {
+      const due = $("#dealDueInput").value;
+      try {
+        await api(`/api/deals/${encodeURIComponent(deal.deal_id)}/next-action`, {
+          method: "POST",
+          body: JSON.stringify({
+            action, due_at: due ? new Date(due).toISOString() : "", by: "Operator",
+          }),
+        });
+        await loadData({ quiet: true });
+        renderDeals();
+        openDealDrawer(deal.deal_id);
+      } catch (error) {
+        $("#dealDrawerHint").textContent = error.message;
+      }
+    };
+    $("#dealSaveAction").addEventListener("click", () => saveAction($("#dealActionInput").value.trim()));
+    $("#dealUseSuggestion")?.addEventListener("click", () => saveAction(health.suggested_action));
+  }
+
   let clientRoster = null;
   async function openDealComposer() {
     const composer = $("#dealComposer");
@@ -819,7 +911,7 @@
     const due = item.next_action_due_at ? formatDate(item.next_action_due_at, true) : "";
     // The card answers the road question in one glance: who, what next, when —
     // and if the loop is unarmed, the stage's suggested action is one tap away.
-    return `<article class="deal-card is-${escapeHtml(stateKey)}" data-deal-id="${escapeHtml(item.deal_id)}">
+    return `<article class="deal-card is-${escapeHtml(stateKey)}" draggable="true" tabindex="0" data-deal-id="${escapeHtml(item.deal_id)}">
       <header><strong>${escapeHtml(item.display_name)}</strong><span class="deal-state is-${escapeHtml(stateKey)}">${escapeHtml(DEAL_STATE_LABELS[stateKey] || stateKey)}</span></header>
       <p class="deal-title">${escapeHtml(item.title)}</p>
       ${item.next_action ? `<p class="deal-next"><b>Next:</b> ${escapeHtml(item.next_action)}${due ? ` <small>· ${escapeHtml(due)}</small>` : ""}</p>` : ""}
@@ -844,9 +936,44 @@
     }
     board.innerHTML = stages.map((stage) => {
       const deals = open.filter((item) => item.stage_id === stage.stage_id);
-      return `<section class="deal-column"><header><h2>${escapeHtml(stage.name)}</h2><span>${deals.length}</span></header>
+      return `<section class="deal-column" data-stage-id="${escapeHtml(stage.stage_id)}"><header><h2>${escapeHtml(stage.name)}</h2><span>${deals.length}</span></header>
         <div class="deal-column-cards">${deals.map(dealCard).join("") || `<div class="deal-empty">No deals at this stage</div>`}</div></section>`;
     }).join("");
+    $$(".deal-card").forEach((card) => {
+      card.addEventListener("click", (event) => {
+        if (event.target.closest("[data-deal-suggest]")) return;
+        openDealDrawer(card.dataset.dealId);
+      });
+      card.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") openDealDrawer(card.dataset.dealId);
+      });
+      card.addEventListener("dragstart", (event) => {
+        card.classList.add("is-dragging");
+        event.dataTransfer.setData("text/plain", card.dataset.dealId);
+        event.dataTransfer.effectAllowed = "move";
+      });
+      card.addEventListener("dragend", () => card.classList.remove("is-dragging"));
+    });
+    $$(".deal-column").forEach((column) => {
+      column.addEventListener("dragover", (event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; column.classList.add("is-dragover"); });
+      column.addEventListener("dragleave", (event) => { if (!column.contains(event.relatedTarget)) column.classList.remove("is-dragover"); });
+      column.addEventListener("drop", async (event) => {
+        event.preventDefault();
+        column.classList.remove("is-dragover");
+        const dealId = event.dataTransfer.getData("text/plain");
+        if (!dealId) return;
+        try {
+          await api(`/api/deals/${encodeURIComponent(dealId)}/move`, {
+            method: "POST",
+            body: JSON.stringify({ stage_id: column.dataset.stageId, by: "Operator" }),
+          });
+          await loadData({ quiet: true });
+          renderDeals();
+        } catch (error) {
+          alert(error.message);
+        }
+      });
+    });
     $$("[data-deal-suggest]").forEach((button) => button.addEventListener("click", async () => {
       const days = Number(button.dataset.suggestDays) || 1;
       const due = new Date(Date.now() + days * 86400000).toISOString();
@@ -1285,6 +1412,7 @@
   $$(".docket-cell[data-special-filter]").forEach((button) => button.addEventListener("click", () => { clearFilters(); state.signals.add(button.dataset.specialFilter); renderBoard(); }));
   $$(".rail-item[data-desktop-view]").forEach((button) => button.addEventListener("click", () => switchDesktopView(button.dataset.desktopView)));
   $("#newDealButton").addEventListener("click", openDealComposer);
+  $("#closeDealDrawer").addEventListener("click", closeDealDrawer);
   $("#composerCancel").addEventListener("click", () => { $("#dealComposer").hidden = true; });
   $("#dealComposer").addEventListener("submit", submitDealComposer);
   $$(".rail-item[data-view]").forEach((button) => button.addEventListener("click", () => { switchDesktopView("board"); clearFilters(); if (button.dataset.view === "invoices") state.signals.add("invoice"); if (button.dataset.view === "review") state.signals.add("review"); if (button.dataset.view === "autopilots") state.signals.add("alerts"); renderBoard(); }));
@@ -1306,7 +1434,7 @@
   $("#mobileRefresh").addEventListener("click", () => loadData());
   window.addEventListener("online", () => { updateConnectionState(); loadData({ quiet: true }); });
   window.addEventListener("offline", updateConnectionState);
-  document.addEventListener("keydown", (event) => { if (event.key === "Escape") { if (!$("#documentReviewOverlay").hidden) closeDocumentReview(); else if ($("#editDrawer").classList.contains("is-open")) closeEditor(); else closeDrawer(); } });
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") { if (!$("#documentReviewOverlay").hidden) closeDocumentReview(); else if ($("#dealDrawer").classList.contains("is-open")) closeDealDrawer(); else if ($("#editDrawer").classList.contains("is-open")) closeEditor(); else closeDrawer(); } });
   document.addEventListener("click", (event) => { if (!$("#filterPopover").hidden && !$("#filterPopover").contains(event.target) && !(event.target instanceof Element && event.target.closest("#filterButton"))) { $("#filterPopover").hidden = true; $("#filterButton").setAttribute("aria-expanded", "false"); } });
   // Delegated, and bound once on the container rather than per tile: the first
   // click of the pair re-renders the grid, so the two clicks land on different

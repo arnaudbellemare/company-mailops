@@ -10,8 +10,9 @@ from velora_mailops.database import StateStore, now_iso
 from velora_mailops.realestate import (
     REAL_ESTATE_STAGES, classify_inquiry, client_file, deal_health,
     display_name_for, extract_availability, find_person_by_email,
-    is_client_sender, list_inquiries, record_visit_outcome, schedule_visit,
-    seed_pipeline, set_next_action, sync_client_documents, sync_clients,
+    is_client_sender, list_inquiries, move_deal_stage, record_visit_outcome,
+    schedule_visit, seed_pipeline, set_next_action, sync_client_documents,
+    sync_clients,
 )
 from velora_mailops.sales import SalesDealInput, SalesPersonInput, SalesRecordService
 
@@ -725,6 +726,65 @@ class DealComposerTest(unittest.TestCase):
         deal = payload["clients"][0]
         self.assertEqual(deal["health"]["state"], "rotting")
         self.assertEqual(payload["deal_states"]["rotting"], 1)
+
+
+class DealMoveTest(unittest.TestCase):
+    """Stage moves, including closing and reopening."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+        seed_pipeline(self.state, "gestion-velora", "tester")
+        records = SalesRecordService(self.state, "gestion-velora")
+        person = records.create_person(SalesPersonInput(display_name="Sarah Morin"))
+        self.deal = records.create_deal(SalesDealInput(
+            title="Condo Mackay", pipeline_id="pipeline-real-estate",
+            stage_id="stage-new-lead", person_id=person["person_id"]))["deal_id"]
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _row(self):
+        return self.state.rows(
+            "SELECT stage_id,status,probability,closed_at,loss_reason FROM sales_deals WHERE deal_id=?",
+            (self.deal,))[0]
+
+    def test_moving_between_working_stages_updates_probability(self):
+        result = move_deal_stage(self.state, "gestion-velora", self.deal, "stage-offer", "op")
+        self.assertEqual(result["status"], "open")
+        row = self._row()
+        self.assertEqual(row["stage_id"], "stage-offer")
+        self.assertEqual(row["probability"], 0.65)
+        self.assertIsNone(row["closed_at"])
+
+    def test_won_closes_the_deal(self):
+        move_deal_stage(self.state, "gestion-velora", self.deal, "stage-closed-won", "op")
+        row = self._row()
+        self.assertEqual(row["status"], "won")
+        self.assertTrue(row["closed_at"])
+        self.assertEqual(deal_health(self.state, "gestion-velora"), [])
+
+    def test_lost_records_the_reason_and_reopening_clears_it(self):
+        move_deal_stage(self.state, "gestion-velora", self.deal, "stage-closed-lost", "op",
+                        loss_reason="Chose another broker")
+        row = self._row()
+        self.assertEqual(row["status"], "lost")
+        self.assertEqual(row["loss_reason"], "Chose another broker")
+        move_deal_stage(self.state, "gestion-velora", self.deal, "stage-contacted", "op")
+        row = self._row()
+        self.assertEqual(row["status"], "open")
+        self.assertEqual(row["loss_reason"], "")
+        self.assertIsNone(row["closed_at"])
+
+    def test_a_foreign_stage_is_refused(self):
+        with self.assertRaises(ValueError):
+            move_deal_stage(self.state, "gestion-velora", self.deal, "stage-nowhere", "op")
+
+    def test_the_move_is_audited(self):
+        move_deal_stage(self.state, "gestion-velora", self.deal, "stage-offer", "op")
+        count = self.state.rows(
+            "SELECT COUNT(*) AS n FROM audit_events WHERE action='sales.deal.move'")[0]["n"]
+        self.assertEqual(count, 1)
 
 
 if __name__ == "__main__":

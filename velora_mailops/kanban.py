@@ -922,6 +922,49 @@ class KanbanService:
             "created_client": created_client, "stage_id": stage_id,
         }
 
+    def deal_detail(self, deal_id: str) -> Dict[str, Any]:
+        """One deal, its client, and everything hanging off both — the drawer."""
+        from .realestate import client_file, deal_health
+        rows = self.state.rows(
+            """SELECT d.deal_id, d.title, d.stage_id, d.status, d.value_minor, d.currency,
+                      d.probability, d.next_action, d.next_action_due_at, d.loss_reason,
+                      d.person_id, d.created_at, d.updated_at,
+                      p.display_name AS person_name
+               FROM sales_deals d
+               LEFT JOIN sales_people p ON p.company_id=d.company_id AND p.person_id=d.person_id
+               WHERE d.company_id=? AND d.deal_id=? AND d.deleted_at IS NULL""",
+            (self.supervisor.company_id, deal_id),
+        )
+        if not rows:
+            raise ValueError("Unknown deal")
+        deal = dict(rows[0])
+        health = next((item for item in deal_health(self.state, self.supervisor.company_id)
+                       if item["deal_id"] == deal_id), None)
+        deal["health"] = health
+        person_id = str(deal.get("person_id") or "")
+        client = None
+        if person_id:
+            try:
+                client = client_file(self.state, self.supervisor.company_id, person_id)
+            except ValueError:
+                client = None
+        stages = [dict(row) for row in self.state.rows(
+            """SELECT stage_id, name, terminal_outcome FROM sales_stages
+               WHERE company_id=? AND pipeline_id=(
+                   SELECT pipeline_id FROM sales_deals WHERE company_id=? AND deal_id=?)
+               ORDER BY position""",
+            (self.supervisor.company_id, self.supervisor.company_id, deal_id),
+        )]
+        return {"deal": deal, "client": client, "stages": stages}
+
+    def move_deal(self, deal_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        from .realestate import move_deal_stage
+        return move_deal_stage(
+            self.state, self.supervisor.company_id, deal_id,
+            str(body.get("stage_id") or ""), str(body.get("by") or "Operator"),
+            loss_reason=str(body.get("loss_reason") or ""),
+        )
+
     def set_deal_next_action(self, deal_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         from .realestate import set_next_action
         return set_next_action(
@@ -1216,6 +1259,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self._json(self.service.field_sales())
             elif path == "/api/documents":
                 self._json(self.service.documents())
+            elif len(parts) == 3 and parts[:2] == ["api", "deals"]:
+                self._json(self.service.deal_detail(parts[2]))
             elif path == "/api/clients":
                 self._json(self.service.clients())
             elif path == "/api/agents":
@@ -1273,6 +1318,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self._json(self.service.assign(parts[2], body))
             elif len(parts) == 3 and parts[:2] == ["api", "deals"] and parts[2] == "create":
                 self._json(self.service.create_deal_from_board(body))
+            elif len(parts) == 4 and parts[:2] == ["api", "deals"] and parts[3] == "move":
+                self._json(self.service.move_deal(parts[2], body))
             elif len(parts) == 4 and parts[:2] == ["api", "deals"] and parts[3] == "next-action":
                 self._json(self.service.set_deal_next_action(parts[2], body))
             elif len(parts) == 4 and parts[:2] == ["api", "alerts"] and parts[3] == "status":

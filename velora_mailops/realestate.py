@@ -846,3 +846,58 @@ def client_file(state: StateStore, company_id: str, ref: str) -> Dict[str, Any]:
         "visits": [dict(row) for row in visits],
         "generated_at": now_iso(),
     }
+
+
+def move_deal_stage(
+    state: StateStore, company_id: str, deal_id: str, stage_id: str, actor: str,
+    loss_reason: str = "",
+) -> Dict[str, Any]:
+    """Move a deal to another stage, handling won and lost properly.
+
+    Landing on a terminal stage closes the deal — ``won`` or ``lost`` with the
+    reason — and moving it back to a working stage reopens it, clearing the
+    terminal bookkeeping. The probability follows the stage, so the forecast
+    always reflects where the deal actually sits.
+    """
+    deals = state.rows(
+        """SELECT deal_id, pipeline_id, stage_id, status, loss_reason
+           FROM sales_deals WHERE company_id=? AND deal_id=? AND deleted_at IS NULL""",
+        (company_id, deal_id),
+    )
+    if not deals:
+        raise ValueError("Unknown deal")
+    deal = deals[0]
+    stages = state.rows(
+        """SELECT stage_id, name, probability, terminal_outcome FROM sales_stages
+           WHERE company_id=? AND pipeline_id=? AND stage_id=?""",
+        (company_id, deal["pipeline_id"], stage_id),
+    )
+    if not stages:
+        raise ValueError("Stage does not belong to this deal's pipeline")
+    stage = stages[0]
+    outcome = str(stage["terminal_outcome"])
+    if outcome == "lost":
+        status, closed_at = "lost", now_iso()
+    elif outcome in ("won", "completed"):
+        status, closed_at = "won", now_iso()
+    else:
+        status, closed_at, loss_reason = "open", None, ""
+    timestamp = now_iso()
+    with state.connect() as connection:
+        connection.execute(
+            """UPDATE sales_deals SET stage_id=?, status=?, probability=?,
+               closed_at=?, loss_reason=?, updated_at=?
+               WHERE company_id=? AND deal_id=?""",
+            (stage_id, status, float(stage["probability"]),
+             closed_at, str(loss_reason or "")[:300], timestamp, company_id, deal_id),
+        )
+    state.record_audit(
+        "sales.deal.move", "deal", deal_id,
+        {"stage_id": deal["stage_id"], "status": deal["status"]},
+        {"stage_id": stage_id, "status": status, "loss_reason": loss_reason},
+        actor=actor, company_id=company_id,
+    )
+    return {
+        "deal_id": deal_id, "stage_id": stage_id, "stage": str(stage["name"]),
+        "status": status, "probability": float(stage["probability"]),
+    }

@@ -684,3 +684,18 @@ button.docket-cell:hover { background: var(--control); }
 #composerError { margin-right: auto; color: #a33; font-size: 11px; }
 #composerCancel { padding: 8px 12px; border: 1px solid var(--rule); border-radius: 6px; background: var(--sheet); cursor: pointer; font-size: 12px; }
 #composerSubmit { padding: 8px 14px; border: 0; border-radius: 6px; background: var(--ink); color: var(--sheet); font-weight: 700; cursor: pointer; font-size: 12px; }
+
+/* Deal drawer: the in-the-car surface — controls first, evidence after. */
+.deal-edit-block { display: flex; flex-direction: column; gap: 10px; padding-bottom: 14px; border-bottom: 1px solid var(--rule); margin-bottom: 14px; }
+.drawer-field { display: flex; flex-direction: column; gap: 4px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-secondary); }
+.drawer-field input, .drawer-field select { padding: 10px; border: 1px solid var(--rule); border-radius: 7px; background: var(--paper); color: var(--ink); font-size: 13px; }
+.deal-edit-actions { display: flex; flex-direction: column; gap: 8px; }
+.deal-edit-actions button { padding: 11px 12px; border: 0; border-radius: 7px; background: var(--ink); color: var(--sheet); font-weight: 700; font-size: 12px; cursor: pointer; text-align: left; }
+#dealUseSuggestion { background: var(--ledger); }
+.deal-drawer-hint { min-height: 14px; font-size: 11px; color: #a33; }
+.deal-client-line, .deal-list-line { font-size: 12px; margin: 4px 0; color: var(--ink-secondary); }
+#dealDrawerBody h3 { margin: 12px 0 4px; font-size: 10px; font-weight: 750; text-transform: uppercase; letter-spacing: .05em; }
+.drawer-loading { padding: 20px 0; color: var(--ink-tertiary); font-size: 12px; }
+.deal-column.is-dragover { outline: 2px dashed var(--rule-strong); outline-offset: -4px; }
+.deal-card.is-dragging { opacity: .5; }
+.deal-card { cursor: pointer; }
