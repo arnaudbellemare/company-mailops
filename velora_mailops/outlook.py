@@ -9,7 +9,7 @@ from copy import deepcopy
 from typing import Any, Dict, Iterable, List, Optional
 
 from .auth import ClientCredentialTokenProvider
-from .models import DraftProposal, EmailMessage
+from .models import DraftProposal, EmailAddress, EmailMessage
 
 
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
@@ -54,7 +54,6 @@ class OutlookClient(ABC):
         """Return attachment metadata only; provider bytes must not be included."""
         raise NotImplementedError
 
-    @abstractmethod
     def get_attachment_content(self, message_id: str, attachment_id: str, max_bytes: int) -> bytes:
         """Read bounded attachment bytes for an explicitly requested preview."""
         raise NotImplementedError
@@ -218,6 +217,20 @@ class GraphOutlookClient(OutlookClient):
     def provision_rule(self, definition: Dict[str, Any]) -> str:
         result = self._request("POST", "/{}/mailFolders/inbox/messageRules".format(self.mailbox_resource), definition)
         return str(result.get("id", ""))
+
+    def get_message_sender(self, message_id: str) -> EmailAddress:
+        """The From header of one stored message, for display-name backfill.
+
+        The local store kept only the address for historic mail, so the name has
+        to come from Graph once. One request per message, smallest field set.
+        """
+        payload = self._request(
+            "GET",
+            "{}/messages/{}?$select=from,sender".format(
+                self.mailbox_resource, urllib.parse.quote(message_id, safe="")
+            ),
+        )
+        return EmailAddress.from_graph(payload.get("from") or payload.get("sender") or {})
 
     def list_attachments(self, message_id: str, limit: int = 500) -> List[Dict[str, Any]]:
         if limit < 1 or limit > 1000:

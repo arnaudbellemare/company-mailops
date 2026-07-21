@@ -154,6 +154,72 @@ class ClientBridgeTest(unittest.TestCase):
         self.assertEqual(report["people"], 2)
 
 
+class DisplayNameResolutionTest(unittest.TestCase):
+    """Clients get real names: stored sender_name first, Graph once, derivation last."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+        with self.state.connect() as c:
+            for mid, sender, name, folder, recipients in [
+                ("in-1", "bingjianzhang@yahoo.ca", "Bingjian Zhang", "inbox", "[]"),
+                ("in-2", "fufuhan18@gmail.com", "", "inbox", "[]"),
+                ("out-1", MAILBOX, "", "sentitems",
+                 '["bingjianzhang@yahoo.ca","fufuhan18@gmail.com"]'),
+            ]:
+                c.execute(
+                    """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,
+                       subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,
+                       task_key,web_link,last_seen_at,source_folder,body_preview,language,
+                       recipients_json,has_attachments,sender_name)
+                       VALUES(?,?,?,?,?,'s','h','Reports','{}','[]',0.9,'r','','',?,?,'','fr',?,0,?)""",
+                    (mid, mid, "c-" + mid, now_iso(), sender, now_iso(), folder, recipients, name),
+                )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_stored_sender_name_wins_without_any_lookup(self):
+        calls = []
+        report = sync_clients(
+            self.state, "gestion-velora", MAILBOX, "tester", apply=True,
+            name_resolver=lambda mid: calls.append(mid) or "Should Not Be Used",
+        )
+        by_email = {p["email"]: p["display_name"] for p in report["sample"]}
+        self.assertEqual(by_email["bingjianzhang@yahoo.ca"], "Bingjian Zhang")
+        self.assertNotIn("in-1", calls, "a stored name must not trigger a lookup")
+
+    def test_resolver_fills_the_gap_and_is_written_back(self):
+        report = sync_clients(
+            self.state, "gestion-velora", MAILBOX, "tester", apply=True,
+            name_resolver=lambda mid: "Fufu Han" if mid == "in-2" else "",
+        )
+        by_email = {p["email"]: p["display_name"] for p in report["sample"]}
+        self.assertEqual(by_email["fufuhan18@gmail.com"], "Fufu Han")
+        stored = self.state.rows("SELECT sender_name FROM messages WHERE id='in-2'")[0]
+        self.assertEqual(stored["sender_name"], "Fufu Han")
+
+    def test_a_failing_resolver_degrades_to_derivation(self):
+        def broken(mid):
+            raise RuntimeError("Graph is down")
+        report = sync_clients(
+            self.state, "gestion-velora", MAILBOX, "tester", apply=True, name_resolver=broken,
+        )
+        by_email = {p["email"]: p["display_name"] for p in report["sample"]}
+        self.assertEqual(by_email["fufuhan18@gmail.com"], "Fufuhan18")
+
+    def test_upsert_keeps_a_name_an_empty_refresh_would_erase(self):
+        from velora_mailops.models import EmailAddress, EmailMessage
+        from tests.test_third_pass_regressions import _classification
+        message = EmailMessage(
+            id="in-1", subject="s", sender=EmailAddress("bingjianzhang@yahoo.ca", ""),
+            received_at=datetime(2026, 7, 1, tzinfo=timezone.utc),
+        )
+        self.state.upsert_message(message, _classification("fallback-review"))
+        stored = self.state.rows("SELECT sender_name FROM messages WHERE id='in-1'")[0]
+        self.assertEqual(stored["sender_name"], "Bingjian Zhang")
+
+
 class NextActionLoopTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

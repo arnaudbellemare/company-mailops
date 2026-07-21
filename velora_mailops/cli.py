@@ -694,9 +694,14 @@ def command_sales_pipeline_seed(args: argparse.Namespace) -> int:
 
 def command_sales_clients_sync(args: argparse.Namespace) -> int:
     from .realestate import sync_clients
+    resolver = None
+    if args.resolve_names:
+        client = GraphOutlookClient(mailbox=args.mailbox)
+        resolver = lambda message_id: client.get_message_sender(message_id).name
     report = sync_clients(
         StateStore(args.db), args.company, args.mailbox, args.by,
         limit=args.limit, apply=args.apply, require_reply=not args.no_require_reply,
+        name_resolver=resolver,
     )
     print(json.dumps(report, indent=2))
     return 0
@@ -1134,6 +1139,7 @@ def parser() -> argparse.ArgumentParser:
     clients_sync.add_argument("--limit", type=int, default=500)
     clients_sync.add_argument("--apply", action="store_true", help="Write the client records; omit to preview")
     clients_sync.add_argument("--no-require-reply", action="store_true", help="Accept senders never replied to (much noisier)")
+    clients_sync.add_argument("--resolve-names", action="store_true", help="Fetch missing display names from Graph, one lookup per new client")
     clients_sync.add_argument("--by", required=True)
     clients_sync.set_defaults(func=command_sales_clients_sync)
     followups = sub.add_parser("sales-followups", help="Every open deal with its next action and whether it is rotting")

@@ -244,9 +244,19 @@ def replied_addresses(state: StateStore) -> set:
     return {str(row["address"] or "").strip() for row in rows if row["address"]}
 
 
+def stored_sender_names(state: StateStore) -> Dict[str, str]:
+    """Newest non-empty display name per sender, from mail synced after v8."""
+    rows = state.rows(
+        """SELECT lower(sender) AS address, sender_name FROM messages
+           WHERE sender_name <> '' ORDER BY received_at"""
+    )
+    return {str(row["address"]): str(row["sender_name"]) for row in rows}
+
+
 def sync_clients(
     state: StateStore, company_id: str, mailbox: str, actor: str,
     limit: int = 500, apply: bool = False, require_reply: bool = True,
+    name_resolver: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Resolve inbound senders to client records.
 
@@ -257,9 +267,14 @@ def sync_clients(
     replied to — correspondence is evidence of a relationship — and must not look
     like machinery. ``require_reply`` can be dropped for a mailbox too new to
     have replies yet, at the cost of a much noisier list.
+
+    Display names come from the store when a post-v8 sync captured them, then
+    from ``name_resolver`` (one Graph lookup per new client, written back so it
+    is once-ever), and only then from the address's local part.
     """
     records = SalesRecordService(state, company_id)
     corresponded = replied_addresses(state) if require_reply else set()
+    names = stored_sender_names(state)
     rows = state.rows(
         """SELECT m.id, m.sender, m.received_at, cm.case_key
            FROM messages m
@@ -284,9 +299,25 @@ def sync_clients(
         if address not in resolved:
             person_id = find_person_by_email(state, company_id, address)
             if not person_id:
+                known_name = names.get(address, "")
+                if not known_name and name_resolver is not None:
+                    # One lookup per new client, and the answer is written back
+                    # so the next run never asks Graph for this address again.
+                    try:
+                        known_name = str(name_resolver(str(row["id"])) or "")
+                    except Exception:
+                        known_name = ""
+                    if known_name:
+                        with state.connect() as connection:
+                            connection.execute(
+                                "UPDATE messages SET sender_name=? WHERE id=? AND sender_name=''",
+                                (known_name[:120], str(row["id"])),
+                            )
+                    names[address] = known_name
+                display = display_name_for(address, known_name)
                 if apply:
                     person = records.create_person(SalesPersonInput(
-                        display_name=display_name_for(address),
+                        display_name=display,
                         provenance={"source": "outlook", "message_id": str(row["id"])},
                     ))
                     person_id = str(person["person_id"])
@@ -295,7 +326,7 @@ def sync_clients(
                         provenance={"source": "outlook", "message_id": str(row["id"])},
                     )
                 created.append({"person_id": person_id, "email": address,
-                                "display_name": display_name_for(address)})
+                                "display_name": display})
             resolved[address] = person_id
         person_id = resolved[address]
         case_key = str(row["case_key"] or "")

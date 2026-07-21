@@ -1410,6 +1410,11 @@ CREATE TABLE IF NOT EXISTS message_topic_overrides (
 """
 
 
+SENDER_NAME_SCHEMA_MIGRATION_8 = """
+ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT '';
+"""
+
+
 SCHEMA_MIGRATIONS = (
     (1, "canonical-sales-model", SALES_SCHEMA_MIGRATION_1),
     (2, "conversational-mcp-executions", MCP_SCHEMA_MIGRATION_2),
@@ -1418,6 +1423,7 @@ SCHEMA_MIGRATIONS = (
     (5, "secure-document-evidence-review", DOCUMENT_EVIDENCE_SCHEMA_MIGRATION_5),
     (6, "approval-first-call-operations", CALL_OPS_SCHEMA_MIGRATION_6),
     (7, "operator-semantic-tag-overrides", SEMANTIC_TAG_SCHEMA_MIGRATION_7),
+    (8, "sender-display-names", SENDER_NAME_SCHEMA_MIGRATION_8),
 )
 
 
@@ -1583,13 +1589,14 @@ class StateStore:
                         body_preview TEXT NOT NULL DEFAULT '',
                         language TEXT NOT NULL DEFAULT 'en',
                         recipients_json TEXT NOT NULL DEFAULT '[]',
-                        has_attachments INTEGER NOT NULL DEFAULT 0
+                        has_attachments INTEGER NOT NULL DEFAULT 0,
+                        sender_name TEXT NOT NULL DEFAULT ''
                     );
                     INSERT INTO messages_v2 SELECT
                         id,stable_identity,conversation_id,received_at,sender,subject,
                         body_hash,topic,workflow_json,categories_json,confidence,rule_id,
                         task_key,web_link,last_seen_at,source_folder,body_preview,language,
-                        recipients_json,has_attachments
+                        recipients_json,has_attachments,sender_name
                     FROM messages;
                     DROP TABLE messages;
                     ALTER TABLE messages_v2 RENAME TO messages;
@@ -1680,6 +1687,14 @@ class StateStore:
                     """CREATE INDEX IF NOT EXISTS messages_attachment_source
                     ON messages(has_attachments,source_folder,received_at)"""
                 )
+            elif version == 8:
+                message_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(messages)").fetchall()
+                }
+                if "sender_name" not in message_columns:
+                    connection.execute(
+                        "ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''"
+                    )
             else:
                 connection.executescript(sql)
             connection.execute(
@@ -1757,11 +1772,12 @@ class StateStore:
                 redact(message.body_preview[:2000]), classification.language.value,
                 json.dumps(sorted({recipient.address for recipient in message.recipients if recipient.address})),
                 int(message.has_attachments),
+                redact(str(message.sender.name or "")[:120]),
             )
             connection.execute(
-                """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,task_key,web_link,last_seen_at,source_folder,body_preview,language,recipients_json,has_attachments)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET body_hash=excluded.body_hash,topic=excluded.topic,workflow_json=excluded.workflow_json,categories_json=excluded.categories_json,confidence=excluded.confidence,rule_id=excluded.rule_id,task_key=excluded.task_key,web_link=excluded.web_link,last_seen_at=excluded.last_seen_at,source_folder=excluded.source_folder,body_preview=excluded.body_preview,language=excluded.language,recipients_json=excluded.recipients_json,has_attachments=excluded.has_attachments""",
+                """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,task_key,web_link,last_seen_at,source_folder,body_preview,language,recipients_json,has_attachments,sender_name)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET body_hash=excluded.body_hash,topic=excluded.topic,workflow_json=excluded.workflow_json,categories_json=excluded.categories_json,confidence=excluded.confidence,rule_id=excluded.rule_id,task_key=excluded.task_key,web_link=excluded.web_link,last_seen_at=excluded.last_seen_at,source_folder=excluded.source_folder,body_preview=excluded.body_preview,language=excluded.language,recipients_json=excluded.recipients_json,has_attachments=excluded.has_attachments,sender_name=CASE WHEN excluded.sender_name<>'' THEN excluded.sender_name ELSE messages.sender_name END""",
                 payload,
             )
         self.record_audit(
