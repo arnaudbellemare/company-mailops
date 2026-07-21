@@ -750,22 +750,33 @@
   async function openDealComposer() {
     const composer = $("#dealComposer");
     composer.hidden = false;
-    $("#composerError").textContent = "";
-    // The roster and stage list load on first open, not on page load — 335
-    // clients have no business in the boot path of the mail board.
-    if (!clientRoster) {
-      clientRoster = (await api("/api/clients")).clients;
-      $("#clientOptions").innerHTML = clientRoster
-        .filter((client) => client.email)
-        .map((client) => `<option value="${escapeHtml(client.email)}">${escapeHtml(client.display_name)}</option>`)
-        .join("");
+    const error = $("#composerError");
+    error.textContent = "";
+    try {
+      // The roster and stage list load on first open, not on page load — 335
+      // clients have no business in the boot path of the mail board.
+      if (!clientRoster) {
+        clientRoster = (await api("/api/clients")).clients;
+        $("#clientOptions").innerHTML = clientRoster
+          .filter((client) => client.email)
+          .map((client) => `<option value="${escapeHtml(client.email)}">${escapeHtml(client.display_name)}</option>`)
+          .join("");
+      }
+      const stageSelect = $("#composerStage");
+      if (!stageSelect.options.length) {
+        // fieldData may not have arrived yet when the operator is quick; the
+        // stage list is too load-bearing to leave empty, so fetch it directly.
+        let stages = (state.fieldData?.stages || []);
+        if (!stages.length) stages = (await api("/api/field-sales")).stages || [];
+        stages.filter((stage) => stage.terminal_outcome === "none")
+          .forEach((stage) => stageSelect.add(new Option(stage.name, stage.stage_id)));
+      }
+      $("#composerClient").focus();
+    } catch (failure) {
+      // A failed open must say so — a silently empty form is a trap.
+      clientRoster = null;
+      error.textContent = `${failure.message} — close and try again.`;
     }
-    const stageSelect = $("#composerStage");
-    if (!stageSelect.options.length) {
-      (state.fieldData?.stages || []).filter((stage) => stage.terminal_outcome === "none")
-        .forEach((stage) => stageSelect.add(new Option(stage.name, stage.stage_id)));
-    }
-    $("#composerClient").focus();
   }
 
   async function submitDealComposer(event) {
