@@ -51,8 +51,27 @@ _sweep_orphans() {
   done
 }
 
+# Every retained file must be a standalone, restorable database. Copies taken
+# before this policy are still in WAL mode with sidecars beside them, and
+# restoring one by copying just the .db would silently discard whatever the -wal
+# still held. Converge them once, here, rather than trusting that the sidecar
+# happened to be empty.
+_normalize() {
+  local file="$1"
+  [[ "$(sqlite3 "$file" 'PRAGMA journal_mode;')" == "wal" ]] || return 0
+  sqlite3 "$file" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null
+  sqlite3 "$file" "PRAGMA journal_mode=DELETE;" >/dev/null
+  if [[ "$(sqlite3 "$file" 'PRAGMA integrity_check;')" != "ok" ]]; then
+    echo "  WARNING: $(basename -- "$file") failed integrity check after conversion" >&2
+    return 0
+  fi
+  rm -f -- "$file-wal" "$file-shm"
+  echo "  converted $(basename -- "$file") out of WAL mode"
+}
+
 _sweep_orphans
 for file in "$DEST"/*.db(Nm+$KEEP_DAYS); do _drop "$file"; done
+for file in "$DEST"/*.db(N); do _normalize "$file"; done
 
 # Make room before writing, never during: a backup that runs the volume dry is
 # worse than one that never started. Always keep at least the newest copy.

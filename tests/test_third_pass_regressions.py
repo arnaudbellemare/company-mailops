@@ -458,6 +458,25 @@ class BackupRetentionTest(unittest.TestCase):
         self.assertIn("refusing to back up", result.stderr)
         self.assertEqual(self._kept(), [])
 
+    def test_retained_legacy_copies_are_converted_out_of_wal_mode(self):
+        # A backup left in WAL mode is not self-contained: restoring it by
+        # copying the .db alone discards whatever the -wal still held.
+        legacy = self._seed("mailops-20260601-000000.db", days_old=1)
+        subprocess.run(
+            ["sqlite3", str(legacy), "PRAGMA journal_mode=WAL;"],
+            capture_output=True, check=True,
+        )
+        result = self._run(MAILOPS_BACKUP_MIN_FREE_MB="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(legacy.is_file(), "the legacy copy should be retained, not pruned")
+        mode = subprocess.run(
+            ["sqlite3", str(legacy), "PRAGMA journal_mode;"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(mode, "delete")
+        self.assertEqual(list(self.backups.glob("*-wal")), [])
+        self.assertEqual(list(self.backups.glob("*-shm")), [])
+
     def test_the_kept_copy_is_intact_and_readable(self):
         result = self._run(MAILOPS_BACKUP_MIN_FREE_MB="1")
         self.assertEqual(result.returncode, 0, result.stderr)
