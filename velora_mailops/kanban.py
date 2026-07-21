@@ -957,6 +957,18 @@ class KanbanService:
         )]
         return {"deal": deal, "client": client, "stages": stages}
 
+    def update_client_info(self, person_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        from .realestate import update_client
+        return update_client(
+            self.state, self.supervisor.company_id, person_id,
+            str(body.get("by") or "Operator"),
+            display_name=body.get("display_name"),
+            email=body.get("email"),
+            phone=body.get("phone"),
+            preferred_areas=body.get("preferred_areas"),
+            language=body.get("language"),
+        )
+
     def move_deal(self, deal_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         from .realestate import move_deal_stage
         return move_deal_stage(
@@ -1310,7 +1322,9 @@ class KanbanHandler(BaseHTTPRequestHandler):
         parts = [urllib.parse.unquote(value) for value in path.split("/") if value]
         try:
             body = self._body()
-            if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "move":
+            if len(parts) == 4 and parts[:2] == ["api", "clients"] and parts[3] == "update":
+                self._json(self.service.update_client_info(parts[2], body))
+            elif len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "move":
                 self._json(self.service.move(parts[2], str(body.get("column") or "")))
             elif len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "update":
                 self._json(self.service.update(parts[2], body))

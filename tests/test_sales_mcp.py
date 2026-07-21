@@ -336,6 +336,31 @@ class RoadLoopMCPTests(SalesMCPContractTests):
         }))
         self.assertEqual(result["result"]["status"], "won")
 
+    def test_client_update_over_mcp(self):
+        self.seed_road()
+        sales = SalesRecordService(self.state)
+        person_id = self.state.rows("SELECT person_id FROM sales_people")[0]["person_id"]
+        sales.add_person_channel(person_id, "email", "sarah.morin@live.ca", primary=True)
+        result = self.approve_and_execute(self.call("sales_write_propose", {
+            "operation_id": "op-client-1", "operation": "client.update",
+            "input": {"person_ref": "sarah.morin@live.ca",
+                      "preferred_areas": "Rosemont, Villeray",
+                      "phone": "514 555 1234", "by": "Arnaud Bellemare"},
+            "evidence": [{"type": "call", "id": "voice-note"}],
+            "reason": "She said she prefers Rosemont or Villeray",
+        }))
+        self.assertIn("preferred_areas", result["result"]["changed"])
+        profile = self.call("sales_client_file_get", {"client": "sarah.morin@live.ca"})
+        self.assertEqual(profile["person"]["preferred_areas"], ["Rosemont", "Villeray"])
+
+    def test_client_update_requires_a_field(self):
+        response = self.request("tools/call", {"name": "sales_write_propose", "arguments": {
+            "operation_id": "op-client-2", "operation": "client.update",
+            "input": {"person_ref": "x@y.com"}, "evidence": [], "reason": "x",
+        }})
+        self.assertIn("error", response)
+        self.assertIn("at least one field", response["error"]["message"])
+
     def test_road_writes_never_default_the_record_id(self):
         response = self.request("tools/call", {"name": "sales_write_propose", "arguments": {
             "operation_id": "op-bad-1", "operation": "deal.next_action",

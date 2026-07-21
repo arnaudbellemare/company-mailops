@@ -728,3 +728,5 @@ button.docket-cell:hover { background: var(--control); }
 .deal-column.is-dragover { outline: 2px dashed var(--rule-strong); outline-offset: -4px; }
 .deal-card.is-dragging { opacity: .5; }
 .deal-card { cursor: pointer; }
+
+.client-edit-block { border-bottom: 0; margin-bottom: 6px; padding-bottom: 6px; }

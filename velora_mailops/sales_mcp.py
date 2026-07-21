@@ -30,7 +30,7 @@ WRITE_OPERATIONS = {"person.create", "deal.create", "activity.create"}
 #: Road-loop writes. They ride the same propose/approve/execute machinery, but
 #: they are updates to existing records, not creates — no id is defaulted for
 #: them and the created-record precheck does not apply.
-ROAD_OPERATIONS = {"deal.next_action", "deal.move", "visit.schedule", "visit.outcome"}
+ROAD_OPERATIONS = {"deal.next_action", "deal.move", "visit.schedule", "visit.outcome", "client.update"}
 WRITE_OPERATIONS = WRITE_OPERATIONS | ROAD_OPERATIONS
 
 
@@ -701,8 +701,17 @@ class SalesMCPServer:
         if operation in ROAD_OPERATIONS:
             from .realestate import (
                 move_deal_stage, record_visit_outcome, schedule_visit, set_next_action,
+                update_client,
             )
             actor = str(value.get("by") or "sales-mcp")
+            if operation == "client.update":
+                return update_client(
+                    self.state, self.company_id, str(value["person_ref"]), actor,
+                    display_name=value.get("display_name"),
+                    email=value.get("email"), phone=value.get("phone"),
+                    preferred_areas=value.get("preferred_areas"),
+                    language=value.get("language"),
+                )
             if operation == "deal.move":
                 return move_deal_stage(
                     self.state, self.company_id, str(value["deal_id"]),
@@ -770,7 +779,13 @@ class SalesMCPServer:
             # Updates must name the real record; a defaulted id would let an
             # approval bind to a deal or visit that does not exist.
             from .realestate import VISIT_OUTCOME_ACTIONS, _parse
-            if operation == "deal.move":
+            if operation == "client.update":
+                if not str(result.get("person_ref") or "").strip():
+                    raise MCPProtocolError(-32602, "client.update requires person_ref (person id or email)")
+                if not any(str(result.get(name) or "").strip() for name in
+                           ("display_name", "email", "phone", "preferred_areas", "language")):
+                    raise MCPProtocolError(-32602, "client.update requires at least one field to change")
+            elif operation == "deal.move":
                 for name in ("deal_id", "stage_id"):
                     if not str(result.get(name) or "").strip():
                         raise MCPProtocolError(-32602, "deal.move requires {}".format(name))

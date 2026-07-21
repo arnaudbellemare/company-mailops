@@ -800,13 +800,16 @@ def client_file(state: StateStore, company_id: str, ref: str) -> Dict[str, Any]:
     ref = (ref or "").strip()
     person_id = ref if ref.startswith("person-") else find_person_by_email(state, company_id, ref)
     people = state.rows(
-        """SELECT person_id, display_name, preferred_language, created_at
+        """SELECT person_id, display_name, preferred_language, custom_fields_json, created_at
            FROM sales_people WHERE company_id=? AND person_id=? AND deleted_at IS NULL""",
         (company_id, person_id),
     ) if person_id else []
     if not people:
         raise ValueError("No client matches {!r}".format(ref))
     person = dict(people[0])
+    import json as _json
+    custom = _json.loads(str(person.pop("custom_fields_json") or "{}"))
+    person["preferred_areas"] = custom.get("preferred_areas") or []
     channels = state.rows(
         """SELECT channel_type, value, is_primary FROM sales_person_channels
            WHERE company_id=? AND person_id=? ORDER BY is_primary DESC""",
@@ -901,3 +904,114 @@ def move_deal_stage(
         "deal_id": deal_id, "stage_id": stage_id, "stage": str(stage["name"]),
         "status": status, "probability": float(stage["probability"]),
     }
+
+
+def update_client(
+    state: StateStore, company_id: str, person_ref: str, actor: str,
+    display_name: Optional[str] = None, email: Optional[str] = None,
+    phone: Optional[str] = None, preferred_areas: Optional[Any] = None,
+    language: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Edit a client: name, contact channels, and the areas they are hunting in.
+
+    Channel edits are additive by design. A changed email becomes the new
+    primary while the old address stays as a secondary channel, because the
+    mail-to-client bridge resolves senders by known address — dropping the old
+    one would orphan every past and future message from it. Areas live in
+    ``custom_fields_json``, where the schema always meant preferences to go.
+    """
+    from .sales import canonical_json
+    import json as _json
+
+    person_id = person_ref if person_ref.startswith("person-") else find_person_by_email(
+        state, company_id, person_ref,
+    )
+    rows = state.rows(
+        """SELECT person_id, display_name, preferred_language, custom_fields_json
+           FROM sales_people WHERE company_id=? AND person_id=? AND deleted_at IS NULL""",
+        (company_id, person_id),
+    ) if person_id else []
+    if not rows:
+        raise ValueError("No client matches {!r}".format(person_ref))
+    person = dict(rows[0])
+    before: Dict[str, Any] = {}
+    after: Dict[str, Any] = {}
+    timestamp = now_iso()
+    records = SalesRecordService(state, company_id)
+
+    fields: List[str] = []
+    values: List[Any] = []
+    if display_name is not None and display_name.strip():
+        from .privacy import redact
+        clean = redact(display_name.strip())[:120]
+        if clean != person["display_name"]:
+            before["display_name"], after["display_name"] = person["display_name"], clean
+            fields.append("display_name=?")
+            values.append(clean)
+    if language is not None and language.strip():
+        clean = language.strip().lower()[:8]
+        if clean != str(person["preferred_language"] or ""):
+            before["preferred_language"] = person["preferred_language"]
+            after["preferred_language"] = clean
+            fields.append("preferred_language=?")
+            values.append(clean)
+    if preferred_areas is not None:
+        if isinstance(preferred_areas, str):
+            areas = [part.strip() for part in preferred_areas.split(",") if part.strip()]
+        else:
+            areas = [str(part).strip() for part in preferred_areas if str(part).strip()]
+        custom = _json.loads(str(person["custom_fields_json"] or "{}"))
+        if areas != custom.get("preferred_areas"):
+            before["preferred_areas"] = custom.get("preferred_areas")
+            after["preferred_areas"] = areas
+            custom["preferred_areas"] = areas
+            fields.append("custom_fields_json=?")
+            values.append(canonical_json(custom))
+    if fields:
+        with state.connect() as connection:
+            connection.execute(
+                "UPDATE sales_people SET {}, updated_at=? WHERE company_id=? AND person_id=?".format(
+                    ",".join(fields)
+                ),
+                (*values, timestamp, company_id, person_id),
+            )
+
+    def ensure_primary(channel_type: str, raw_value: str) -> None:
+        normalized = normalize_channel(channel_type, raw_value)
+        existing = state.rows(
+            """SELECT channel_id, is_primary FROM sales_person_channels
+               WHERE company_id=? AND person_id=? AND channel_type=? AND normalized_value=?""",
+            (company_id, person_id, channel_type, normalized),
+        )
+        if existing:
+            if not existing[0]["is_primary"]:
+                with state.connect() as connection:
+                    connection.execute(
+                        """UPDATE sales_person_channels SET is_primary=0, updated_at=?
+                           WHERE company_id=? AND person_id=? AND channel_type=?""",
+                        (timestamp, company_id, person_id, channel_type),
+                    )
+                    connection.execute(
+                        """UPDATE sales_person_channels SET is_primary=1, updated_at=?
+                           WHERE company_id=? AND channel_id=?""",
+                        (timestamp, company_id, existing[0]["channel_id"]),
+                    )
+                after["{}_primary".format(channel_type)] = normalized
+            return
+        records.add_person_channel(
+            person_id, channel_type, raw_value, primary=True,
+            provenance={"source": "operator", "surface": "client-edit"},
+        )
+        after["{}_primary".format(channel_type)] = normalized
+
+    if email is not None and email.strip():
+        ensure_primary("email", email)
+    if phone is not None and phone.strip():
+        ensure_primary("phone", phone)
+
+    if before or after:
+        state.record_audit(
+            "sales.client.update", "person", person_id, before, after,
+            actor=actor, company_id=company_id,
+        )
+    return {"person_id": person_id, "changed": sorted(after), "unchanged": not after}

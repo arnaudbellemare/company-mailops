@@ -12,7 +12,7 @@ from velora_mailops.realestate import (
     display_name_for, extract_availability, find_person_by_email,
     is_client_sender, list_inquiries, move_deal_stage, record_visit_outcome,
     schedule_visit, seed_pipeline, set_next_action, sync_client_documents,
-    sync_clients,
+    sync_clients, update_client,
 )
 from velora_mailops.sales import SalesDealInput, SalesPersonInput, SalesRecordService
 
@@ -785,6 +785,82 @@ class DealMoveTest(unittest.TestCase):
         count = self.state.rows(
             "SELECT COUNT(*) AS n FROM audit_events WHERE action='sales.deal.move'")[0]["n"]
         self.assertEqual(count, 1)
+
+
+class ClientUpdateTest(unittest.TestCase):
+    """Editing a client: name, channels, and the areas they are hunting in."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+        records = SalesRecordService(self.state, "gestion-velora")
+        self.person = records.create_person(SalesPersonInput(display_name="Gestion Velora"))
+        records.add_person_channel(
+            self.person["person_id"], "email", "old@x.com", primary=True)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _update(self, **kwargs):
+        return update_client(
+            self.state, "gestion-velora", self.person["person_id"], "operator", **kwargs)
+
+    def test_rename_and_areas_land_in_the_client_file(self):
+        self._update(display_name="Marc Tremblay", preferred_areas="Rosemont, Villeray")
+        result = client_file(self.state, "gestion-velora", self.person["person_id"])
+        self.assertEqual(result["person"]["display_name"], "Marc Tremblay")
+        self.assertEqual(result["person"]["preferred_areas"], ["Rosemont", "Villeray"])
+
+    def test_new_email_becomes_primary_and_the_old_address_still_resolves(self):
+        # The bridge matches senders by known address; history must keep working.
+        self._update(email="new@x.com")
+        channels = self.state.rows(
+            """SELECT normalized_value, is_primary FROM sales_person_channels
+               WHERE channel_type='email' ORDER BY is_primary DESC""")
+        self.assertEqual(channels[0]["normalized_value"], "new@x.com")
+        self.assertEqual(len(channels), 2)
+        self.assertEqual(
+            find_person_by_email(self.state, "gestion-velora", "old@x.com"),
+            self.person["person_id"])
+        self.assertEqual(
+            find_person_by_email(self.state, "gestion-velora", "new@x.com"),
+            self.person["person_id"])
+
+    def test_re_saving_the_same_email_adds_nothing(self):
+        self._update(email="OLD@x.com")
+        count = self.state.rows(
+            "SELECT COUNT(*) AS n FROM sales_person_channels WHERE channel_type='email'")[0]["n"]
+        self.assertEqual(count, 1)
+
+    def test_phone_is_added_as_its_own_channel(self):
+        self._update(phone="514 555 1234")
+        row = self.state.rows(
+            "SELECT normalized_value,is_primary FROM sales_person_channels WHERE channel_type='phone'")[0]
+        self.assertEqual(row["normalized_value"], "5145551234")
+        self.assertTrue(row["is_primary"])
+
+    def test_a_demoted_email_can_be_promoted_back(self):
+        self._update(email="new@x.com")
+        self._update(email="old@x.com")
+        primary = self.state.rows(
+            """SELECT normalized_value FROM sales_person_channels
+               WHERE channel_type='email' AND is_primary=1""")
+        self.assertEqual([row["normalized_value"] for row in primary], ["old@x.com"])
+
+    def test_changes_are_audited_and_no_ops_are_not(self):
+        self._update(display_name="Marc Tremblay")
+        self._update(display_name="Marc Tremblay")
+        count = self.state.rows(
+            "SELECT COUNT(*) AS n FROM audit_events WHERE action='sales.client.update'")[0]["n"]
+        self.assertEqual(count, 1)
+
+    def test_resolving_by_email_works_and_unknown_refs_fail(self):
+        result = update_client(
+            self.state, "gestion-velora", "old@x.com", "operator", phone="514 555 0000")
+        self.assertEqual(result["person_id"], self.person["person_id"])
+        with self.assertRaises(ValueError):
+            update_client(self.state, "gestion-velora", "nobody@x.com", "operator",
+                          display_name="X")
 
 
 if __name__ == "__main__":

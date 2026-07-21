@@ -794,7 +794,15 @@
         </div>
         <p class="deal-drawer-hint" id="dealDrawerHint">${health.reason ? escapeHtml(health.reason) : ""}</p>
       </div>
-      ${client ? `<h3>Client</h3><p class="deal-client-line"><strong>${escapeHtml(client.person.display_name)}</strong>${client.channels.length ? ` · ${escapeHtml(client.channels[0].value)}` : ""}</p>
+      ${client ? `<h3>Client</h3>
+      <div class="deal-edit-block client-edit-block">
+        <label class="drawer-field">Name <input id="clientNameInput" value="${escapeHtml(client.person.display_name)}"></label>
+        <label class="drawer-field">Email <input id="clientEmailInput" type="email" value="${escapeHtml((client.channels.find((channel) => channel.channel_type === "email") || {}).value || "")}"></label>
+        <label class="drawer-field">Phone <input id="clientPhoneInput" type="tel" value="${escapeHtml((client.channels.find((channel) => channel.channel_type === "phone") || {}).value || "")}" placeholder="e.g. 514 555 1234"></label>
+        <label class="drawer-field">Areas they like <input id="clientAreasInput" value="${escapeHtml((client.person.preferred_areas || []).join(", "))}" placeholder="e.g. Rosemont, Villeray, Plateau"></label>
+        <div class="deal-edit-actions"><button type="button" id="clientSaveButton">Save client</button></div>
+        <p class="deal-drawer-hint" id="clientEditHint"></p>
+      </div>
       ${client.visits.length ? `<h3>Visits</h3>${client.visits.slice(0, 5).map((visit) => `<p class="deal-list-line">${escapeHtml(visit.subject)} — ${escapeHtml(visit.outcome || visit.status)}</p>`).join("")}` : ""}
       ${client.documents.length ? `<h3>Documents</h3>${client.documents.slice(0, 6).map((doc) => `<p class="deal-list-line">${escapeHtml(doc.title)}</p>`).join("")}` : ""}
       ${client.cases.length ? `<h3>Email cases</h3>${client.cases.slice(0, 5).map((item) => `<p class="deal-list-line">${escapeHtml(item.title)}</p>`).join("")}` : ""}` : ""}
@@ -836,6 +844,30 @@
     };
     $("#dealSaveAction").addEventListener("click", () => saveAction($("#dealActionInput").value.trim()));
     $("#dealUseSuggestion")?.addEventListener("click", () => saveAction(health.suggested_action));
+    $("#clientSaveButton")?.addEventListener("click", async () => {
+      const hint = $("#clientEditHint");
+      hint.textContent = "";
+      try {
+        const result = await api(`/api/clients/${encodeURIComponent(deal.person_id)}/update`, {
+          method: "POST",
+          body: JSON.stringify({
+            display_name: $("#clientNameInput").value,
+            email: $("#clientEmailInput").value,
+            phone: $("#clientPhoneInput").value,
+            preferred_areas: $("#clientAreasInput").value,
+            by: "Operator",
+          }),
+        });
+        clientRoster = null; // names or emails may have changed; picker refetches
+        hint.style.color = "var(--ledger)";
+        hint.textContent = result.unchanged ? "Nothing changed." : "Saved.";
+        await loadData({ quiet: true });
+        renderDeals();
+      } catch (error) {
+        hint.style.color = "";
+        hint.textContent = error.message;
+      }
+    });
   }
 
   let clientRoster = null;

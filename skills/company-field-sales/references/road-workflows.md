@@ -90,3 +90,10 @@ Writes ride the standard exact-approval loop (`sales_write_propose` →
   with `visit.outcome: reschedule` and pass the reply text as
   `availability_text` — the candidates come back parsed for the human to pick
   from before any new event is created.
+
+- `client.update` — `{person_ref (id or email), display_name?, email?, phone?,
+  preferred_areas?, language?, by}`. Edits the client record. A changed email
+  becomes the new primary while the old one stays as a secondary channel, so
+  past and future mail from either address still resolves to this client.
+  `preferred_areas` takes a comma-separated string ("Rosemont, Villeray") — the
+  voice-note path for "she'd rather be near the Plateau".
