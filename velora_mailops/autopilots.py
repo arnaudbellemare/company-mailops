@@ -202,9 +202,10 @@ class AutopilotService:
                 "dedupe_key": "{}:{}:{}".format(deal["deal_id"], deal["state"], now.date()),
                 "severity": "high" if deal["state"] in ("rotting", "overdue") else "medium",
                 "title": "Deal needs a next action: {}".format(deal["title"]),
-                "detail": "{} · stage {} · {} · idle {} day(s). Review before contacting the client.".format(
+                "detail": "{} · stage {} · {} · idle {} day(s).{} Review before contacting the client.".format(
                     deal["person_name"] or "no client linked", deal["stage"],
                     deal["reason"], deal["idle_days"],
+                    " Suggested: {}.".format(deal["suggested_action"]) if deal.get("suggested_action") else "",
                 ),
             }
 

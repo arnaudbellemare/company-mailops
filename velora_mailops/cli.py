@@ -717,6 +717,32 @@ def command_sales_followups(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_sales_visit_schedule(args: argparse.Namespace) -> int:
+    from .realestate import schedule_visit
+    print(json.dumps(schedule_visit(
+        StateStore(args.db), args.company, args.deal, args.starts_at, args.by,
+        address=args.address, listing_ref=args.listing,
+    ), indent=2))
+    return 0
+
+
+def command_sales_visit_outcome(args: argparse.Namespace) -> int:
+    from .realestate import record_visit_outcome
+    print(json.dumps(record_visit_outcome(
+        StateStore(args.db), args.company, args.visit, args.outcome, args.by,
+        notes=args.notes, availability_text=args.availability,
+    ), indent=2))
+    return 0
+
+
+def command_sales_inquiries(args: argparse.Namespace) -> int:
+    from .realestate import list_inquiries
+    print(json.dumps(list_inquiries(
+        StateStore(args.db), args.company, args.mailbox, limit=args.limit,
+    ), indent=2))
+    return 0
+
+
 def command_sales_next_action(args: argparse.Namespace) -> int:
     from .realestate import set_next_action
     print(json.dumps(set_next_action(
@@ -1113,6 +1139,24 @@ def parser() -> argparse.ArgumentParser:
     followups = sub.add_parser("sales-followups", help="Every open deal with its next action and whether it is rotting")
     followups.add_argument("--rotting-only", action="store_true")
     followups.set_defaults(func=command_sales_followups)
+    visit_schedule = sub.add_parser("sales-visit-schedule", help="Book a showing; the visit becomes the deal's next action")
+    visit_schedule.add_argument("--deal", required=True)
+    visit_schedule.add_argument("--starts-at", required=True, help="ISO datetime")
+    visit_schedule.add_argument("--address", default="")
+    visit_schedule.add_argument("--listing", default="", help="Listing reference, e.g. a Centris number")
+    visit_schedule.add_argument("--by", required=True)
+    visit_schedule.set_defaults(func=command_sales_visit_schedule)
+    visit_outcome = sub.add_parser("sales-visit-outcome", help="Close a visit (liked/disliked/reschedule/no_show); re-arms the follow-up")
+    visit_outcome.add_argument("--visit", required=True)
+    visit_outcome.add_argument("--outcome", required=True, choices=["liked", "disliked", "reschedule", "no_show"])
+    visit_outcome.add_argument("--notes", default="")
+    visit_outcome.add_argument("--availability", default="", help="Client's reply text; date/time candidates are extracted, never auto-booked")
+    visit_outcome.add_argument("--by", required=True)
+    visit_outcome.set_defaults(func=command_sales_visit_outcome)
+    inquiries = sub.add_parser("sales-inquiries", help="Recent listing inquiries and visit requests, with client-resolution state (read-only)")
+    inquiries.add_argument("--mailbox", default="info@gestionvelora.com")
+    inquiries.add_argument("--limit", type=int, default=200)
+    inquiries.set_defaults(func=command_sales_inquiries)
     next_action = sub.add_parser("sales-next-action", help="Schedule the one next action a deal carries")
     next_action.add_argument("--deal", required=True)
     next_action.add_argument("--action", required=True)

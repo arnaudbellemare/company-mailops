@@ -29,7 +29,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .database import StateStore, now_iso
 from .sales import (
-    SalesPersonInput, SalesRecordService, SalesStageInput, normalize_channel, stable_id,
+    SalesActivityInput, SalesPersonInput, SalesRecordService, SalesStageInput,
+    canonical_json, normalize_channel, stable_id,
 )
 
 
@@ -373,6 +374,9 @@ def deal_health(
             state_name, reason = "stale", "untouched for {} days (stage allows {})".format(idle_days, allowed)
         else:
             state_name, reason = "on_track", ""
+        suggested_action, suggested_days = STAGE_SUGGESTED_ACTIONS.get(
+            str(row["stage_id"]), ("", 0)
+        )
         result.append({
             "deal_id": str(row["deal_id"]),
             "title": str(row["title"]),
@@ -386,6 +390,8 @@ def deal_health(
             "idle_days": idle_days,
             "state": state_name,
             "reason": reason,
+            "suggested_action": suggested_action if state_name != "on_track" else "",
+            "suggested_due_days": suggested_days if state_name != "on_track" else 0,
         })
     return result
 
@@ -418,3 +424,226 @@ def set_next_action(
         actor=actor, company_id=company_id,
     )
     return {"deal_id": deal_id, "next_action": action, "next_action_due_at": due_at}
+
+
+# -- the road loop: visits, outcomes, availability -------------------------
+
+#: What an agent should do next when a deal sits in a stage with no scheduled
+#: action. Surfaced alongside the rot so the alert carries its own remedy —
+#: on the road, the difference between a reminder and a decision already made.
+STAGE_SUGGESTED_ACTIONS: Dict[str, Tuple[str, int]] = {
+    "stage-new-lead": ("Reply to the inquiry and qualify the client", 1),
+    "stage-contacted": ("Book a discovery call", 2),
+    "stage-qualified": ("Shortlist listings and propose visit times", 3),
+    "stage-showing": ("Schedule the next visit", 3),
+    "stage-offer": ("Follow up on the offer response", 1),
+    "stage-under-contract": ("Check financing, inspection and notary milestones", 7),
+}
+
+#: What each visit outcome re-arms the deal with. This is the one-tap mechanic:
+#: after a showing the agent records liked / disliked / reschedule / no-show,
+#: and the follow-up loop is re-armed without anything to remember.
+VISIT_OUTCOME_ACTIONS: Dict[str, Tuple[str, int]] = {
+    "liked": ("Discuss an offer and prepare the promise to purchase", 1),
+    "disliked": ("Send new listings matching the client's criteria", 2),
+    "reschedule": ("Propose new visit times", 1),
+    "no_show": ("Call the client to reconnect", 1),
+}
+
+
+def schedule_visit(
+    state: StateStore, company_id: str, deal_id: str, starts_at: str,
+    actor: str, address: str = "", listing_ref: str = "", source_message_id: str = "",
+) -> Dict[str, Any]:
+    """Book a showing and arm the deal with it as the next action.
+
+    One call does both halves: the visit becomes a ``sales_activities`` row the
+    calendar view can read, and the deal's next action becomes holding that
+    visit — so a deal with a booked showing reads on_track, not rotting.
+    """
+    when = _parse(starts_at)
+    if when is None:
+        raise ValueError("Visit start time must be an ISO datetime")
+    deal = state.rows(
+        "SELECT deal_id,title,person_id FROM sales_deals WHERE company_id=? AND deal_id=? AND deleted_at IS NULL",
+        (company_id, deal_id),
+    )
+    if not deal:
+        raise ValueError("Unknown deal")
+    subject = "Visit: {}".format(address or listing_ref or deal[0]["title"])
+    activity = SalesRecordService(state, company_id).create_activity(SalesActivityInput(
+        activity_type="visit",
+        subject=subject,
+        deal_id=deal_id,
+        person_id=deal[0]["person_id"],
+        starts_at=when.isoformat(),
+        due_at=when.isoformat(),
+        metadata={"address": address, "listing_ref": listing_ref},
+        provenance={"source": "operator", "message_id": source_message_id},
+    ))
+    set_next_action(
+        state, company_id, deal_id,
+        "Hold the visit: {}".format(address or listing_ref or deal[0]["title"]),
+        when.isoformat(), actor,
+    )
+    return {"activity_id": activity["activity_id"], "subject": subject,
+            "starts_at": when.isoformat(), "deal_id": deal_id}
+
+
+def record_visit_outcome(
+    state: StateStore, company_id: str, activity_id: str, outcome: str,
+    actor: str, notes: str = "", availability_text: str = "",
+) -> Dict[str, Any]:
+    """Close a visit with its outcome and re-arm the deal's follow-up.
+
+    ``liked``/``disliked`` complete the visit; ``reschedule``/``no_show`` cancel
+    it, because the showing did not actually happen. Either way the deal gets
+    the outcome's follow-up action, so the loop never needs remembering. Any
+    availability the client offered rides along as candidates for the operator —
+    parsed as text snippets, never auto-booked.
+    """
+    if outcome not in VISIT_OUTCOME_ACTIONS:
+        raise ValueError("Outcome must be one of: {}".format(", ".join(sorted(VISIT_OUTCOME_ACTIONS))))
+    rows = state.rows(
+        """SELECT activity_id,deal_id,status FROM sales_activities
+           WHERE company_id=? AND activity_id=? AND activity_type='visit' AND deleted_at IS NULL""",
+        (company_id, activity_id),
+    )
+    if not rows:
+        raise ValueError("Unknown visit")
+    if rows[0]["status"] != "open":
+        raise ValueError("This visit is already closed")
+    status = "done" if outcome in ("liked", "disliked") else "cancelled"
+    candidates = extract_availability(availability_text) if availability_text else []
+    timestamp = now_iso()
+    import json as _json
+    with state.connect() as connection:
+        stored = connection.execute(
+            "SELECT metadata_json FROM sales_activities WHERE company_id=? AND activity_id=?",
+            (company_id, activity_id),
+        ).fetchone()
+        metadata = _json.loads(str(stored["metadata_json"] or "{}")) if stored else {}
+        metadata.update({"notes": notes, "availability_candidates": candidates})
+        connection.execute(
+            """UPDATE sales_activities SET status=?,outcome=?,completed_at=?,updated_at=?,
+               metadata_json=? WHERE company_id=? AND activity_id=?""",
+            (status, outcome, timestamp, timestamp, canonical_json(metadata),
+             company_id, activity_id),
+        )
+    state.record_audit(
+        "sales.visit.outcome", "activity", activity_id, {"status": "open"},
+        {"outcome": outcome, "status": status, "availability_candidates": candidates},
+        actor=actor, company_id=company_id,
+    )
+    action, days = VISIT_OUTCOME_ACTIONS[outcome]
+    deal_id = str(rows[0]["deal_id"] or "")
+    if deal_id:
+        due = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+        set_next_action(state, company_id, deal_id, action, due, actor)
+    return {
+        "activity_id": activity_id, "outcome": outcome, "status": status,
+        "deal_id": deal_id, "next_action": action if deal_id else "",
+        "availability_candidates": candidates,
+    }
+
+
+#: Snippets that look like offered availability in a client's reply, French
+#: first because that is this mailbox's language. Extraction only proposes; the
+#: operator picks. Guessing a booking from free text is how double-bookings and
+#: wrong-day no-shows happen, so nothing here writes a calendar.
+_AVAILABILITY_PATTERNS: Tuple[re.Pattern, ...] = (
+    re.compile(r"\b20\d{2}-\d{2}-\d{2}\b"),
+    re.compile(r"\b[0-3]?\d/[01]?\d(?:/20\d{2})?\b"),
+    re.compile(r"\b(?:[01]?\d|2[0-3])\s?h\s?(?:[0-5]\d)?\b", re.IGNORECASE),
+    re.compile(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b"),
+    re.compile(
+        r"\b(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche"
+        r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:demain|tomorrow|matin|morning|midi|après-midi|apres-midi|afternoon"
+        r"|soir|evening|fin de semaine|weekend|week-end)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def extract_availability(text: str) -> List[str]:
+    """Date, time and day snippets a client's message offers, deduped, in order."""
+    seen: List[str] = []
+    for pattern in _AVAILABILITY_PATTERNS:
+        for match in pattern.finditer(str(text or "")):
+            token = match.group(0).strip()
+            if token and token.lower() not in {value.lower() for value in seen}:
+                seen.append(token)
+            if len(seen) >= 12:
+                return seen
+    return seen
+
+
+# -- listing inquiries -----------------------------------------------------
+
+#: Subject shapes a listing inquiry or visit request arrives under. Centris
+#: notifies from its own address; direct requests use the French forms this
+#:  mailbox actually receives ("Demande de rendez-vous", "Demande de visite").
+_INQUIRY_SUBJECT = re.compile(
+    r"demande\s+(?:de\s+|d['’]\s*)?(?:visite|rendez-vous|information|renseignements)"
+    r"|viewing\s+request|showing\s+request|schedule\s+a\s+(?:visit|showing)",
+    re.IGNORECASE,
+)
+
+
+def classify_inquiry(sender: str, subject: str, body_preview: str = "") -> str:
+    """'centris', 'visit_request', or '' when the message is neither."""
+    domain = _domain((sender or "").strip().lower())
+    if domain == "centris.ca" or "centris.ca/" in (body_preview or "").lower():
+        return "centris"
+    if _INQUIRY_SUBJECT.search(subject or ""):
+        return "visit_request"
+    return ""
+
+
+def list_inquiries(
+    state: StateStore, company_id: str, mailbox: str, limit: int = 200,
+) -> Dict[str, Any]:
+    """Recent listing inquiries and visit requests, with resolution state.
+
+    Read-only: these are lead candidates for the operator, each carrying whether
+    the sender is already a known client and whether a deal already exists — the
+    two facts that decide what tapping it should do.
+    """
+    rows = state.rows(
+        """SELECT m.id, m.sender, m.subject, m.received_at, m.body_preview, cm.case_key
+           FROM messages m LEFT JOIN case_messages cm ON cm.message_id=m.id
+           WHERE m.source_folder NOT IN ('sentitems','sent items','sent')
+           ORDER BY m.received_at DESC LIMIT ?""",
+        (limit,),
+    )
+    inquiries = []
+    for row in rows:
+        kind = classify_inquiry(str(row["sender"]), str(row["subject"]), str(row["body_preview"]))
+        if not kind:
+            continue
+        address = str(row["sender"] or "").strip().lower()
+        person_id = find_person_by_email(state, company_id, address)
+        open_deals = 0
+        if person_id:
+            open_deals = state.rows(
+                """SELECT COUNT(*) AS n FROM sales_deals
+                   WHERE company_id=? AND person_id=? AND status='open' AND deleted_at IS NULL""",
+                (company_id, person_id),
+            )[0]["n"]
+        inquiries.append({
+            "message_id": str(row["id"]),
+            "kind": kind,
+            "sender": address,
+            "subject": str(row["subject"] or "")[:120],
+            "received_at": str(row["received_at"]),
+            "case_key": str(row["case_key"] or ""),
+            "person_id": person_id,
+            "known_client": bool(person_id),
+            "open_deals": int(open_deals),
+            "availability_candidates": extract_availability(str(row["body_preview"] or "")),
+        })
+    return {"scanned": len(rows), "inquiries": inquiries, "generated_at": now_iso()}

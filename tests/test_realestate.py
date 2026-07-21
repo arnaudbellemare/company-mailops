@@ -8,8 +8,10 @@ from pathlib import Path
 from velora_mailops.autopilots import AUTOPILOTS, AutopilotService
 from velora_mailops.database import StateStore, now_iso
 from velora_mailops.realestate import (
-    REAL_ESTATE_STAGES, deal_health, display_name_for, find_person_by_email,
-    is_client_sender, seed_pipeline, set_next_action, sync_clients,
+    REAL_ESTATE_STAGES, classify_inquiry, deal_health, display_name_for,
+    extract_availability, find_person_by_email, is_client_sender, list_inquiries,
+    record_visit_outcome, schedule_visit, seed_pipeline, set_next_action,
+    sync_clients,
 )
 from velora_mailops.sales import SalesDealInput, SalesPersonInput, SalesRecordService
 
@@ -259,6 +261,167 @@ class RottingAutopilotTest(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0]["severity"], "high")
         self.assertIn("Duplex Rosemont", alerts[0]["title"])
+
+
+class VisitLoopTest(unittest.TestCase):
+    """The road mechanic: book, one-tap outcome, follow-up re-armed."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+        seed_pipeline(self.state, "gestion-velora", "agent")
+        records = SalesRecordService(self.state, "gestion-velora")
+        person = records.create_person(SalesPersonInput(display_name="Sarah Morin"))
+        self.deal = records.create_deal(SalesDealInput(
+            title="Condo Mackay", pipeline_id="pipeline-real-estate",
+            stage_id="stage-showing", person_id=person["person_id"],
+        ))["deal_id"]
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _book(self):
+        return schedule_visit(
+            self.state, "gestion-velora", self.deal,
+            (NOW + timedelta(days=1)).isoformat(), "agent", address="1160 Mackay #303",
+        )
+
+    def _health(self):
+        return deal_health(self.state, "gestion-velora", NOW)[0]
+
+    def test_booking_a_visit_arms_the_deal(self):
+        self._book()
+        health = self._health()
+        self.assertEqual(health["state"], "on_track")
+        self.assertIn("Hold the visit", health["next_action"])
+
+    def test_liked_completes_and_moves_toward_an_offer(self):
+        visit = self._book()
+        result = record_visit_outcome(
+            self.state, "gestion-velora", visit["activity_id"], "liked", "agent")
+        self.assertEqual(result["status"], "done")
+        self.assertIn("offer", self._health()["next_action"].lower())
+
+    def test_reschedule_cancels_and_extracts_availability(self):
+        visit = self._book()
+        result = record_visit_outcome(
+            self.state, "gestion-velora", visit["activity_id"], "reschedule", "agent",
+            availability_text="Je peux jeudi 17h ou vendredi apres-midi, ou le 2026-07-25.")
+        self.assertEqual(result["status"], "cancelled")
+        self.assertIn("2026-07-25", result["availability_candidates"])
+        self.assertIn("jeudi", result["availability_candidates"])
+        self.assertIn("Propose new visit times", self._health()["next_action"])
+
+    def test_a_closed_visit_cannot_be_closed_twice(self):
+        visit = self._book()
+        record_visit_outcome(self.state, "gestion-velora", visit["activity_id"], "liked", "agent")
+        with self.assertRaises(ValueError):
+            record_visit_outcome(self.state, "gestion-velora", visit["activity_id"], "disliked", "agent")
+
+    def test_an_unknown_outcome_is_refused(self):
+        visit = self._book()
+        with self.assertRaises(ValueError):
+            record_visit_outcome(self.state, "gestion-velora", visit["activity_id"], "maybe", "agent")
+
+    def test_outcome_and_notes_survive_on_the_activity(self):
+        visit = self._book()
+        record_visit_outcome(
+            self.state, "gestion-velora", visit["activity_id"], "disliked", "agent",
+            notes="Too dark, wants a balcony")
+        row = self.state.rows(
+            "SELECT outcome,metadata_json FROM sales_activities WHERE activity_id=?",
+            (visit["activity_id"],))[0]
+        self.assertEqual(row["outcome"], "disliked")
+        self.assertIn("balcony", row["metadata_json"])
+        # The booking metadata must survive the outcome merge, not be replaced.
+        self.assertIn("1160 Mackay", row["metadata_json"])
+
+
+class AvailabilityExtractionTest(unittest.TestCase):
+    """Candidates for the operator, never a booking."""
+
+    def test_french_forms(self):
+        text = "Je suis disponible mardi ou mercredi vers 14h30, sinon demain matin"
+        found = extract_availability(text)
+        for token in ("mardi", "mercredi", "14h30", "demain", "matin"):
+            self.assertIn(token, found)
+
+    def test_dates_and_clock_times(self):
+        found = extract_availability("Le 2026-07-25 a 17:30, ou le 25/07")
+        self.assertIn("2026-07-25", found)
+        self.assertIn("17:30", found)
+        self.assertIn("25/07", found)
+
+    def test_empty_and_junk_yield_nothing(self):
+        self.assertEqual(extract_availability(""), [])
+        self.assertEqual(extract_availability("Merci pour votre message."), [])
+
+    def test_duplicates_collapse_and_output_is_capped(self):
+        found = extract_availability("lundi " * 40)
+        self.assertEqual(found, ["lundi"])
+
+
+class InquiryDetectionTest(unittest.TestCase):
+    def test_centris_by_sender_and_by_link(self):
+        self.assertEqual(classify_inquiry("info@centris.ca", "Documents partages"), "centris")
+        self.assertEqual(
+            classify_inquiry("x@y.com", "Suivi", "voir https://www.centris.ca/fr/12345"), "centris")
+
+    def test_visit_requests_in_french(self):
+        for subject in ("Demande de visite - Condo Mackay", "Demande de rendez-vous",
+                        "RE: Demande d'information"):
+            self.assertEqual(classify_inquiry("x@y.com", subject), "visit_request", subject)
+
+    def test_ordinary_mail_is_not_an_inquiry(self):
+        self.assertEqual(classify_inquiry("x@y.com", "Facture juillet 2026"), "")
+
+    def test_listing_carries_resolution_state_and_availability(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        state = StateStore(str(Path(temp.name) / "s.db"))
+        with state.connect() as c:
+            c.execute(
+                """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,
+                   subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,
+                   task_key,web_link,last_seen_at,source_folder,body_preview,language,
+                   recipients_json,has_attachments)
+                   VALUES('m1','m1','c1',?,'sarah.morin@live.ca','Demande de visite','h','Reports',
+                   '{}','[]',0.9,'r','','',?,'inbox','Disponible samedi matin','fr','[]',0)""",
+                (now_iso(), now_iso()))
+        report = list_inquiries(state, "gestion-velora", MAILBOX)
+        self.assertEqual(len(report["inquiries"]), 1)
+        item = report["inquiries"][0]
+        self.assertFalse(item["known_client"])
+        self.assertIn("samedi", item["availability_candidates"])
+
+
+class StageSuggestionTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+        seed_pipeline(self.state, "gestion-velora", "agent")
+        records = SalesRecordService(self.state, "gestion-velora")
+        person = records.create_person(SalesPersonInput(display_name="Sarah Morin"))
+        self.records, self.person = records, person
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_a_rotting_deal_carries_the_stage_remedy(self):
+        self.records.create_deal(SalesDealInput(
+            title="Duplex", pipeline_id="pipeline-real-estate",
+            stage_id="stage-offer", person_id=self.person["person_id"]))
+        health = deal_health(self.state, "gestion-velora", NOW)[0]
+        self.assertEqual(health["state"], "rotting")
+        self.assertEqual(health["suggested_action"], "Follow up on the offer response")
+
+    def test_an_on_track_deal_carries_no_suggestion(self):
+        deal = self.records.create_deal(SalesDealInput(
+            title="Duplex", pipeline_id="pipeline-real-estate",
+            stage_id="stage-offer", person_id=self.person["person_id"]))["deal_id"]
+        set_next_action(self.state, "gestion-velora", deal, "Chase",
+                        (NOW + timedelta(days=1)).isoformat(), "agent")
+        self.assertEqual(deal_health(self.state, "gestion-velora", NOW)[0]["suggested_action"], "")
 
 
 if __name__ == "__main__":
