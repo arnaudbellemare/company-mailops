@@ -165,8 +165,17 @@ class SemanticTagAssist:
             query = np.nan_to_num(
                 np.asarray(vector, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0,
             )
-            denominator = self._norms * (np.linalg.norm(query) or 1.0)
-            scores = (self._matrix @ query) / np.where(denominator == 0, 1.0, denominator)
+            denominator = self._norms * max(float(np.linalg.norm(query)), 1e-12)
+            # numpy's vectorized matmul raises the FPU divide/overflow flags from
+            # its padding lanes even when both operands are finite — verified on
+            # this corpus, where the results still agree with einsum and a pure
+            # Python dot to 1e-16. Suppressing the spurious warning is not the
+            # same as trusting the output, so scores are still sanitised: a
+            # genuinely non-finite score becomes -1.0 and sorts below
+            # MIN_SIMILARITY rather than poisoning argsort's ordering.
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                scores = (self._matrix @ query) / np.maximum(denominator, 1e-12)
+            scores = np.nan_to_num(scores, nan=-1.0, posinf=1.0, neginf=-1.0)
             order = np.argsort(scores)[::-1]
             return [(int(i), float(scores[i])) for i in order]
         unpacked = [

@@ -161,3 +161,41 @@ sales-sync cursor freeze, missing `receivedDateTime`, probability `1` ambiguity)
 plus the standing decisions — multi-tenant posture, send path, first real CRM
 integration, CallOps telephony, CI, and JS tests. `web/app.js` still has no test
 coverage, which is why L15 is asserted only by reading.
+
+---
+
+## Post-deploy addendum — H16, found by the production smoke test
+
+Running `tagging-review` against the real 5,807-vector corpus after deploying
+printed three `RuntimeWarning`s ahead of its JSON:
+
+```
+RuntimeWarning: divide by zero encountered in matmul
+RuntimeWarning: overflow encountered in matmul
+RuntimeWarning: invalid value encountered in matmul
+```
+
+The fixtures never surfaced this — they are too small to take numpy's vectorized
+path. An audit of all 5,807 production vectors found **no** NaN, inf, zero-norm,
+or blob-length problem (max component 0.204), and `np.errstate(all="raise")`
+pinned the flags to `self._matrix @ query` itself, with both operands verified
+finite. It is numpy 2.0.2's SIMD matmul on arm64 raising FPU status flags from
+its padding lanes. The arithmetic was never wrong — the BLAS result agrees with
+`np.einsum`, an explicit row-wise sum, and the pure-Python `_cosine` to within
+1e-16, and the cosines land in a sane 0.153–0.637.
+
+So the output was correct and the warnings were noise — but noise printed on
+every run, ahead of the JSON an operator is meant to trust, and destined for
+`var/log/*.error.log` if the command is ever scheduled.
+
+`retrieval.py:298-300` already had the right pattern for this
+(`np.errstate` + `nan_to_num` on the scores); `semantic_tags.py` had diverged
+from it, which is the same root cause as H2. It now matches. Suppressing the
+spurious flag is deliberately *not* the same as trusting the result: scores are
+still sanitised, and a genuinely non-finite score becomes -1.0, sorting below
+`MIN_SIMILARITY` so the assist abstains instead of letting NaN poison `argsort`'s
+ordering — a latent correctness bug the old code would have hit silently.
+
+**Lesson worth keeping:** two of this pass's findings (H2 and H16) are
+`semantic_tags.py` diverging from a pattern `retrieval.py` had already been fixed
+into. New code that reimplements an existing lane should be diffed against it.

@@ -5,11 +5,13 @@ Each test corresponds to a finding in
 Every one of these fails against the pre-fix code.
 """
 
+import math
 import plistlib
 import re
 import struct
 import tempfile
 import unittest
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -156,6 +158,19 @@ class MixedEmbeddingWidthTest(unittest.TestCase):
         assist = SemanticTagAssist(self.state, self.model)
         self.assertEqual(assist._similarities([0.1, 0.2, 0.3]), [])
         self.assertIsNone(assist.suggest("m3"))
+
+    def test_scoring_emits_no_numpy_warnings_and_stays_finite(self):
+        # H16: numpy's vectorized matmul raises the FPU divide/overflow flags from
+        # its padding lanes even on finite operands, so every production run
+        # printed RuntimeWarnings ahead of its JSON. The scores were correct; the
+        # noise made correct output look untrustworthy.
+        assist = SemanticTagAssist(self.state, self.model)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            scores = assist._similarities([0.1, 0.1, 0.1, 0.1])
+        self.assertTrue(scores)
+        for _index, score in scores:
+            self.assertTrue(math.isfinite(score))
 
 
 class IbanRedactionPrecisionTest(unittest.TestCase):
