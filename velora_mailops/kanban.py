@@ -33,6 +33,16 @@ COLUMNS = ("triage", "today", "in_progress", "waiting", "done")
 ALERT_STATUSES = ("open", "acknowledged", "resolved", "dismissed")
 STATIC_ROOT = Path(__file__).resolve().parent / "web"
 
+#: Policy for the dashboard shell and its vendored assets. `worker-src 'self'`
+#: is what lets the PDF engine start its own same-origin worker; without it the
+#: browser falls back to child-src/script-src and the behaviour varies. No
+#: 'unsafe-eval' or 'wasm-unsafe-eval' is granted — the optional WebAssembly
+#: decoders are deliberately not vendored, so nothing needs to compile WASM.
+SHELL_CSP = (
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; "
+    "worker-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+)
+
 
 def parse_time(value: str) -> Optional[datetime]:
     if not value:
@@ -793,11 +803,6 @@ class KanbanService:
             raise ValueError("Thumbnails are not configured for this dashboard process")
         return self.document_thumbnails.thumbnail(document_id)
 
-    def document_page(self, document_id: str, number: int) -> Any:
-        if not self.document_thumbnails:
-            raise ValueError("Page rendering is not configured for this dashboard process")
-        return self.document_thumbnails.page(document_id, number)
-
     def extract_document(self, document_id: str) -> Dict[str, Any]:
         if not self.document_extraction:
             raise ValueError("Local document extraction is not configured for this dashboard process")
@@ -960,17 +965,46 @@ class KanbanHandler(BaseHTTPRequestHandler):
         if not path.is_file():
             self.send_error(HTTPStatus.NOT_FOUND)
             return
+        self._send_asset(path)
+
+    def _vendor(self, relative: str) -> None:
+        """Serve a vendored third-party asset from web/vendor.
+
+        The rest of the static surface is an exact-name whitelist, but a library
+        fetches its own worker and font files by relative path, so this one arm
+        takes a caller-supplied suffix. It is resolved and then required to sit
+        under the vendor root, which rejects traversal after symlinks are
+        followed rather than trusting the string.
+        """
+        root = (STATIC_ROOT / "vendor").resolve()
+        try:
+            path = (root / relative).resolve()
+        except OSError:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        if root not in path.parents or not path.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self._send_asset(path, cacheable=True)
+
+    def _send_asset(self, path: Path, cacheable: bool = False) -> None:
         body = path.read_bytes()
         if path.suffix == ".webmanifest":
             content_type = "application/manifest+json"
+        elif path.suffix == ".mjs":
+            # Python 3.9's mimetypes does not know .mjs, and a module served as
+            # anything but a JavaScript type is refused by the browser.
+            content_type = "text/javascript"
         else:
             content_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type + ("; charset=utf-8" if content_type.startswith("text/") else ""))
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        # Vendored files are immutable for a given deploy and total a couple of
+        # megabytes; re-reading them on every navigation is pure waste.
+        self.send_header("Cache-Control", "private, max-age=86400" if cacheable else "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", SHELL_CSP)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1001,26 +1035,6 @@ class KanbanHandler(BaseHTTPRequestHandler):
         # The revision is in the query string, so a replaced attachment changes
         # the URL and this cannot go stale. The service worker skips /api/ paths,
         # so nothing outlives the browser session's own cache.
-        self.send_header("Cache-Control", "private, max-age=600")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _page(self, document_id: str, number: str) -> None:
-        try:
-            requested = int(number)
-        except ValueError:
-            raise ValueError("Page number must be an integer")
-        body, total = self.service.document_page(document_id, requested)
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "image/png")
-        self.send_header("Content-Length", str(len(body)))
-        # The total rides back on the render so the viewer learns the document's
-        # length from the same request that draws its first page.
-        self.send_header("X-MailOps-Page-Count", str(total))
         self.send_header("Cache-Control", "private, max-age=600")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
@@ -1062,9 +1076,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self._preview(parts[2], ticket)
             elif len(parts) == 4 and parts[:2] == ["api", "documents"] and parts[3] == "thumbnail":
                 self._thumbnail(parts[2])
-            elif len(parts) == 4 and parts[:2] == ["api", "documents"] and parts[3] == "page":
-                number = urllib.parse.parse_qs(parsed.query).get("n", ["1"])[0]
-                self._page(parts[2], number)
+            elif len(parts) >= 2 and parts[0] == "vendor":
+                self._vendor("/".join(parts[1:]))
             elif path == "/api/health":
                 company = self.service.supervisor.overview()["company"]
                 self._json({"ok": True, "service": "Company MailOps Kanban", "company": company["display_name"]})
@@ -1159,23 +1172,13 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _preview_csp(content_type: str) -> str:
-    """Least privilege the browser needs to display each previewable type.
+    """Policy for raw preview bytes.
 
-    A sandboxed response gets an opaque origin, and the browser's PDF viewer
-    cannot read its own document across that boundary: it paints its backdrop
-    and never renders a page, which reads to the operator as a black rectangle.
-    ``allow-same-origin`` is what the viewer needs, and granting it alongside
-    ``allow-scripts`` is only dangerous for content that could be HTML — this
-    endpoint sniffs the bytes and refuses anything outside a four-type allowlist,
-    and serves the verified type with ``nosniff``, so the response cannot be a
-    document that scripts against this origin.
-
-    Images need neither, so they keep the stricter sandbox.
+    Nothing renders these in a browsing context any more — the PDF engine reads
+    them with fetch and draws to its own canvas — so no sandbox grant is needed
+    and none is given. `sandbox` with no tokens is the most restrictive form.
     """
-    base = "default-src 'none'; frame-ancestors 'self'; sandbox"
-    if content_type == "application/pdf":
-        return "{} allow-scripts allow-same-origin".format(base)
-    return base
+    return "default-src 'none'; frame-ancestors 'self'; sandbox"
 
 
 def allowed_hosts(host: str, port: int) -> frozenset:

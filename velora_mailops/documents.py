@@ -860,8 +860,6 @@ class DocumentPreviewService:
 
 #: Longest edge of a rendered tile thumbnail, in pixels.
 THUMBNAIL_EDGE = 320
-#: Longest edge of a readable page render in the evidence pane.
-PAGE_EDGE = 1600
 
 
 class DocumentThumbnailService:
@@ -889,75 +887,10 @@ class DocumentThumbnailService:
         self.pdftoppm = shutil.which("pdftoppm") or (
             "/opt/homebrew/bin/pdftoppm" if os.path.isfile("/opt/homebrew/bin/pdftoppm") else ""
         )
-        self.pdfinfo = shutil.which("pdfinfo") or (
-            "/opt/homebrew/bin/pdfinfo" if os.path.isfile("/opt/homebrew/bin/pdfinfo") else ""
-        )
         self.sips = shutil.which("sips") or ("/usr/bin/sips" if os.path.isfile("/usr/bin/sips") else "")
 
     def status(self) -> Dict[str, Any]:
-        return {
-            "pdf": bool(self.pdftoppm), "image": bool(self.sips),
-            "page_count": bool(self.pdfinfo), "cache": str(self.directory),
-        }
-
-    # -- readable page renders --------------------------------------------
-
-    def page(self, document_id: str, number: int) -> Tuple[bytes, int]:
-        """One page of a PDF as a PNG, with the document's total page count.
-
-        The browser's own PDF viewer will not display these documents inside the
-        evidence pane — it loads and then paints nothing — while pdftoppm reads
-        the very same bytes without complaint. Rendering server-side sidesteps
-        the plugin entirely, works in any browser, and has a second payoff: a
-        page image can carry the bbox highlight that proves where a fact came
-        from, which an opaque PDF plugin never could.
-        """
-        number = max(1, int(number or 1))
-        item = self.preview.repository.attachment(document_id)
-        revision = str(item["document_revision"] or item["provider_revision"] or "")
-        image_path = self._cache_path(document_id, "{}#page{}#{}".format(revision, number, PAGE_EDGE))
-        count_path = self._cache_path(document_id, "{}#pages".format(revision)).with_suffix(".txt")
-        if image_path.is_file() and count_path.is_file():
-            try:
-                return image_path.read_bytes(), int(count_path.read_text().strip() or 1)
-            except ValueError:
-                pass
-        _item, content, content_type = self.preview.fetch_verified(document_id, record_failures=False)
-        if content_type != "application/pdf":
-            raise ValueError("Page rendering only applies to PDF documents")
-        total = self._page_count(content)
-        number = min(number, total) if total else number
-        image_path = self._cache_path(document_id, "{}#page{}#{}".format(revision, number, PAGE_EDGE))
-        rendered = self._render_pdf(content, edge=PAGE_EDGE, page=number)
-        if not rendered:
-            raise ValueError("This page could not be rendered locally")
-        self._write(image_path, rendered)
-        self._write(count_path, str(total).encode("ascii"))
-        return rendered, total
-
-    def _page_count(self, content: bytes) -> int:
-        if not self.pdfinfo:
-            return 0
-        with tempfile.TemporaryDirectory(prefix="mailops-pages-") as directory:
-            os.chmod(directory, 0o700)
-            source = Path(directory) / "source.pdf"
-            source.write_bytes(content)
-            try:
-                process = subprocess.run(
-                    [self.pdfinfo, str(source)], capture_output=True, check=False,
-                    timeout=30, text=True,
-                )
-            except subprocess.TimeoutExpired:
-                return 0
-        if process.returncode:
-            return 0
-        for line in (process.stdout or "").splitlines():
-            if line.lower().startswith("pages:"):
-                try:
-                    return int(line.split(":", 1)[1].strip())
-                except ValueError:
-                    return 0
-        return 0
+        return {"pdf": bool(self.pdftoppm), "image": bool(self.sips), "cache": str(self.directory)}
 
     def _write(self, path: Path, payload: bytes) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)

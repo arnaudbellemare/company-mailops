@@ -273,6 +273,7 @@ button.docket-cell:hover { background: var(--control); }
 .evidence-mode-tabs button { min-height: 26px !important; padding: 0 9px !important; border: 0 !important; background: transparent !important; color: var(--ink-tertiary) !important; }
 .evidence-mode-tabs button.is-active { background: var(--control) !important; color: var(--ink) !important; }
 .secure-preview-stage { flex: 1; min-height: 0; display: grid; place-items: center; overflow: auto; padding: 16px; position: relative; }
+.secure-preview-stage:has(.pdf-scroll) { padding: 0; overflow: hidden; place-items: stretch; }
 .preview-gate, .preview-unavailable, .preview-loading { width: min(360px, 88%); display: grid; justify-items: center; padding: 24px; border: 1px solid var(--rule); border-radius: var(--radius-md); background: var(--sheet); text-align: center; }
 .preview-gate > span, .preview-unavailable > span { width: 44px; height: 44px; display: grid; place-items: center; margin-bottom: 10px; border: 1px solid var(--rule); border-radius: 50%; background: var(--paper); color: var(--ink-secondary); font-size: 18px; }
 .preview-gate strong, .preview-unavailable strong, .preview-loading strong { font-family: Georgia, serif; font-size: 16px; font-weight: 500; }
@@ -280,10 +281,12 @@ button.docket-cell:hover { background: var(--control); }
 .preview-gate button, .preview-unavailable button { min-height: 34px; margin-top: 13px; padding: 0 12px; border: 1px solid var(--ink); border-radius: 7px; background: var(--ink); color: var(--sheet); cursor: pointer; font-size: 10px; font-weight: 700; }
 .preview-unavailable.is-error > span { border-color: rgba(162,59,55,.2); background: var(--seal-soft); color: var(--seal); }
 .preview-loading i { width: 28px; height: 28px; margin-bottom: 11px; border: 2px solid var(--rule); border-top-color: var(--cobalt); border-radius: 50%; animation: spin .8s linear infinite; }
-.evidence-pdf { width: 100%; height: 100%; min-height: 500px; border: 1px solid var(--rule); background: var(--sheet); }
-/* Server-rendered page. Sized by width so the zoom control scales it and the
-   bbox highlight, which is positioned in percentages, stays aligned. */
-.evidence-page { display: block; width: 100%; height: auto; border: 1px solid var(--rule); background: var(--sheet); }
+/* Continuous scroll over locally-rendered pages. The stage itself stops
+   scrolling so this column owns it, which is what keeps the page indicator and
+   the reader's position in agreement. */
+.pdf-scroll { width: 100%; height: 100%; overflow: auto; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 4px 0 16px; background: #e8eae7; }
+.pdf-page { position: relative; flex: none; border: 1px solid var(--rule); background: var(--sheet); box-shadow: 0 1px 3px rgba(24,32,30,.08); }
+.pdf-page canvas { display: block; }
 .evidence-image-wrap { max-width: 100%; position: relative; line-height: 0; border: 1px solid var(--rule); background: var(--sheet); }
 .evidence-image-wrap img { display: block; max-width: 100%; max-height: calc(100vh - 190px); object-fit: contain; }
 .evidence-highlight { position: absolute; z-index: 2; border: 2px solid var(--invoice); background: rgba(244,180,0,.18); pointer-events: none; }

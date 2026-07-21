@@ -27,6 +27,7 @@ from velora_mailops.documents import (
 from velora_mailops.models import (
     Classification, EmailAddress, EmailMessage, Language, RequestType, Topic,
 )
+from velora_mailops import kanban
 from velora_mailops.kanban import _preview_csp
 from velora_mailops.privacy import redact, sanitize_audit_payload
 from velora_mailops.semantic_tags import SemanticTagAssist, attachment_topic_signals
@@ -478,47 +479,6 @@ class DocumentThumbnailTest(unittest.TestCase):
         self.assertRegex(names[0], r"^[0-9a-f]{32}\.png$")
         self.assertEqual((self.cache / names[0]).stat().st_mode & 0o777, 0o600)
 
-    def test_pages_render_server_side_with_the_document_length(self):
-        # The browser's PDF plugin loads and then paints nothing in the evidence
-        # pane, so pages are rendered here instead.
-        service, _ = self._service(_image_pdf(5), "application/pdf")
-        if not service.pdftoppm or not service.pdfinfo:
-            self.skipTest("poppler is not installed")
-        png, total = service.page("doc-1", 1)
-        self.assertTrue(png.startswith(b"\x89PNG"))
-        self.assertEqual(total, 5)
-
-    def test_a_page_request_past_the_end_clamps_to_the_last_page(self):
-        service, _ = self._service(_image_pdf(3), "application/pdf")
-        if not service.pdftoppm or not service.pdfinfo:
-            self.skipTest("poppler is not installed")
-        _png, total = service.page("doc-1", 99)
-        self.assertEqual(total, 3)
-
-    def test_a_rendered_page_is_cached_per_page(self):
-        service, preview = self._service(_image_pdf(3), "application/pdf")
-        if not service.pdftoppm or not service.pdfinfo:
-            self.skipTest("poppler is not installed")
-        service.page("doc-1", 1)
-        service.page("doc-1", 1)
-        self.assertEqual(preview.fetches, 1)
-        service.page("doc-1", 2)
-        self.assertEqual(preview.fetches, 2, "a different page needs its own render")
-        service.page("doc-1", 2)
-        self.assertEqual(preview.fetches, 2)
-
-    def test_rendering_a_page_never_marks_the_document_inspected(self):
-        service, preview = self._service(_image_pdf(2), "application/pdf")
-        if not service.pdftoppm or not service.pdfinfo:
-            self.skipTest("poppler is not installed")
-        service.page("doc-1", 1)
-        self.assertEqual(preview.marked_inspected, 0)
-
-    def test_page_rendering_refuses_a_non_pdf(self):
-        service, _ = self._service(b"\x89PNG fake", "image/png")
-        with self.assertRaises(ValueError):
-            service.page("doc-1", 1)
-
     def test_an_unrenderable_type_raises_instead_of_caching_an_empty_file(self):
         service, _ = self._service(b"not really an image", "image/webp")
         service.sips = ""
@@ -531,13 +491,10 @@ class PreviewCspTest(unittest.TestCase):
     """The sandboxed opaque origin stopped the browser's PDF viewer reading its
     own document, so it painted its backdrop and never rendered a page."""
 
-    def test_pdf_gets_the_same_origin_grant_its_viewer_needs(self):
-        policy = _preview_csp("application/pdf")
-        self.assertIn("allow-same-origin", policy)
-        self.assertIn("allow-scripts", policy)
-
-    def test_images_keep_the_stricter_sandbox(self):
-        for content_type in ("image/jpeg", "image/png", "image/webp"):
+    def test_no_sandbox_grant_is_handed_out_to_any_type(self):
+        # The engine reads these bytes with fetch and draws to its own canvas, so
+        # nothing needs script or same-origin inside a browsing context.
+        for content_type in ("application/pdf", "image/jpeg", "image/png", "image/webp"):
             policy = _preview_csp(content_type)
             self.assertNotIn("allow-same-origin", policy)
             self.assertNotIn("allow-scripts", policy)
@@ -548,6 +505,65 @@ class PreviewCspTest(unittest.TestCase):
             policy = _preview_csp(content_type)
             self.assertIn("default-src 'none'", policy)
             self.assertIn("frame-ancestors 'self'", policy)
+
+
+class VendoredPdfEngineTest(unittest.TestCase):
+    """The browser's built-in viewer never rendered these documents, so the
+    engine is vendored and driven directly."""
+
+    root = Path(__file__).resolve().parent.parent / "velora_mailops" / "web" / "vendor" / "pdfjs"
+
+    def test_the_engine_and_its_worker_are_vendored(self):
+        for name in ("pdf.min.mjs", "pdf.worker.min.mjs", "LICENSE", "VERSION", "text-layer.css"):
+            self.assertTrue((self.root / name).is_file(), "missing {}".format(name))
+        self.assertTrue((self.root / "standard_fonts").is_dir())
+
+    def test_provenance_is_recorded_for_the_vendored_copy(self):
+        provenance = (self.root / "VERSION").read_text(encoding="utf-8")
+        self.assertIn("pdfjs-dist", provenance)
+        self.assertIn("Apache-2.0", provenance)
+        self.assertIn("sha512-", provenance, "the integrity hash it was verified against")
+
+    def test_no_wasm_is_shipped_so_the_policy_needs_no_eval_grant(self):
+        # Shipping the optional decoders would require 'wasm-unsafe-eval'; they
+        # are deliberately omitted so the shell policy stays as tight as it was.
+        self.assertEqual(list(self.root.rglob("*.wasm")), [])
+        self.assertNotIn("unsafe-eval", kanban.SHELL_CSP)
+        self.assertIn("worker-src 'self'", kanban.SHELL_CSP)
+
+    def test_form_javascript_engine_is_not_vendored(self):
+        # quickjs-eval executes JavaScript embedded in a PDF. An evidence viewer
+        # has no reason to run a document's own code.
+        self.assertEqual(list(self.root.rglob("quickjs*")), [])
+
+
+class VendorServingTest(unittest.TestCase):
+    """The vendor route is the one static arm taking a caller-supplied path."""
+
+    def _resolve(self, relative):
+        root = (kanban.STATIC_ROOT / "vendor").resolve()
+        try:
+            path = (root / relative).resolve()
+        except OSError:
+            return None
+        return path if root in path.parents and path.is_file() else None
+
+    def test_a_vendored_file_resolves(self):
+        self.assertIsNotNone(self._resolve("pdfjs/pdf.min.mjs"))
+
+    def test_traversal_outside_the_vendor_root_is_refused(self):
+        for attempt in ("../app.js", "../../kanban.py", "pdfjs/../../styles.css",
+                        "....//....//etc/passwd", "/etc/passwd"):
+            self.assertIsNone(self._resolve(attempt), "escaped with {!r}".format(attempt))
+
+    def test_modules_are_served_as_javascript(self):
+        # Python 3.9's mimetypes does not know .mjs, and a module served as
+        # anything else is refused by the browser.
+        import mimetypes
+        guessed = mimetypes.guess_type("pdf.min.mjs")[0]
+        self.assertIn(guessed, (None, "text/javascript", "application/javascript"))
+        source = (Path(__file__).resolve().parent.parent / "velora_mailops" / "kanban.py").read_text(encoding="utf-8")
+        self.assertIn('elif path.suffix == ".mjs":', source)
 
 
 class BackupRetentionTest(unittest.TestCase):

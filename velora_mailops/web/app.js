@@ -372,14 +372,9 @@
         stage.innerHTML = `<div class="evidence-image-wrap"><img alt="Preview of ${escapeHtml(item.title)}"><span class="evidence-highlight" hidden></span></div>`;
         stage.querySelector("img").src = ticket.url;
       } else {
-        // Pages are rendered server-side rather than handed to the browser's PDF
-        // plugin, which loads and then paints nothing here. An <img> also lets a
-        // fact's bbox highlight sit over the page, which an opaque plugin never
-        // allowed — so PDFs finally get the same citation proof images have.
-        stage.innerHTML = `<div class="evidence-image-wrap"><img class="evidence-page" alt="Page 1 of ${escapeHtml(item.title)}"><span class="evidence-highlight" hidden></span></div>`;
         stage.dataset.previewPage = "1";
         stage.dataset.previewZoom = "page-width";
-        await showPdfPage(item, 1);
+        await renderPdfDocument(item, ticket.url);
       }
       stage.dataset.previewUrl = ticket.url;
       stage.dataset.previewKind = item.preview_kind;
@@ -393,43 +388,161 @@
     }
   }
 
-  async function showPdfPage(item, page) {
+  // -- PDF rendering -----------------------------------------------------
+  // The browser's built-in viewer will not display these documents inside the
+  // evidence pane: it loads, paints its backdrop, and never renders a page. The
+  // engine is therefore vendored and driven directly, which also buys a text
+  // layer (selection, copy, find) and lets a fact's bbox be drawn over the exact
+  // page it came from — neither of which an opaque plugin allowed.
+  let pdfEnginePromise = null;
+  function pdfEngine() {
+    if (!pdfEnginePromise) {
+      pdfEnginePromise = import("/vendor/pdfjs/pdf.min.mjs").then((library) => {
+        library.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.mjs";
+        return library;
+      });
+    }
+    return pdfEnginePromise;
+  }
+
+  const pdfView = { doc: null, pages: [], scale: 1, token: 0 };
+
+  async function renderPdfDocument(item, ticketUrl) {
     const stage = $("#securePreviewStage");
-    const image = stage?.querySelector(".evidence-page");
-    if (!stage || !image) return;
-    const revision = item.provenance?.document_revision || "";
-    const url = `/api/documents/${encodeURIComponent(item.id)}/page?n=${encodeURIComponent(page)}&revision=${encodeURIComponent(revision)}`;
-    // Point the element straight at the endpoint rather than at an object URL:
-    // the page's own policy is `img-src 'self' data:`, so a blob: source is
-    // refused and the image silently never decodes. A same-origin URL satisfies
-    // it without loosening the policy, and the browser reuses the response for
-    // the header read below.
-    image.alt = `Page ${page} of ${item.title}`;
-    image.addEventListener("error", () => {
-      stage.innerHTML = `<div class="preview-unavailable is-error"><span aria-hidden="true">!</span><strong>Page could not be rendered</strong><p>This page could not be rendered locally.</p><button type="button" data-load-preview="${escapeHtml(item.id)}">Try again</button></div>`;
-      stage.querySelector("[data-load-preview]")?.addEventListener("click", () => loadSecurePreview(item));
-    }, { once: true });
-    image.src = url;
-    applyPreviewZoom(stage.dataset.previewZoom || "page-width");
-    // Best effort: the render carries the document's length in a header, so the
-    // pager can show a real "of N". A failure here costs the count, not the page.
+    if (!stage) return;
+    const token = ++pdfView.token;
+    stage.innerHTML = `<div class="pdf-scroll" id="pdfScroll"></div>`;
+    const container = $("#pdfScroll");
     try {
-      const response = await fetch(url);
-      const total = Number(response.headers.get("X-MailOps-Page-Count") || 0);
-      if (total) {
-        stage.dataset.previewPageCount = String(total);
-        const label = $("[data-preview-pages]");
-        if (label) label.textContent = String(total);
+      const library = await pdfEngine();
+      // Fetched once here rather than handing the engine the URL: the preview
+      // ticket is single-use-ish and short-lived, so exactly one read of it must
+      // satisfy the whole document.
+      const response = await fetch(ticketUrl, { cache: "no-store" });
+      if (!response.ok) throw new Error("The document could not be read from Outlook");
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (token !== pdfView.token) return;
+      const doc = await library.getDocument({
+        data: bytes,
+        standardFontDataUrl: "/vendor/pdfjs/standard_fonts/",
+        isEvalSupported: false,
+      }).promise;
+      if (token !== pdfView.token) { doc.destroy(); return; }
+      pdfView.doc = doc;
+      pdfView.pages = [];
+      const label = $("[data-preview-pages]");
+      if (label) label.textContent = String(doc.numPages);
+      stage.dataset.previewPageCount = String(doc.numPages);
+      for (let number = 1; number <= doc.numPages; number += 1) {
+        const holder = document.createElement("div");
+        holder.className = "pdf-page";
+        holder.dataset.pageNumber = String(number);
+        holder.innerHTML = `<canvas></canvas><div class="textLayer"></div><span class="evidence-highlight" hidden></span>`;
+        container.appendChild(holder);
+        pdfView.pages.push(holder);
       }
+      await sizePdfPages(item);
+      observePdfPages(library, token);
+      watchPdfScroll();
+      highlightSelectedFact();
     } catch (error) {
-      /* the page itself is already loading; the count is cosmetic */
+      if (token !== pdfView.token) return;
+      stage.innerHTML = `<div class="preview-unavailable is-error"><span aria-hidden="true">!</span><strong>Preview could not be opened</strong><p>${escapeHtml(error.message)}</p><button type="button" data-load-preview="${escapeHtml(item.id)}">Try again</button></div>`;
+      stage.querySelector("[data-load-preview]")?.addEventListener("click", () => loadSecurePreview(item));
     }
   }
 
-  function applyPreviewZoom(zoom) {
-    const image = $("#securePreviewStage")?.querySelector(".evidence-page");
-    if (!image) return;
-    image.style.width = zoom === "page-width" ? "100%" : `${Number(zoom) || 100}%`;
+  async function sizePdfPages() {
+    // Reserve each page's true aspect ratio up front so the column has its final
+    // height before anything is rasterised; otherwise lazily-rendered pages
+    // reflow the scroll position out from under the reader.
+    const container = $("#pdfScroll");
+    if (!container || !pdfView.doc) return;
+    const width = container.clientWidth - 24;
+    for (const holder of pdfView.pages) {
+      const page = await pdfView.doc.getPage(Number(holder.dataset.pageNumber));
+      const unscaled = page.getViewport({ scale: 1 });
+      const scale = (width / unscaled.width) * pdfView.scale;
+      const viewport = page.getViewport({ scale });
+      holder.style.width = `${Math.floor(viewport.width)}px`;
+      holder.style.height = `${Math.floor(viewport.height)}px`;
+      holder.dataset.rendered = "";
+    }
+  }
+
+  function observePdfPages(library, token) {
+    // Only pages near the viewport are rasterised. A 40-page report should cost
+    // what the reader actually looks at, not 40 canvases up front.
+    const container = $("#pdfScroll");
+    if (!container) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (token !== pdfView.token) { observer.disconnect(); return; }
+      entries.filter((entry) => entry.isIntersecting).forEach((entry) => renderPdfPage(library, entry.target, token));
+    }, { root: container, rootMargin: "200% 0px" });
+    pdfView.pages.forEach((holder) => observer.observe(holder));
+  }
+
+  async function renderPdfPage(library, holder, token) {
+    if (holder.dataset.rendered === "1" || holder.dataset.rendered === "busy") return;
+    holder.dataset.rendered = "busy";
+    try {
+      const page = await pdfView.doc.getPage(Number(holder.dataset.pageNumber));
+      if (token !== pdfView.token) return;
+      const canvas = holder.querySelector("canvas");
+      const ratio = window.devicePixelRatio || 1;
+      const scale = holder.clientWidth / page.getViewport({ scale: 1 }).width;
+      const viewport = page.getViewport({ scale });
+      canvas.width = Math.floor(viewport.width * ratio);
+      canvas.height = Math.floor(viewport.height * ratio);
+      canvas.style.width = "100%";
+      canvas.style.height = "100%";
+      await page.render({
+        canvasContext: canvas.getContext("2d", { alpha: false }),
+        viewport,
+        transform: ratio === 1 ? null : [ratio, 0, 0, ratio, 0, 0],
+      }).promise;
+      if (token !== pdfView.token) return;
+      const layer = holder.querySelector(".textLayer");
+      layer.replaceChildren();
+      layer.style.setProperty("--total-scale-factor", String(scale));
+      const text = new library.TextLayer({
+        textContentSource: page.streamTextContent(),
+        container: layer,
+        viewport,
+      });
+      await text.render();
+      holder.dataset.rendered = "1";
+    } catch (error) {
+      holder.dataset.rendered = "";
+    }
+  }
+
+  function watchPdfScroll() {
+    const container = $("#pdfScroll");
+    if (!container) return;
+    container.addEventListener("scroll", () => {
+      const middle = container.scrollTop + container.clientHeight / 2;
+      const current = pdfView.pages.findIndex((holder) => holder.offsetTop + holder.offsetHeight > middle);
+      const page = current < 0 ? pdfView.pages.length : current + 1;
+      const stage = $("#securePreviewStage");
+      if (stage) stage.dataset.previewPage = String(page);
+      const input = $("[data-preview-page]");
+      if (input && document.activeElement !== input) input.value = String(page);
+    }, { passive: true });
+  }
+
+  async function applyPreviewZoom(zoom) {
+    // Zoom re-lays-out and re-rasterises rather than scaling pixels, so text
+    // stays crisp at any magnification.
+    pdfView.scale = zoom === "page-width" ? 1 : (Number(zoom) || 100) / 100;
+    await sizePdfPages();
+    const library = await pdfEngine();
+    pdfView.pages.forEach((holder) => { holder.dataset.rendered = ""; });
+    const container = $("#pdfScroll");
+    if (!container) return;
+    pdfView.pages
+      .filter((holder) => holder.offsetTop < container.scrollTop + container.clientHeight * 2)
+      .forEach((holder) => renderPdfPage(library, holder, pdfView.token));
   }
 
   function updatePdfView(page, zoom) {
@@ -447,7 +560,7 @@
       return;
     }
     stage.dataset.previewPage = String(nextPage);
-    showPdfPage(item, nextPage);
+    pdfView.pages[nextPage - 1]?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function highlightSelectedFact() {
@@ -458,7 +571,12 @@
     if (stage.dataset.previewKind === "pdf" && fact.page_number) {
       updatePdfView(fact.page_number, stage.dataset.previewZoom || "page-width");
     }
-    const marker = stage.querySelector(".evidence-highlight");
+    // Each page carries its own marker now, so a citation lands on the page it
+    // was extracted from instead of on whatever the pane happens to be showing.
+    stage.querySelectorAll(".evidence-highlight").forEach((node) => { node.hidden = true; });
+    const marker = stage.dataset.previewKind === "pdf"
+      ? pdfView.pages[Number(fact.page_number || 1) - 1]?.querySelector(".evidence-highlight")
+      : stage.querySelector(".evidence-highlight");
     if (marker && fact.bbox && Object.keys(fact.bbox).length) {
       marker.hidden = false;
       marker.style.left = `${Number(fact.bbox.x) * 100}%`;
