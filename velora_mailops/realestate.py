@@ -1,0 +1,420 @@
+"""Real-estate deal pipeline, and the bridge from mail to client records.
+
+The sales tables were schema-complete but empty: nothing populated them, and the
+mail engine had no knowledge of them at all. An agent therefore had no way to ask
+what stage a client is at or what the next follow-up is, even though
+``sales_deals`` has carried ``next_action`` and ``next_action_due_at`` all along.
+
+This module supplies the missing half:
+
+* a seeded pipeline whose stages are the ones an agent actually works through;
+* sender-to-person resolution, so an inbound email lands on a client record;
+* the next-action loop — the mechanic the whole thing turns on. An open deal is
+  expected to have exactly one scheduled next action. One that does not, or whose
+  action is past due, is *rotting* and is surfaced rather than quietly forgotten.
+
+Approval posture matches the rest of the system. A **person** is created from a
+real inbound email — it is an address-book entry, derived from evidence, and is
+recorded with provenance. A **deal** is never created automatically: it carries a
+value, a stage and a probability, so it feeds a forecast, and that is an operator
+decision. Cases with a resolved person and no deal are offered as candidates.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from .database import StateStore, now_iso
+from .sales import (
+    SalesPersonInput, SalesRecordService, SalesStageInput, normalize_channel, stable_id,
+)
+
+
+#: Identifier of the seeded pipeline. Stable so re-seeding is idempotent.
+REAL_ESTATE_PIPELINE_ID = "pipeline-real-estate"
+
+#: The stages an agent works a client through, with the probability each implies
+#: and how long a deal may sit there before it is considered stale. The cadences
+#: are deliberately short at the top of the funnel, where silence kills deals,
+#: and longer once a contract is signed and the clock is external.
+REAL_ESTATE_STAGES: Tuple[Tuple[str, str, int, float, str, int], ...] = (
+    # (stage_id, name, position, probability, terminal_outcome, stale_after_days)
+    ("stage-new-lead", "New lead", 0, 0.05, "none", 2),
+    ("stage-contacted", "Contacted", 1, 0.15, "none", 3),
+    ("stage-qualified", "Qualified / financing", 2, 0.30, "none", 7),
+    ("stage-showing", "Showings / listing prep", 3, 0.45, "none", 7),
+    ("stage-offer", "Offer submitted", 4, 0.65, "none", 2),
+    ("stage-under-contract", "Under contract", 5, 0.85, "none", 14),
+    ("stage-closed-won", "Closed", 6, 1.00, "won", 0),
+    ("stage-closed-lost", "Lost", 7, 0.00, "lost", 0),
+)
+
+#: Days a deal may go without a scheduled next action before it is rotting,
+#: when its stage has no cadence of its own.
+DEFAULT_STALE_AFTER_DAYS = 7
+
+
+def stage_cadence() -> Dict[str, int]:
+    return {stage_id: days for stage_id, _n, _p, _pr, _t, days in
+            ((s[0], s[1], s[2], s[3], s[4], s[5]) for s in REAL_ESTATE_STAGES)}
+
+
+def seed_pipeline(
+    state: StateStore, company_id: str, actor: str, name: str = "Real estate",
+) -> Dict[str, Any]:
+    """Create the pipeline and its stages, or report that it already exists.
+
+    Idempotent by design: re-running must not duplicate stages or disturb deals
+    already sitting on them, so an existing pipeline is left exactly as it is.
+    """
+    records = SalesRecordService(state, company_id)
+    existing = state.rows(
+        "SELECT pipeline_id FROM sales_pipelines WHERE company_id=? AND pipeline_id=?",
+        (company_id, REAL_ESTATE_PIPELINE_ID),
+    )
+    if existing:
+        stages = state.rows(
+            """SELECT stage_id,name,position,probability,terminal_outcome
+               FROM sales_stages WHERE company_id=? AND pipeline_id=? ORDER BY position""",
+            (company_id, REAL_ESTATE_PIPELINE_ID),
+        )
+        return {
+            "pipeline_id": REAL_ESTATE_PIPELINE_ID,
+            "created": False,
+            "reason": "pipeline already exists; left unchanged",
+            "stages": [dict(row) for row in stages],
+        }
+    result = records.create_pipeline(
+        name=name,
+        stages=[
+            SalesStageInput(
+                name=stage_name, stage_id=stage_id, position=position,
+                probability=probability, terminal_outcome=terminal,
+            )
+            for stage_id, stage_name, position, probability, terminal, _days in REAL_ESTATE_STAGES
+        ],
+        pipeline_id=REAL_ESTATE_PIPELINE_ID,
+        entity_kind="deal",
+        default=True,
+    )
+    state.record_audit(
+        "sales.pipeline.seed", "pipeline", REAL_ESTATE_PIPELINE_ID, {},
+        {"name": name, "stages": [s[1] for s in REAL_ESTATE_STAGES]},
+        actor=actor, company_id=company_id,
+    )
+    return {
+        "pipeline_id": REAL_ESTATE_PIPELINE_ID,
+        "created": True,
+        "stages": [dict(value) for value in result.get("stages", [])] or [
+            {"stage_id": s[0], "name": s[1], "position": s[2], "probability": s[3]}
+            for s in REAL_ESTATE_STAGES
+        ],
+    }
+
+
+# -- sender resolution ----------------------------------------------------
+
+#: Local parts that never belong to a human worth putting in an address book.
+MACHINE_LOCAL_PARTS = frozenset({
+    "noreply", "no-reply", "donotreply", "do-not-reply", "notifications",
+    "notification", "mailer-daemon", "postmaster", "bounce", "bounces",
+    "automated", "auto", "alerts", "alert", "reports", "report", "system",
+    "tracking", "suggestions", "recap", "digest", "updates", "update", "news",
+    "newsletter", "support", "billing", "invoice", "receipts", "team", "hello",
+    "alerte", "alertes", "ne-pas-repondre", "nepasrepondre",
+})
+
+#: Subdomains bulk senders publish from. A human at a company writes from the
+#: bare domain; the marketing platform writes from a labelled one.
+MARKETING_SUBDOMAINS = (
+    "mail.", "email.", "e.", "em.", "news.", "newsletter.", "info.", "inspiration.",
+    "easy.", "reply.", "notify.", "notifications.", "marketing.", "campaign.",
+)
+
+#: Sender domains that are plumbing, not clients.
+MACHINE_DOMAINS = frozenset({
+    "reports.connecteam.com", "bounce.email", "sendgrid.net", "mailgun.org",
+    "amazonses.com", "postmarkapp.com",
+})
+
+
+def _local_part(address: str) -> str:
+    return address.split("@", 1)[0].strip().lower() if "@" in address else ""
+
+
+def _domain(address: str) -> str:
+    return address.split("@", 1)[1].strip().lower() if "@" in address else ""
+
+
+def is_client_sender(address: str, mailbox: str) -> bool:
+    """Whether an address plausibly belongs to a person the agent deals with.
+
+    Excludes our own mailbox and its domain — a reply from a colleague is not a
+    new client — and the machine senders that generate most inbox volume. Being
+    wrong here is not cosmetic: a bogus contact pollutes the client list and
+    every follow-up count computed from it.
+    """
+    address = (address or "").strip().lower()
+    if not address or "@" not in address:
+        return False
+    if address == (mailbox or "").strip().lower():
+        return False
+    domain = _domain(address)
+    mailbox_domain = _domain(mailbox or "")
+    if mailbox_domain and domain == mailbox_domain:
+        return False
+    if domain in MACHINE_DOMAINS:
+        return False
+    if any(domain.startswith(prefix) for prefix in MARKETING_SUBDOMAINS):
+        return False
+    local = _local_part(address)
+    # An address with no local part is malformed, not a person.
+    if not local or local in MACHINE_LOCAL_PARTS:
+        return False
+    # messages-noreply@, alerts+tag@, position-tracking@ — check every segment,
+    # not just the first: the machine word is rarely at the front.
+    return not (set(re.split(r"[+._-]", local)) & MACHINE_LOCAL_PARTS)
+
+
+def display_name_for(address: str, sender_name: str = "") -> str:
+    clean = re.sub(r"\s+", " ", str(sender_name or "").strip().strip("\"'"))
+    if clean and "@" not in clean:
+        return clean[:120]
+    local = _local_part(address)
+    spaced = re.sub(r"[._-]+", " ", local).strip()
+    return (spaced.title() or address)[:120]
+
+
+# -- mail -> client bridge ------------------------------------------------
+
+def find_person_by_email(state: StateStore, company_id: str, address: str) -> str:
+    """The person owning this address, or empty.
+
+    Matches on the normalized channel value so casing and display forms cannot
+    produce a duplicate contact for the same human.
+    """
+    normalized = normalize_channel("email", address)
+    if not normalized:
+        return ""
+    rows = state.rows(
+        """SELECT c.person_id FROM sales_person_channels c
+           JOIN sales_people p ON p.company_id=c.company_id AND p.person_id=c.person_id
+           WHERE c.company_id=? AND c.channel_type='email' AND c.normalized_value=?
+             AND p.deleted_at IS NULL
+           ORDER BY c.is_primary DESC, c.created_at LIMIT 1""",
+        (company_id, normalized),
+    )
+    return str(rows[0]["person_id"]) if rows else ""
+
+
+def link_case_to_person(
+    state: StateStore, company_id: str, case_key: str, person_id: str, message_id: str,
+) -> None:
+    """Record that a conversation belongs to a client, once."""
+    existing = state.rows(
+        """SELECT 1 FROM sales_provenance WHERE company_id=? AND entity_type='person'
+           AND entity_id=? AND source_type='case' AND source_id=?""",
+        (company_id, person_id, case_key),
+    )
+    if existing:
+        return
+    SalesRecordService(state, company_id).record_provenance(
+        entity_type="person", entity_id=person_id, event_type="observed",
+        source_type="case", source_id=case_key, evidence={"message_id": message_id},
+    )
+
+
+def replied_addresses(state: StateStore) -> set:
+    """Everyone the mailbox has actually written to.
+
+    This is the signal that separates a client from a mailing list, and it is
+    far stronger than any pattern on the address: a marketing sender never gets
+    a reply. Name-shape filtering alone proposed 483 contacts from this mailbox,
+    most of them Semrush, LinkedIn, Instagram and Staples.
+    """
+    rows = state.rows(
+        """SELECT DISTINCT lower(j.value) AS address
+           FROM messages m, json_each(m.recipients_json) j
+           WHERE m.source_folder IN ('sentitems','sent items','sent')"""
+    )
+    return {str(row["address"] or "").strip() for row in rows if row["address"]}
+
+
+def sync_clients(
+    state: StateStore, company_id: str, mailbox: str, actor: str,
+    limit: int = 500, apply: bool = False, require_reply: bool = True,
+) -> Dict[str, Any]:
+    """Resolve inbound senders to client records.
+
+    Read-only unless ``apply`` is set, because this step decides who counts as a
+    client and a wrong answer is tedious to unpick.
+
+    Two gates, in order of strength. A sender must be someone the mailbox has
+    replied to — correspondence is evidence of a relationship — and must not look
+    like machinery. ``require_reply`` can be dropped for a mailbox too new to
+    have replies yet, at the cost of a much noisier list.
+    """
+    records = SalesRecordService(state, company_id)
+    corresponded = replied_addresses(state) if require_reply else set()
+    rows = state.rows(
+        """SELECT m.id, m.sender, m.received_at, cm.case_key
+           FROM messages m
+           LEFT JOIN case_messages cm ON cm.message_id = m.id
+           WHERE m.source_folder NOT IN ('sentitems','sent items','sent')
+           ORDER BY m.received_at DESC LIMIT ?""",
+        (limit,),
+    )
+    created: List[Dict[str, Any]] = []
+    linked: List[Dict[str, Any]] = []
+    skipped_machine = 0
+    skipped_no_reply = 0
+    resolved: Dict[str, str] = {}
+    for row in rows:
+        address = str(row["sender"] or "").strip().lower()
+        if not is_client_sender(address, mailbox):
+            skipped_machine += 1
+            continue
+        if require_reply and address not in corresponded:
+            skipped_no_reply += 1
+            continue
+        if address not in resolved:
+            person_id = find_person_by_email(state, company_id, address)
+            if not person_id:
+                if apply:
+                    person = records.create_person(SalesPersonInput(
+                        display_name=display_name_for(address),
+                        provenance={"source": "outlook", "message_id": str(row["id"])},
+                    ))
+                    person_id = str(person["person_id"])
+                    records.add_person_channel(
+                        person_id, "email", address, primary=True,
+                        provenance={"source": "outlook", "message_id": str(row["id"])},
+                    )
+                created.append({"person_id": person_id, "email": address,
+                                "display_name": display_name_for(address)})
+            resolved[address] = person_id
+        person_id = resolved[address]
+        case_key = str(row["case_key"] or "")
+        # Counted whether or not a person row exists yet, so the preview reports
+        # the work the apply would actually do rather than understating it.
+        if case_key:
+            if apply and person_id:
+                link_case_to_person(state, company_id, case_key, person_id, str(row["id"]))
+            linked.append({"email": address, "case_key": case_key})
+    if apply:
+        state.record_audit(
+            "sales.clients.sync", "company", company_id, {},
+            {"created": len(created), "linked": len(linked), "scanned": len(rows)},
+            actor=actor, company_id=company_id,
+        )
+    return {
+        "mode": "applied" if apply else "dry-run",
+        "scanned": len(rows),
+        "skipped_machine_sender": skipped_machine,
+        "skipped_never_replied_to": skipped_no_reply,
+        "people": len(created),
+        "case_links": len(linked),
+        "sample": created[:40],
+        "generated_at": now_iso(),
+    }
+
+
+# -- the next-action loop -------------------------------------------------
+
+def _parse(value: Any) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def deal_health(
+    state: StateStore, company_id: str, now: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Every open deal with its next action and whether it is rotting.
+
+    Rotting has two causes, and they are reported apart because the remedy
+    differs: a deal with *no* scheduled next action has been forgotten, while one
+    whose action is past due has been scheduled and missed.
+    """
+    now = now or datetime.now(timezone.utc)
+    cadence = stage_cadence()
+    rows = state.rows(
+        """SELECT d.deal_id,d.title,d.stage_id,d.status,d.person_id,d.owner_id,
+                  d.next_action,d.next_action_due_at,d.updated_at,d.expected_close_at,
+                  s.name AS stage_name,s.position AS stage_position,
+                  p.display_name AS person_name
+           FROM sales_deals d
+           LEFT JOIN sales_stages s
+             ON s.company_id=d.company_id AND s.pipeline_id=d.pipeline_id AND s.stage_id=d.stage_id
+           LEFT JOIN sales_people p ON p.company_id=d.company_id AND p.person_id=d.person_id
+           WHERE d.company_id=? AND d.status='open' AND d.deleted_at IS NULL
+           ORDER BY s.position, d.updated_at""",
+        (company_id,),
+    )
+    result = []
+    for row in rows:
+        due = _parse(row["next_action_due_at"])
+        touched = _parse(row["updated_at"]) or now
+        allowed = cadence.get(str(row["stage_id"]), DEFAULT_STALE_AFTER_DAYS) or DEFAULT_STALE_AFTER_DAYS
+        idle_days = max(0, int((now - touched).total_seconds() // 86400))
+        if not str(row["next_action"] or "").strip():
+            state_name, reason = "rotting", "no next action scheduled"
+        elif due and due < now:
+            state_name, reason = "overdue", "next action was due {}".format(due.date().isoformat())
+        elif idle_days > allowed:
+            state_name, reason = "stale", "untouched for {} days (stage allows {})".format(idle_days, allowed)
+        else:
+            state_name, reason = "on_track", ""
+        result.append({
+            "deal_id": str(row["deal_id"]),
+            "title": str(row["title"]),
+            "person_id": str(row["person_id"] or ""),
+            "person_name": str(row["person_name"] or ""),
+            "stage_id": str(row["stage_id"]),
+            "stage": str(row["stage_name"] or row["stage_id"]),
+            "stage_position": int(row["stage_position"] or 0),
+            "next_action": str(row["next_action"] or ""),
+            "next_action_due_at": str(row["next_action_due_at"] or ""),
+            "idle_days": idle_days,
+            "state": state_name,
+            "reason": reason,
+        })
+    return result
+
+
+def set_next_action(
+    state: StateStore, company_id: str, deal_id: str, action: str,
+    due_at: str, actor: str,
+) -> Dict[str, Any]:
+    """Schedule the one next action a deal is expected to carry."""
+    action = str(action or "").strip()
+    if not action:
+        raise ValueError("A next action is required")
+    if due_at and not _parse(due_at):
+        raise ValueError("Next action due date is invalid")
+    before = state.rows(
+        "SELECT next_action,next_action_due_at FROM sales_deals WHERE company_id=? AND deal_id=?",
+        (company_id, deal_id),
+    )
+    if not before:
+        raise ValueError("Unknown deal")
+    with state.connect() as connection:
+        connection.execute(
+            """UPDATE sales_deals SET next_action=?,next_action_due_at=?,updated_at=?
+               WHERE company_id=? AND deal_id=?""",
+            (action, due_at, now_iso(), company_id, deal_id),
+        )
+    state.record_audit(
+        "sales.deal.next_action", "deal", deal_id, dict(before[0]),
+        {"next_action": action, "next_action_due_at": due_at},
+        actor=actor, company_id=company_id,
+    )
+    return {"deal_id": deal_id, "next_action": action, "next_action_due_at": due_at}

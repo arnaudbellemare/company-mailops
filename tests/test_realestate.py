@@ -1,0 +1,265 @@
+"""The real-estate pipeline, the mail-to-client bridge, and the next-action loop."""
+
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from velora_mailops.autopilots import AUTOPILOTS, AutopilotService
+from velora_mailops.database import StateStore, now_iso
+from velora_mailops.realestate import (
+    REAL_ESTATE_STAGES, deal_health, display_name_for, find_person_by_email,
+    is_client_sender, seed_pipeline, set_next_action, sync_clients,
+)
+from velora_mailops.sales import SalesDealInput, SalesPersonInput, SalesRecordService
+
+NOW = datetime(2026, 7, 21, 12, tzinfo=timezone.utc)
+MAILBOX = "info@gestionvelora.com"
+
+
+class PipelineSeedTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_stages_are_created_in_order(self):
+        result = seed_pipeline(self.state, "gestion-velora", "tester")
+        self.assertTrue(result["created"])
+        rows = self.state.rows(
+            "SELECT name,position FROM sales_stages WHERE company_id='gestion-velora' ORDER BY position"
+        )
+        self.assertEqual([r["name"] for r in rows], [s[1] for s in REAL_ESTATE_STAGES])
+
+    def test_reseeding_leaves_an_existing_pipeline_alone(self):
+        # Re-running must not duplicate stages or move deals already sitting on them.
+        seed_pipeline(self.state, "gestion-velora", "tester")
+        again = seed_pipeline(self.state, "gestion-velora", "tester")
+        self.assertFalse(again["created"])
+        count = self.state.rows("SELECT COUNT(*) AS n FROM sales_stages")[0]["n"]
+        self.assertEqual(count, len(REAL_ESTATE_STAGES))
+
+    def test_terminal_stages_carry_their_outcome(self):
+        seed_pipeline(self.state, "gestion-velora", "tester")
+        outcomes = {
+            r["stage_id"]: r["terminal_outcome"]
+            for r in self.state.rows("SELECT stage_id,terminal_outcome FROM sales_stages")
+        }
+        self.assertEqual(outcomes["stage-closed-won"], "won")
+        self.assertEqual(outcomes["stage-closed-lost"], "lost")
+        self.assertEqual(outcomes["stage-new-lead"], "none")
+
+
+class SenderFilterTest(unittest.TestCase):
+    """A bogus contact pollutes the client list and every count derived from it."""
+
+    def test_machine_senders_are_refused(self):
+        for address in (
+            "noreply@x.com", "messages-noreply@linkedin.com", "position-tracking@semrush.com",
+            "follow-suggestions@mail.instagram.com", "bouclair@inspiration.bouclair.com",
+            "staples@easy.staples.ca", "mailer-daemon@x.com", "alerts+deals@x.com",
+        ):
+            self.assertFalse(is_client_sender(address, MAILBOX), address)
+
+    def test_our_own_mailbox_and_colleagues_are_not_clients(self):
+        self.assertFalse(is_client_sender(MAILBOX, MAILBOX))
+        self.assertFalse(is_client_sender("arnaud@gestionvelora.com", MAILBOX))
+
+    def test_real_people_pass(self):
+        for address in ("sarah.morin@live.ca", "joy.wissa@cainlamarre.ca", "kyoka80@hotmail.com"):
+            self.assertTrue(is_client_sender(address, MAILBOX), address)
+
+    def test_malformed_input_is_refused_rather_than_raising(self):
+        for address in ("", "not-an-email", "@nolocal.com", None):
+            self.assertFalse(is_client_sender(address, MAILBOX))
+
+    def test_display_name_prefers_the_sender_name(self):
+        self.assertEqual(display_name_for("s.morin@live.ca", "Sarah Morin"), "Sarah Morin")
+        self.assertEqual(display_name_for("jean-luc.tremblay@x.ca", ""), "Jean Luc Tremblay")
+        # A name that is just the address again is no better than deriving one.
+        self.assertEqual(display_name_for("bob@x.com", "bob@x.com"), "Bob")
+
+
+class ClientBridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+        with self.state.connect() as c:
+            for index, (mid, sender, folder, recipients) in enumerate([
+                ("in-1", "sarah.morin@live.ca", "inbox", "[]"),
+                ("in-2", "noreply@x.com", "inbox", "[]"),
+                ("in-3", "stranger@nowhere.com", "inbox", "[]"),
+                ("out-1", MAILBOX, "sentitems", '["sarah.morin@live.ca"]'),
+            ]):
+                c.execute(
+                    """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,
+                       subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,
+                       task_key,web_link,last_seen_at,source_folder,body_preview,language,
+                       recipients_json,has_attachments)
+                       VALUES(?,?,?,?,?,'s','h','Reports','{}','[]',0.9,'r','','',?,?,'','fr',?,0)""",
+                    (mid, mid, "conv-{}".format(index), now_iso(), sender, now_iso(), folder, recipients),
+                )
+            c.execute(
+                """INSERT INTO cases(case_key,conversation_id,title,topic,request_type,status,owner,
+                   original_message_id,last_message_id,answered_summary,waiting_for,
+                   resolution_evidence,confidence,created_at,updated_at)
+                   VALUES('case-1','conv-0','t','Reports','general','open','o','in-1','in-1','','','',0.9,?,?)""",
+                (now_iso(), now_iso()),
+            )
+            c.execute("INSERT INTO case_messages(case_key,message_id,direction,occurred_at) VALUES('case-1','in-1','inbound',?)", (now_iso(),))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _run(self, **kwargs):
+        return sync_clients(self.state, "gestion-velora", MAILBOX, "tester", **kwargs)
+
+    def test_dry_run_writes_nothing(self):
+        report = self._run()
+        self.assertEqual(report["mode"], "dry-run")
+        self.assertEqual(report["people"], 1)
+        self.assertEqual(self.state.rows("SELECT COUNT(*) AS n FROM sales_people")[0]["n"], 0)
+
+    def test_only_correspondents_become_clients(self):
+        # sarah was replied to; the stranger never was, and noreply is machinery.
+        report = self._run(apply=True)
+        self.assertEqual(report["people"], 1)
+        emails = [row["normalized_value"] for row in
+                  self.state.rows("SELECT normalized_value FROM sales_person_channels")]
+        self.assertEqual(emails, ["sarah.morin@live.ca"])
+
+    def test_dry_run_counts_the_links_an_apply_would_make(self):
+        # The preview must not understate the work: links were reported as zero
+        # when the person did not exist yet.
+        self.assertEqual(self._run()["case_links"], 1)
+
+    def test_applying_twice_creates_one_person_and_one_link(self):
+        self._run(apply=True)
+        self._run(apply=True)
+        self.assertEqual(self.state.rows("SELECT COUNT(*) AS n FROM sales_people")[0]["n"], 1)
+        links = self.state.rows(
+            "SELECT COUNT(*) AS n FROM sales_provenance WHERE source_type='case'")[0]["n"]
+        self.assertEqual(links, 1)
+
+    def test_resolution_is_case_insensitive(self):
+        self._run(apply=True)
+        self.assertTrue(find_person_by_email(self.state, "gestion-velora", "SARAH.MORIN@LIVE.CA"))
+
+    def test_dropping_the_reply_requirement_widens_the_net(self):
+        report = self._run(require_reply=False)
+        self.assertEqual(report["people"], 2)
+
+
+class NextActionLoopTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+        seed_pipeline(self.state, "gestion-velora", "tester")
+        self.records = SalesRecordService(self.state, "gestion-velora")
+        self.person = self.records.create_person(SalesPersonInput(display_name="Sarah Morin"))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _deal(self, stage, action="", due="", updated=None):
+        deal = self.records.create_deal(SalesDealInput(
+            title="Condo Mackay", pipeline_id="pipeline-real-estate",
+            stage_id=stage, person_id=self.person["person_id"],
+        ))
+        with self.state.connect() as c:
+            c.execute(
+                "UPDATE sales_deals SET next_action=?,next_action_due_at=?,updated_at=? WHERE deal_id=?",
+                (action, due, (updated or NOW).isoformat(), deal["deal_id"]),
+            )
+        return deal["deal_id"]
+
+    def _state_of(self, deal_id):
+        return {row["deal_id"]: row for row in deal_health(self.state, "gestion-velora", NOW)}[deal_id]["state"]
+
+    def test_a_deal_with_no_next_action_is_rotting(self):
+        deal = self._deal("stage-offer")
+        self.assertEqual(self._state_of(deal), "rotting")
+
+    def test_a_missed_next_action_is_overdue(self):
+        deal = self._deal("stage-contacted", "Call back", (NOW - timedelta(days=3)).isoformat())
+        self.assertEqual(self._state_of(deal), "overdue")
+
+    def test_a_scheduled_future_action_is_on_track(self):
+        deal = self._deal("stage-showing", "Book showing", (NOW + timedelta(days=2)).isoformat())
+        self.assertEqual(self._state_of(deal), "on_track")
+
+    def test_stage_cadence_decides_staleness(self):
+        # Offer submitted allows 2 days of silence; under contract allows 14.
+        idle = NOW - timedelta(days=6)
+        hot = self._deal("stage-offer", "Chase response", (NOW + timedelta(days=5)).isoformat(), idle)
+        slow = self._deal("stage-under-contract", "Await notary", (NOW + timedelta(days=5)).isoformat(), idle)
+        self.assertEqual(self._state_of(hot), "stale")
+        self.assertEqual(self._state_of(slow), "on_track")
+
+    def test_closed_deals_are_not_chased(self):
+        deal = self._deal("stage-offer")
+        with self.state.connect() as c:
+            c.execute("UPDATE sales_deals SET status='won' WHERE deal_id=?", (deal,))
+        self.assertEqual(deal_health(self.state, "gestion-velora", NOW), [])
+
+    def test_setting_a_next_action_clears_the_rot_and_is_audited(self):
+        deal = self._deal("stage-offer")
+        set_next_action(self.state, "gestion-velora", deal, "Call the buyer",
+                        (NOW + timedelta(days=1)).isoformat(), "operator")
+        self.assertEqual(self._state_of(deal), "on_track")
+        audits = self.state.rows(
+            "SELECT COUNT(*) AS n FROM audit_events WHERE action='sales.deal.next_action'")[0]["n"]
+        self.assertEqual(audits, 1)
+
+    def test_an_empty_next_action_is_refused(self):
+        deal = self._deal("stage-offer")
+        with self.assertRaises(ValueError):
+            set_next_action(self.state, "gestion-velora", deal, "   ", "", "operator")
+
+    def test_an_invalid_due_date_is_refused(self):
+        deal = self._deal("stage-offer")
+        with self.assertRaises(ValueError):
+            set_next_action(self.state, "gestion-velora", deal, "Call", "next tuesday", "operator")
+
+
+class RottingAutopilotTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+        seed_pipeline(self.state, "gestion-velora", "tester")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_the_check_is_registered_and_review_only(self):
+        definition = [d for d in AUTOPILOTS if d["id"] == "deal-rotting"]
+        self.assertEqual(len(definition), 1)
+        result = AutopilotService(self.state).run(now=NOW, force=True)
+        check = [c for c in result["checks"] if c["id"] == "deal-rotting"][0]
+        self.assertEqual(check["status"], "ok")
+        self.assertFalse(result["outlook_writes"])
+
+    def test_an_empty_pipeline_raises_no_alerts(self):
+        result = AutopilotService(self.state).run(now=NOW, force=True)
+        self.assertEqual([c for c in result["checks"] if c["id"] == "deal-rotting"][0]["matches"], 0)
+
+    def test_a_rotting_deal_raises_one_alert_and_deduplicates(self):
+        records = SalesRecordService(self.state, "gestion-velora")
+        person = records.create_person(SalesPersonInput(display_name="Sarah Morin"))
+        records.create_deal(SalesDealInput(
+            title="Duplex Rosemont", pipeline_id="pipeline-real-estate",
+            stage_id="stage-offer", person_id=person["person_id"],
+        ))
+        AutopilotService(self.state).run(now=NOW, force=True)
+        AutopilotService(self.state).run(now=NOW, force=True)
+        alerts = self.state.rows(
+            "SELECT title,severity FROM autopilot_alerts WHERE autopilot_id='deal-rotting'")
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["severity"], "high")
+        self.assertIn("Duplex Rosemont", alerts[0]["title"])
+
+
+if __name__ == "__main__":
+    unittest.main()

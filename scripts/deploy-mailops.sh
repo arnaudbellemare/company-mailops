@@ -29,6 +29,7 @@ echo "== deploying $COMMIT -> $DEST_ROOT =="
 mkdir -p "$DEST_ROOT/velora_mailops" "$DEST_ROOT/scripts" "$DEST_ROOT/config"
 rsync -a --delete \
   --exclude '.git' --exclude '.memoire' --exclude 'claudedocs' --exclude '__pycache__' \
+  --exclude '.claude' \
   "$ROOT/velora_mailops/" "$DEST_ROOT/velora_mailops/"
 rsync -a --delete "$ROOT/scripts/" "$DEST_ROOT/scripts/"
 rsync -a --delete "$ROOT/config/" "$DEST_ROOT/config/"

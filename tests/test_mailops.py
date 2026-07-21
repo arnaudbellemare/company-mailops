@@ -417,12 +417,13 @@ class BusinessIntelligenceTests(StoreCase):
 
 
 class AgentSupervisionTests(StoreCase):
-    def test_three_roles_and_seven_review_only_routines_are_tenant_scoped(self):
+    def test_three_roles_and_review_only_routines_are_tenant_scoped(self):
+        from velora_mailops.autopilots import AUTOPILOTS
         AutopilotService(self.state)
         overview = AgentSupervisor(self.state).overview()
         self.assertEqual(overview["company"]["display_name"], "Gestion Velora")
         self.assertEqual(len(overview["roles"]), 3)
-        self.assertEqual(len(overview["routines"]), 7)
+        self.assertEqual(len(overview["routines"]), len(AUTOPILOTS))
         self.assertTrue(all(item["review_mode"] == "review_only" for item in overview["routines"]))
         self.assertFalse(overview["safety"]["automatic_sending"])
 
@@ -993,15 +994,18 @@ class KanbanDashboardTests(StoreCase):
 
 
 class AutopilotTests(StoreCase):
-    def test_seven_review_only_autopilots_seed_and_empty_run_is_safe(self):
+    def test_review_only_autopilots_seed_and_empty_run_is_safe(self):
+        from velora_mailops.autopilots import AUTOPILOTS
+        expected = len(AUTOPILOTS)
         service = AutopilotService(self.state)
         result = service.run(now=datetime(2026, 7, 16, 12, tzinfo=timezone.utc), force=True)
-        self.assertEqual(len(result["checks"]), 7)
+        self.assertEqual(len(result["checks"]), expected)
         self.assertFalse(result["outlook_writes"])
         self.assertEqual(result["created_alerts"], 0)
-        self.assertEqual(len(service.definitions()), 7)
+        self.assertEqual(len(service.definitions()), expected)
+        self.assertTrue(all(item["status"] == "ok" for item in result["checks"]))
         runs = self.state.rows("SELECT role_id,routine_id FROM agent_runs")
-        self.assertEqual(len(runs), 7)
+        self.assertEqual(len(runs), expected)
         self.assertEqual({row["role_id"] for row in runs}, {"operations-manager", "finance-controller", "maintenance-dispatcher"})
 
     def test_alerts_are_deduplicated_and_resolvable(self):

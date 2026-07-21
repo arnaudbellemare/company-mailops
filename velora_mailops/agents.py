@@ -48,6 +48,7 @@ ROUTINE_OWNERS = {
     "safety-escalation": "maintenance-dispatcher",
     "insurance-expiry": "operations-manager",
     "client-followup-reminders": "operations-manager",
+    "deal-rotting": "operations-manager",
 }
 
 ALWAYS_APPROVAL_ACTIONS = {

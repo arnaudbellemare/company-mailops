@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "kanban-dashboard",
+      "runtimeExecutable": "/bin/zsh",
+      "runtimeArgs": [".claude/dev-dashboard.sh"],
+      "port": 8766,
+      "autoPort": true
+    }
+  ]
+}

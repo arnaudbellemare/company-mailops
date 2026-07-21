@@ -686,6 +686,45 @@ def command_tagging_apply(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_sales_pipeline_seed(args: argparse.Namespace) -> int:
+    from .realestate import seed_pipeline
+    print(json.dumps(seed_pipeline(StateStore(args.db), args.company, args.by), indent=2))
+    return 0
+
+
+def command_sales_clients_sync(args: argparse.Namespace) -> int:
+    from .realestate import sync_clients
+    report = sync_clients(
+        StateStore(args.db), args.company, args.mailbox, args.by,
+        limit=args.limit, apply=args.apply, require_reply=not args.no_require_reply,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def command_sales_followups(args: argparse.Namespace) -> int:
+    from .realestate import deal_health
+    rows = deal_health(StateStore(args.db), args.company)
+    if args.rotting_only:
+        rows = [row for row in rows if row["state"] != "on_track"]
+    print(json.dumps({
+        "deals": rows,
+        "counts": {
+            state: sum(1 for row in rows if row["state"] == state)
+            for state in ("on_track", "stale", "overdue", "rotting")
+        },
+    }, indent=2))
+    return 0
+
+
+def command_sales_next_action(args: argparse.Namespace) -> int:
+    from .realestate import set_next_action
+    print(json.dumps(set_next_action(
+        StateStore(args.db), args.company, args.deal, args.action, args.due, args.by,
+    ), indent=2))
+    return 0
+
+
 def command_retrieval_index(args: argparse.Namespace) -> int:
     client = OllamaEmbeddingClient(args.model, args.endpoint, timeout=args.timeout)
     result = EmbeddingIndexer(StateStore(args.db), client).index(args.batch_size, args.limit)
@@ -1061,6 +1100,25 @@ def parser() -> argparse.ArgumentParser:
     tagging_review.set_defaults(func=command_tagging_review)
     tagging_apply.add_argument("--by", required=True)
     tagging_apply.set_defaults(func=command_tagging_apply)
+    pipeline_seed = sub.add_parser("sales-pipeline-seed", help="Create the real-estate deal pipeline and its stages (idempotent)")
+    pipeline_seed.add_argument("--by", required=True)
+    pipeline_seed.set_defaults(func=command_sales_pipeline_seed)
+    clients_sync = sub.add_parser("sales-clients-sync", help="Resolve inbound senders to client records; dry-run unless --apply")
+    clients_sync.add_argument("--mailbox", default="info@gestionvelora.com")
+    clients_sync.add_argument("--limit", type=int, default=500)
+    clients_sync.add_argument("--apply", action="store_true", help="Write the client records; omit to preview")
+    clients_sync.add_argument("--no-require-reply", action="store_true", help="Accept senders never replied to (much noisier)")
+    clients_sync.add_argument("--by", required=True)
+    clients_sync.set_defaults(func=command_sales_clients_sync)
+    followups = sub.add_parser("sales-followups", help="Every open deal with its next action and whether it is rotting")
+    followups.add_argument("--rotting-only", action="store_true")
+    followups.set_defaults(func=command_sales_followups)
+    next_action = sub.add_parser("sales-next-action", help="Schedule the one next action a deal carries")
+    next_action.add_argument("--deal", required=True)
+    next_action.add_argument("--action", required=True)
+    next_action.add_argument("--due", default="")
+    next_action.add_argument("--by", required=True)
+    next_action.set_defaults(func=command_sales_next_action)
     retrieval_index = sub.add_parser("retrieval-index", help="Index private messages with tenant-local semantic embeddings")
     retrieval_index.add_argument("--model", default=DEFAULT_EMBEDDING_MODEL)
     retrieval_index.add_argument("--endpoint", default="http://127.0.0.1:11434")

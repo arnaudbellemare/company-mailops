@@ -13,6 +13,7 @@ AUTOPILOTS: List[Dict[str, Any]] = [
     {"id": "monday-board-summary", "name": "Monday board summary", "description": "Prepares a weekly board docket every Monday.", "cadence": "weekly", "hours": 24, "weekday": 0},
     {"id": "safety-escalation", "name": "Safety escalation", "description": "Escalates overdue unresolved safety cases for review.", "cadence": "hourly", "hours": 1},
     {"id": "insurance-expiry", "name": "Insurance expiry review", "description": "Flags insurance documents with a detected expiry in the next 45 days.", "cadence": "daily", "hours": 24},
+    {"id": "deal-rotting", "name": "Rotting deal review", "description": "Flags open deals with no scheduled next action, a missed one, or no movement for their stage's cadence.", "cadence": "daily", "hours": 24},
     {"id": "client-followup-reminders", "name": "Client follow-up reminders", "description": "Flags due CRM callbacks, visits, appointments, and other client next actions.", "cadence": "hourly", "hours": 1},
 ]
 
@@ -184,6 +185,29 @@ class AutopilotService:
                 ),
             }
 
+    def _rotting_deals(self, now: datetime) -> Iterable[Dict[str, Any]]:
+        """Open deals that have lost their next action.
+
+        The mechanic a pipeline lives on: every open deal is expected to carry
+        exactly one scheduled next action. Silence is the failure mode this
+        catches, and silence produces no email to react to — which is why it has
+        to be swept for rather than triggered.
+        """
+        from .realestate import deal_health
+        for deal in deal_health(self.state, self.company_id, now):
+            if deal["state"] == "on_track":
+                continue
+            yield {
+                "case_key": "",
+                "dedupe_key": "{}:{}:{}".format(deal["deal_id"], deal["state"], now.date()),
+                "severity": "high" if deal["state"] in ("rotting", "overdue") else "medium",
+                "title": "Deal needs a next action: {}".format(deal["title"]),
+                "detail": "{} · stage {} · {} · idle {} day(s). Review before contacting the client.".format(
+                    deal["person_name"] or "no client linked", deal["stage"],
+                    deal["reason"], deal["idle_days"],
+                ),
+            }
+
     def run(self, now: Optional[datetime] = None, force: bool = False) -> Dict[str, Any]:
         current = now or datetime.now(timezone.utc)
         checks = {
@@ -191,6 +215,7 @@ class AutopilotService:
             "contractor-reminders": self._contractors, "monday-board-summary": self._board_summary,
             "safety-escalation": self._safety, "insurance-expiry": self._insurance,
             "client-followup-reminders": self._client_followups,
+            "deal-rotting": self._rotting_deals,
         }
         output: List[Dict[str, Any]] = []
         for definition in AUTOPILOTS:
