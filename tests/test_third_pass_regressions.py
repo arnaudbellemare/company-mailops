@@ -6,10 +6,14 @@ Every one of these fails against the pre-fix code.
 """
 
 import math
+import os
 import plistlib
 import re
+import shutil
 import struct
+import subprocess
 import tempfile
+import time
 import unittest
 import warnings
 from datetime import datetime, timezone
@@ -377,6 +381,90 @@ class ImmediateLockBoundTest(unittest.TestCase):
         self.assertLessEqual(sqlite_wait + backoff, 60.0)
         # Still enough attempts to ride out a real burst of contention.
         self.assertGreaterEqual(attempts, 3)
+
+
+class BackupRetentionTest(unittest.TestCase):
+    """L17: retention globbed one filename prefix and deleted only the .db, so
+    pre-migration copies and WAL sidecars accumulated without bound on a volume
+    that has already hit 99% full."""
+
+    script = Path(__file__).resolve().parent.parent / "scripts" / "backup-mailops-db.sh"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.var = Path(self.temp.name)
+        self.backups = self.var / "backups"
+        self.backups.mkdir()
+        StateStore(str(self.var / "mailops.db"))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _seed(self, name: str, days_old: int) -> Path:
+        path = self.backups / name
+        shutil.copy(self.var / "mailops.db", path)
+        for suffix in ("-wal", "-shm"):
+            (self.backups / (name + suffix)).write_bytes(b"")
+        stamp = time.time() - days_old * 86400
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def _run(self, **environment):
+        env = dict(os.environ, MAILOPS_VAR=str(self.var), **environment)
+        return subprocess.run(
+            ["/bin/zsh", str(self.script)], env=env, capture_output=True, text=True,
+        )
+
+    def _kept(self):
+        return sorted(path.name for path in self.backups.glob("*.db"))
+
+    def test_retention_covers_pre_migration_copies_too(self):
+        # Both prefixes are backups; only one of them was ever being pruned.
+        self._seed("mailops-20260101-000000.db", days_old=40)
+        self._seed("pre-migration-20260101-000000.db", days_old=40)
+        result = self._run(MAILOPS_BACKUP_KEEP_DAYS="5", MAILOPS_BACKUP_MIN_FREE_MB="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kept = self._kept()
+        self.assertEqual(len(kept), 1)
+        self.assertFalse(any(name.startswith("pre-migration") for name in kept))
+
+    def test_no_wal_sidecars_are_left_behind(self):
+        self._seed("mailops-20260101-000000.db", days_old=40)
+        result = self._run(MAILOPS_BACKUP_KEEP_DAYS="5", MAILOPS_BACKUP_MIN_FREE_MB="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.backups.glob("*-wal")), [])
+        self.assertEqual(list(self.backups.glob("*-shm")), [])
+
+    def test_orphan_sidecars_from_earlier_runs_are_swept(self):
+        (self.backups / "mailops-20250101-000000.db-wal").write_bytes(b"")
+        (self.backups / "mailops-20250101-000000.db-shm").write_bytes(b"")
+        result = self._run(MAILOPS_BACKUP_MIN_FREE_MB="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.backups.glob("*-wal")), [])
+        self.assertEqual(list(self.backups.glob("*-shm")), [])
+
+    def test_size_cap_prunes_oldest_first_but_never_to_zero(self):
+        for day in range(1, 4):
+            self._seed("mailops-2026010{}-000000.db".format(day), days_old=day)
+        result = self._run(MAILOPS_BACKUP_MAX_TOTAL_MB="0", MAILOPS_BACKUP_MIN_FREE_MB="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The cap is unsatisfiable, so it must stop at the newest copy rather
+        # than deleting the backup it just took.
+        self.assertEqual(len(self._kept()), 1)
+
+    def test_refuses_rather_than_filling_the_volume(self):
+        result = self._run(MAILOPS_BACKUP_MIN_FREE_MB="99999999")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing to back up", result.stderr)
+        self.assertEqual(self._kept(), [])
+
+    def test_the_kept_copy_is_intact_and_readable(self):
+        result = self._run(MAILOPS_BACKUP_MIN_FREE_MB="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kept = self._kept()
+        self.assertEqual(len(kept), 1)
+        restored = StateStore(str(self.backups / kept[0]))
+        self.assertTrue(restored.schema_versions())
 
 
 if __name__ == "__main__":

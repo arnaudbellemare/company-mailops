@@ -199,3 +199,39 @@ ordering — a latent correctness bug the old code would have hit silently.
 **Lesson worth keeping:** two of this pass's findings (H2 and H16) are
 `semantic_tags.py` diverging from a pattern `retrieval.py` had already been fixed
 into. New code that reimplements an existing lane should be diffed against it.
+
+## Post-deploy addendum 2 — L17, backup retention
+
+Flagged during the deploy: the volume had fallen from 9.1 GB free to 3.4 GB
+(99% full), with `backups/` holding 1.2 GB. Three compounding causes:
+
+1. **Retention globbed one prefix.** `find -name 'mailops-*.db' -delete` never
+   matched the `pre-migration-*.db` copies — which the deploy step added in
+   `5bb6cf6`, i.e. a regression introduced by this very review pass. Two deploys
+   had already left 514 MB that nothing would ever reclaim.
+2. **Only the `.db` was deleted.** `sqlite3 .backup` leaves the copy in WAL mode,
+   so a `-wal` and `-shm` land beside it; retention removed neither. Production
+   held six orphaned sidecars.
+3. **A day-based cap on a growing database.** The database gained 40 MB/day
+   (217 → 257 MB inside 24 h). Fourteen days of that is ~3.4 GB — effectively all
+   the remaining disk.
+
+**Fix.** Retention is now primarily a **size** cap (1200 MB) with age as a
+secondary bound (5 days), pruning oldest-first across *every* artifact in the
+directory regardless of prefix. Backups are converted out of WAL mode
+(`wal_checkpoint(TRUNCATE)` then `journal_mode=DELETE`) so SQLite removes the
+sidecars itself, with a belt-and-braces sweep for the `-shm` that reopening the
+file to verify it recreates. A free-space floor (1024 MB) makes the job **refuse**
+rather than run the volume dry — a backup that fills the disk is worse than one
+that never started — and pruning never removes the last remaining copy. The
+deploy now takes a pre-migration copy only when the schema is actually behind,
+instead of a quarter gigabyte on every deploy.
+
+Thresholds are environment-overridable (`MAILOPS_VAR`,
+`MAILOPS_BACKUP_MAX_TOTAL_MB`, …), which is what makes the six new tests able to
+drive the real script against a temporary directory.
+
+**Note on the trade-off:** a size cap means recovery depth shrinks as the database
+grows — at 500 MB/copy the 1200 MB budget holds two. That is deliberate on a
+volume this tight, but it is a real reduction in coverage, and the honest fix is
+more disk, not a larger cap.

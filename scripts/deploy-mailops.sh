@@ -41,11 +41,21 @@ echo "$COMMIT $(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$DEST_ROOT/velora_mailops/DEPLO
 # This also takes the pre-migration backup that the racing path never would.
 DB="$DEST_ROOT/var/mailops.db"
 if [[ -f "$DB" ]]; then
-  echo "== applying schema migrations =="
-  "$DEST_ROOT/scripts/migrate-mailops-schema.sh" \
-    --db "$DB" \
-    --backup "$DEST_ROOT/var/backups/pre-migration-$(date -u +%Y%m%d-%H%M%S).db" \
-    | python3 -c 'import json,sys; d=json.load(sys.stdin); print("  integrity={} version={}".format(d["integrity"], d["schema_versions"][-1]["version"]))'
+  CURRENT_VERSION="$(sqlite3 "$DB" 'PRAGMA user_version;')"
+  EXPECTED_VERSION="$(PYTHONPATH="$DEST_ROOT" /usr/bin/python3 -c \
+    'from velora_mailops.database import SCHEMA_MIGRATIONS; print(max(v for v, _, _ in SCHEMA_MIGRATIONS))')"
+  if [[ "$CURRENT_VERSION" == "$EXPECTED_VERSION" ]]; then
+    echo "== schema already at v$CURRENT_VERSION, nothing to migrate =="
+  else
+    # The pre-migration copy is the whole database, so take it only when a
+    # migration will actually run. Taking one on every deploy added a quarter
+    # gigabyte per deploy to a volume already at 99%.
+    echo "== migrating schema v$CURRENT_VERSION -> v$EXPECTED_VERSION =="
+    "$DEST_ROOT/scripts/migrate-mailops-schema.sh" \
+      --db "$DB" \
+      --backup "$DEST_ROOT/var/backups/pre-migration-$(date -u +%Y%m%d-%H%M%S).db" \
+      | python3 -c 'import json,sys; d=json.load(sys.stdin); print("  integrity={} version={}".format(d["integrity"], d["schema_versions"][-1]["version"]))'
+  fi
 fi
 
 echo "== installing launchd services =="
