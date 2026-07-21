@@ -678,3 +678,159 @@ def list_inquiries(
             "availability_candidates": extract_availability(str(row["body_preview"] or "")),
         })
     return {"scanned": len(rows), "inquiries": inquiries, "generated_at": now_iso()}
+
+
+# -- documents by client ---------------------------------------------------
+
+def _document_type_for(file_name: str, content_type: str) -> str:
+    name = (file_name or "").lower()
+    kind = (content_type or "").lower()
+    if kind == "application/pdf" or name.endswith(".pdf"):
+        return "pdf"
+    if kind.startswith("image/") or name.endswith((".jpg", ".jpeg", ".png", ".heic", ".webp")):
+        return "photo"
+    return "file"
+
+
+def sync_client_documents(
+    state: StateStore, company_id: str, actor: str, apply: bool = False, limit: int = 5000,
+) -> Dict[str, Any]:
+    """File email attachments onto the client who sent them.
+
+    Derived data, not judgment: the attachment provably arrived on a message
+    from that person's address, so the filing carries the message as provenance.
+    The filed row points back at the Outlook attachment (``storage_ref``) rather
+    than copying bytes — the ticketed preview stays the only byte path. Filing
+    is idempotent through a deterministic id, so re-running after every sync is
+    safe and expected. Deals are never guessed: which deal a document belongs to
+    is a judgment, and the operator can attach it later.
+    """
+    import json as _json
+    rows = state.rows(
+        """SELECT a.document_id, a.file_name, a.reported_content_type,
+                  a.verified_content_type, a.size_bytes, a.content_sha256,
+                  a.message_id, m.received_at, m.sender, c.person_id
+           FROM outlook_attachments a
+           JOIN messages m ON m.id = a.message_id
+           JOIN sales_person_channels c
+             ON c.company_id = a.company_id AND c.channel_type = 'email'
+            AND c.normalized_value = lower(m.sender)
+           WHERE a.company_id=? AND a.attachment_kind='file'
+             AND m.source_folder NOT IN ('sentitems','sent items','sent')
+           ORDER BY m.received_at DESC LIMIT ?""",
+        (company_id, limit),
+    )
+    filed: List[Dict[str, Any]] = []
+    already = 0
+    timestamp = now_iso()
+    for row in rows:
+        document_id = "cdoc_" + stable_id("", str(row["document_id"]))[-28:]
+        existing = state.rows(
+            "SELECT 1 FROM sales_documents WHERE company_id=? AND document_id=?",
+            (company_id, document_id),
+        )
+        if existing:
+            already += 1
+            continue
+        content_type = str(row["verified_content_type"] or row["reported_content_type"] or "")
+        entry = {
+            "document_id": document_id,
+            "person_id": str(row["person_id"]),
+            "title": str(row["file_name"] or "attachment"),
+            "document_type": _document_type_for(str(row["file_name"] or ""), content_type),
+        }
+        if apply:
+            with state.connect() as connection:
+                connection.execute(
+                    """INSERT INTO sales_documents(
+                       company_id,document_id,document_type,title,status,person_id,
+                       storage_provider,storage_ref,version,content_hash,
+                       metadata_json,provenance_json,created_at,updated_at)
+                       VALUES(?,?,?,?,'review',?,?,?,1,?,?,?,?,?)""",
+                    (
+                        company_id, document_id, entry["document_type"], entry["title"],
+                        entry["person_id"], "outlook", str(row["document_id"]),
+                        str(row["content_sha256"] or ""),
+                        _json.dumps({
+                            "file_name": str(row["file_name"] or ""),
+                            "content_type": content_type,
+                            "size_bytes": int(row["size_bytes"] or 0),
+                            "message_id": str(row["message_id"]),
+                            "received_at": str(row["received_at"]),
+                        }, sort_keys=True),
+                        _json.dumps({"source": "outlook", "message_id": str(row["message_id"])},
+                                    sort_keys=True),
+                        timestamp, timestamp,
+                    ),
+                )
+        filed.append(entry)
+    if apply and filed:
+        state.record_audit(
+            "sales.documents.sync", "company", company_id, {},
+            {"filed": len(filed), "already_filed": already},
+            actor=actor, company_id=company_id,
+        )
+    return {
+        "mode": "applied" if apply else "dry-run",
+        "candidates": len(rows),
+        "filed": len(filed),
+        "already_filed": already,
+        "sample": filed[:30],
+        "generated_at": now_iso(),
+    }
+
+
+def client_file(state: StateStore, company_id: str, ref: str) -> Dict[str, Any]:
+    """Everything on one client: the road agent's 'show me the Tremblay file'.
+
+    ``ref`` is an email address or a person id. Read-only by construction.
+    """
+    ref = (ref or "").strip()
+    person_id = ref if ref.startswith("person-") else find_person_by_email(state, company_id, ref)
+    people = state.rows(
+        """SELECT person_id, display_name, preferred_language, created_at
+           FROM sales_people WHERE company_id=? AND person_id=? AND deleted_at IS NULL""",
+        (company_id, person_id),
+    ) if person_id else []
+    if not people:
+        raise ValueError("No client matches {!r}".format(ref))
+    person = dict(people[0])
+    channels = state.rows(
+        """SELECT channel_type, value, is_primary FROM sales_person_channels
+           WHERE company_id=? AND person_id=? ORDER BY is_primary DESC""",
+        (company_id, person_id),
+    )
+    deals = [
+        deal for deal in deal_health(state, company_id)
+        if deal["person_id"] == person_id
+    ]
+    documents = state.rows(
+        """SELECT document_id, document_type, title, status, storage_ref, created_at
+           FROM sales_documents WHERE company_id=? AND person_id=?
+           ORDER BY created_at DESC LIMIT 50""",
+        (company_id, person_id),
+    )
+    cases = state.rows(
+        """SELECT c.case_key, c.title, c.status, c.updated_at
+           FROM sales_provenance sp JOIN cases c ON c.case_key = sp.source_id
+           WHERE sp.company_id=? AND sp.entity_type='person' AND sp.entity_id=?
+             AND sp.source_type='case'
+           ORDER BY c.updated_at DESC LIMIT 25""",
+        (company_id, person_id),
+    )
+    visits = state.rows(
+        """SELECT activity_id, subject, status, outcome, starts_at
+           FROM sales_activities WHERE company_id=? AND person_id=?
+             AND activity_type='visit' AND deleted_at IS NULL
+           ORDER BY COALESCE(starts_at, created_at) DESC LIMIT 25""",
+        (company_id, person_id),
+    )
+    return {
+        "person": person,
+        "channels": [dict(row) for row in channels],
+        "deals": deals,
+        "documents": [dict(row) for row in documents],
+        "cases": [dict(row) for row in cases],
+        "visits": [dict(row) for row in visits],
+        "generated_at": now_iso(),
+    }

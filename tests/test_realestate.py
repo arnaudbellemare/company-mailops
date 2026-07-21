@@ -8,10 +8,10 @@ from pathlib import Path
 from velora_mailops.autopilots import AUTOPILOTS, AutopilotService
 from velora_mailops.database import StateStore, now_iso
 from velora_mailops.realestate import (
-    REAL_ESTATE_STAGES, classify_inquiry, deal_health, display_name_for,
-    extract_availability, find_person_by_email, is_client_sender, list_inquiries,
-    record_visit_outcome, schedule_visit, seed_pipeline, set_next_action,
-    sync_clients,
+    REAL_ESTATE_STAGES, classify_inquiry, client_file, deal_health,
+    display_name_for, extract_availability, find_person_by_email,
+    is_client_sender, list_inquiries, record_visit_outcome, schedule_visit,
+    seed_pipeline, set_next_action, sync_client_documents, sync_clients,
 )
 from velora_mailops.sales import SalesDealInput, SalesPersonInput, SalesRecordService
 
@@ -558,6 +558,92 @@ class FieldSalesPayloadTest(unittest.TestCase):
         item = next(c for c in payload["clients"] if c["deal_id"] == deal["deal_id"])
         self.assertEqual(item["health"]["state"], "on_track")
         self.assertEqual(item["next_action"], "Chase the response")
+
+
+class ClientDocumentsTest(unittest.TestCase):
+    """Attachments file onto the client who sent them, and only them."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+        records = SalesRecordService(self.state, "gestion-velora")
+        self.person = records.create_person(SalesPersonInput(display_name="Sarah Morin"))
+        records.add_person_channel(
+            self.person["person_id"], "email", "sarah.morin@live.ca", primary=True)
+        with self.state.connect() as c:
+            for mid, sender, folder in [
+                ("in-1", "sarah.morin@live.ca", "inbox"),
+                ("in-2", "stranger@nowhere.com", "inbox"),
+                ("out-1", MAILBOX, "sentitems"),
+            ]:
+                c.execute(
+                    """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,
+                       subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,
+                       task_key,web_link,last_seen_at,source_folder,body_preview,language,
+                       recipients_json,has_attachments,sender_name)
+                       VALUES(?,?,?,?,?,'s','h','Reports','{}','[]',0.9,'r','','',?,?,'','fr','[]',1,'')""",
+                    (mid, mid, "c-" + mid, now_iso(), sender, now_iso(), folder),
+                )
+                c.execute(
+                    """INSERT INTO outlook_attachments(
+                       company_id,document_id,message_id,provider_attachment_id,file_name,
+                       attachment_kind,reported_content_type,size_bytes,content_sha256,
+                       document_revision,reconciliation_status,first_seen_at,last_seen_at)
+                       VALUES('gestion-velora',?,?,'p-'||?,'promesse-achat.pdf','file',
+                       'application/pdf',1000,'sha-'||?,'r1','verified',?,?)""",
+                    ("att-" + mid, mid, mid, mid, now_iso(), now_iso()),
+                )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _run(self, **kwargs):
+        return sync_client_documents(self.state, "gestion-velora", "tester", **kwargs)
+
+    def test_dry_run_files_nothing(self):
+        report = self._run()
+        self.assertEqual(report["mode"], "dry-run")
+        self.assertEqual(report["filed"], 1)
+        self.assertEqual(
+            self.state.rows("SELECT COUNT(*) AS n FROM sales_documents")[0]["n"], 0)
+
+    def test_only_the_known_senders_attachment_is_filed(self):
+        report = self._run(apply=True)
+        self.assertEqual(report["filed"], 1)
+        rows = self.state.rows(
+            "SELECT person_id,title,document_type,status,storage_ref FROM sales_documents")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["person_id"], self.person["person_id"])
+        self.assertEqual(rows[0]["title"], "promesse-achat.pdf")
+        self.assertEqual(rows[0]["document_type"], "pdf")
+        self.assertEqual(rows[0]["status"], "review")
+        self.assertEqual(rows[0]["storage_ref"], "att-in-1")
+
+    def test_refiling_is_idempotent(self):
+        self._run(apply=True)
+        report = self._run(apply=True)
+        self.assertEqual(report["filed"], 0)
+        self.assertEqual(report["already_filed"], 1)
+        self.assertEqual(
+            self.state.rows("SELECT COUNT(*) AS n FROM sales_documents")[0]["n"], 1)
+
+    def test_the_client_file_answers_in_one_call(self):
+        self._run(apply=True)
+        seed_pipeline(self.state, "gestion-velora", "tester")
+        records = SalesRecordService(self.state, "gestion-velora")
+        records.create_deal(SalesDealInput(
+            title="Condo Mackay", pipeline_id="pipeline-real-estate",
+            stage_id="stage-showing", person_id=self.person["person_id"]))
+        result = client_file(self.state, "gestion-velora", "sarah.morin@live.ca")
+        self.assertEqual(result["person"]["display_name"], "Sarah Morin")
+        self.assertEqual(len(result["documents"]), 1)
+        self.assertEqual(result["documents"][0]["title"], "promesse-achat.pdf")
+        self.assertEqual(len(result["deals"]), 1)
+        self.assertEqual(result["deals"][0]["state"], "rotting")
+
+    def test_an_unknown_client_raises(self):
+        with self.assertRaises(ValueError):
+            client_file(self.state, "gestion-velora", "nobody@nowhere.com")
 
 
 if __name__ == "__main__":

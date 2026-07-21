@@ -748,6 +748,20 @@ def command_sales_inquiries(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_sales_documents_sync(args: argparse.Namespace) -> int:
+    from .realestate import sync_client_documents
+    print(json.dumps(sync_client_documents(
+        StateStore(args.db), args.company, args.by, apply=args.apply, limit=args.limit,
+    ), indent=2))
+    return 0
+
+
+def command_sales_client_file(args: argparse.Namespace) -> int:
+    from .realestate import client_file
+    print(json.dumps(client_file(StateStore(args.db), args.company, args.client), indent=2))
+    return 0
+
+
 def command_sales_next_action(args: argparse.Namespace) -> int:
     from .realestate import set_next_action
     print(json.dumps(set_next_action(
@@ -1163,6 +1177,14 @@ def parser() -> argparse.ArgumentParser:
     inquiries.add_argument("--mailbox", default="info@gestionvelora.com")
     inquiries.add_argument("--limit", type=int, default=200)
     inquiries.set_defaults(func=command_sales_inquiries)
+    documents_sync = sub.add_parser("sales-documents-sync", help="File email attachments onto the client who sent them; dry-run unless --apply")
+    documents_sync.add_argument("--apply", action="store_true")
+    documents_sync.add_argument("--limit", type=int, default=5000)
+    documents_sync.add_argument("--by", required=True)
+    documents_sync.set_defaults(func=command_sales_documents_sync)
+    client_file_cmd = sub.add_parser("sales-client-file", help="Everything on one client: deals, documents, cases, visits (read-only)")
+    client_file_cmd.add_argument("--client", required=True, help="Email address or person id")
+    client_file_cmd.set_defaults(func=command_sales_client_file)
     next_action = sub.add_parser("sales-next-action", help="Schedule the one next action a deal carries")
     next_action.add_argument("--deal", required=True)
     next_action.add_argument("--action", required=True)
