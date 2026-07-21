@@ -22,7 +22,10 @@ from .agents import AgentSupervisor
 from .playbooks import PlaybookSupervisor
 from .intelligence import SQUADS
 from .privacy import redact
-from .documents import DocumentExtractionService, DocumentPreviewService, DocumentRepository
+from .documents import (
+    DocumentExtractionService, DocumentPreviewService, DocumentRepository,
+    DocumentThumbnailService,
+)
 from .outlook import GraphOutlookClient, OutlookClient
 
 
@@ -150,6 +153,11 @@ class KanbanService:
         self.document_repository = DocumentRepository(self.state, company_id)
         self.document_preview = DocumentPreviewService(self.state, outlook, company_id) if outlook else None
         self.document_extraction = DocumentExtractionService(self.state, outlook, company_id) if outlook else None
+        # Cached beside the database rather than in the workspace: it is runtime
+        # state, so it belongs with var/ where the backup sweep can prune it.
+        self.document_thumbnails = DocumentThumbnailService(
+            self.document_preview, str(Path(db_path).resolve().parent / "thumbnails"),
+        ) if self.document_preview else None
         self._preview_tickets: Dict[str, Dict[str, Any]] = {}
         self._preview_ticket_lock = threading.Lock()
 
@@ -780,6 +788,11 @@ class KanbanService:
             value["uses"] = int(value["uses"]) + 1
         return self.document_preview.load(document_id)
 
+    def document_thumbnail(self, document_id: str) -> bytes:
+        if not self.document_thumbnails:
+            raise ValueError("Thumbnails are not configured for this dashboard process")
+        return self.document_thumbnails.thumbnail(document_id)
+
     def extract_document(self, document_id: str) -> Dict[str, Any]:
         if not self.document_extraction:
             raise ValueError("Local document extraction is not configured for this dashboard process")
@@ -975,6 +988,22 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload.content)
 
+    def _thumbnail(self, document_id: str) -> None:
+        body = self.service.document_thumbnail(document_id)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(body)))
+        # The revision is in the query string, so a replaced attachment changes
+        # the URL and this cannot go stale. The service worker skips /api/ paths,
+        # so nothing outlives the browser session's own cache.
+        self.send_header("Cache-Control", "private, max-age=600")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _origin_allowed(self) -> bool:
         """Reject DNS-rebinding and cross-site calls against the local dashboard.
 
@@ -1006,6 +1035,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
             if len(parts) == 4 and parts[:2] == ["api", "documents"] and parts[3] == "preview":
                 ticket = urllib.parse.parse_qs(parsed.query).get("ticket", [""])[0]
                 self._preview(parts[2], ticket)
+            elif len(parts) == 4 and parts[:2] == ["api", "documents"] and parts[3] == "thumbnail":
+                self._thumbnail(parts[2])
             elif path == "/api/health":
                 company = self.service.supervisor.overview()["company"]
                 self._json({"ok": True, "service": "Company MailOps Kanban", "company": company["display_name"]})

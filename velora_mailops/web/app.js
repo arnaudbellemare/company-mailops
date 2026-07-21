@@ -233,9 +233,21 @@
     });
   }
 
+  function thumbnailUrl(item) {
+    if (!item.preview?.available) return "";
+    // The revision rides along so a replaced attachment busts the browser cache
+    // rather than showing the previous document's first page.
+    const revision = item.provenance?.document_revision || item.version || "";
+    return `/api/documents/${encodeURIComponent(item.id)}/thumbnail?revision=${encodeURIComponent(revision)}`;
+  }
+
   function documentTile(item) {
+    const thumb = thumbnailUrl(item);
+    // The badge is the ground state and the render is layered over it once it
+    // decodes, so a document that cannot be rendered — or has not been fetched
+    // yet — degrades to exactly the previous tile instead of an empty box.
     return `<button class="document-tile ${item.id === state.selectedDocumentId ? "is-selected" : ""}" type="button" data-document-id="${escapeHtml(item.id)}" aria-label="Inspect ${escapeHtml(item.title)}">
-      <span class="document-thumb is-${escapeHtml(item.preview_kind)}" data-kind="${escapeHtml(item.preview_kind.replaceAll("_", " "))}"><span class="document-status is-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span><span class="document-version">v${item.version}</span></span>
+      <span class="document-thumb is-${escapeHtml(item.preview_kind)}" data-kind="${escapeHtml(item.preview_kind.replaceAll("_", " "))}">${thumb ? `<img class="document-thumb-render" alt="" loading="lazy" decoding="async" src="${escapeHtml(thumb)}">` : ""}<span class="document-status is-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span><span class="document-version">v${item.version}</span></span>
       <span class="document-tile-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(documentParty(item))}</small><small>${formatDate(item.updated_at, true)} · ${escapeHtml(item.type.replaceAll("_", " "))}</small></span>
     </button>`;
   }
@@ -543,6 +555,15 @@
       state.selectedDocumentId = button.dataset.documentId;
       renderDocuments();
     }));
+    // Promote the render over the placeholder only once it has decoded. Bound in
+    // JS rather than an inline onload because script-src is 'self' with no
+    // 'unsafe-inline'. A tile whose document cannot be rendered stays on its
+    // badge, which is why nothing is done on error.
+    $$(".document-thumb-render").forEach((image) => {
+      const reveal = () => image.parentElement?.classList.add("has-render");
+      if (image.complete && image.naturalWidth) reveal();
+      else image.addEventListener("load", reveal, { once: true });
+    });
     renderDocumentInspector();
   }
 

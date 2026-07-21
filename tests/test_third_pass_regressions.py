@@ -21,7 +21,9 @@ from pathlib import Path
 
 from velora_mailops import database
 from velora_mailops.database import SEMANTIC_ASSIST_RULE_ID, StateStore, now_iso
-from velora_mailops.documents import LocalDocumentExtractor, PreviewPayload
+from velora_mailops.documents import (
+    DocumentThumbnailService, LocalDocumentExtractor, PreviewPayload,
+)
 from velora_mailops.models import (
     Classification, EmailAddress, EmailMessage, Language, RequestType, Topic,
 )
@@ -381,6 +383,106 @@ class ImmediateLockBoundTest(unittest.TestCase):
         self.assertLessEqual(sqlite_wait + backoff, 60.0)
         # Still enough attempts to ride out a real burst of contention.
         self.assertGreaterEqual(attempts, 3)
+
+
+class _RecordingPreview:
+    """Stands in for DocumentPreviewService so no Graph call is needed."""
+
+    def __init__(self, state, content, content_type, revision="rev-1"):
+        self.state = state
+        self.company_id = "gestion-velora"
+        self.content = content
+        self.content_type = content_type
+        self.revision = revision
+        self.fetches = 0
+        self.marked_inspected = 0
+
+        outer = self
+
+        class _Repo:
+            def attachment(self, document_id):
+                return {"document_revision": outer.revision, "provider_revision": outer.revision}
+
+            def mark_inspected(self, *args, **kwargs):
+                outer.marked_inspected += 1
+                return outer.revision
+
+        self.repository = _Repo()
+
+    def fetch_verified(self, document_id, record_failures=True):
+        self.fetches += 1
+        return {"document_id": document_id}, self.content, self.content_type
+
+
+class DocumentThumbnailTest(unittest.TestCase):
+    """Document tiles render the first page instead of a generic badge."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "state.db"))
+        self.cache = Path(self.temp.name) / "thumbnails"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _service(self, content, content_type):
+        preview = _RecordingPreview(self.state, content, content_type)
+        return DocumentThumbnailService(preview, str(self.cache)), preview
+
+    def test_pdf_first_page_renders_to_png(self):
+        service, _ = self._service(_image_pdf(3), "application/pdf")
+        if not service.pdftoppm:
+            self.skipTest("pdftoppm is not installed")
+        png = service.thumbnail("doc-1")
+        self.assertTrue(png.startswith(b"\x89PNG"))
+
+    def test_render_is_cached_so_the_grid_does_not_refetch_from_outlook(self):
+        service, preview = self._service(_image_pdf(1), "application/pdf")
+        if not service.pdftoppm:
+            self.skipTest("pdftoppm is not installed")
+        first = service.thumbnail("doc-1")
+        second = service.thumbnail("doc-1")
+        self.assertEqual(first, second)
+        self.assertEqual(preview.fetches, 1, "a cached thumbnail must not hit Outlook again")
+
+    def test_a_new_document_revision_invalidates_the_cached_render(self):
+        service, preview = self._service(_image_pdf(1), "application/pdf")
+        if not service.pdftoppm:
+            self.skipTest("pdftoppm is not installed")
+        service.thumbnail("doc-1")
+        preview.revision = "rev-2"
+        service.thumbnail("doc-1")
+        self.assertEqual(preview.fetches, 2)
+        self.assertEqual(len(list(self.cache.glob("*.png"))), 2)
+
+    def test_rendering_never_marks_the_document_inspected(self):
+        # mark_inspected rewrites document_revision, which supersedes the
+        # extraction and any approved facts hanging off it. Drawing a tile must
+        # never do that.
+        service, preview = self._service(_image_pdf(1), "application/pdf")
+        if not service.pdftoppm:
+            self.skipTest("pdftoppm is not installed")
+        service.thumbnail("doc-1")
+        self.assertEqual(preview.marked_inspected, 0)
+
+    def test_cache_is_private_and_the_name_leaks_no_document_id(self):
+        service, _ = self._service(_image_pdf(1), "application/pdf")
+        if not service.pdftoppm:
+            self.skipTest("pdftoppm is not installed")
+        service.thumbnail("../../etc/passwd")
+        self.assertEqual(self.cache.stat().st_mode & 0o777, 0o700)
+        names = [path.name for path in self.cache.glob("*.png")]
+        self.assertEqual(len(names), 1)
+        self.assertNotIn("passwd", names[0])
+        self.assertRegex(names[0], r"^[0-9a-f]{32}\.png$")
+        self.assertEqual((self.cache / names[0]).stat().st_mode & 0o777, 0o600)
+
+    def test_an_unrenderable_type_raises_instead_of_caching_an_empty_file(self):
+        service, _ = self._service(b"not really an image", "image/webp")
+        service.sips = ""
+        with self.assertRaises(ValueError):
+            service.thumbnail("doc-1")
+        self.assertEqual(list(self.cache.glob("*.png")), [])
 
 
 class BackupRetentionTest(unittest.TestCase):

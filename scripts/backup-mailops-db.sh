@@ -75,7 +75,22 @@ _normalize() {
   echo "  converted $(basename -- "$file") out of WAL mode"
 }
 
+# Rendered document thumbnails are a rebuildable cache keyed by document
+# revision, so superseded entries are simply dead weight. They are not backed
+# up — they are re-rendered on demand — but they do share this volume.
+THUMBNAIL_KEEP_DAYS="${MAILOPS_THUMBNAIL_KEEP_DAYS:-30}"
+_sweep_thumbnails() {
+  local directory="$VAR/thumbnails" file pruned=0
+  [[ -d "$directory" ]] || return 0
+  for file in "$directory"/*.png(Nm+$THUMBNAIL_KEEP_DAYS) "$directory"/*.part(N); do
+    rm -f -- "$file"; pruned=$(( pruned + 1 ))
+  done
+  (( pruned )) && echo "  pruned $pruned stale thumbnail(s)"
+  return 0
+}
+
 _sweep_orphans
+_sweep_thumbnails
 for file in "$DEST"/*.db(Nm+$KEEP_DAYS); do _drop "$file"; done
 for file in "$DEST"/*.db(N); do _normalize "$file"; done
 

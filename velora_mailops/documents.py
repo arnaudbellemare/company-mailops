@@ -808,29 +808,47 @@ class DocumentPreviewService:
         self.company_id = company_id
         self.max_bytes = max_bytes
 
-    def load(self, document_id: str) -> PreviewPayload:
+    def fetch_verified(
+        self, document_id: str, record_failures: bool = True
+    ) -> Tuple[Dict[str, Any], bytes, str]:
+        """Fetch and validate the bytes without recording an inspection.
+
+        Split out of ``load`` so a derived artefact — a thumbnail — can reuse the
+        same size, sniffed-type and reported-vs-actual checks without calling
+        ``mark_inspected``. That call rewrites ``document_revision``, and a
+        revision change supersedes the extraction and any human-approved facts
+        hanging off it; rendering a tile must never do that.
+        """
+        def reject(reason: str, message: str) -> None:
+            if record_failures:
+                self.repository.record_unsupported(document_id, reason)
+            raise ValueError(message)
+
         item = self.repository.attachment(document_id)
         if item["attachment_kind"] != "file":
-            self.repository.record_unsupported(document_id, "Only file attachments can be previewed")
-            raise ValueError("This Outlook attachment type cannot be safely previewed")
-        reported_size = int(item["size_bytes"] or 0)
-        if reported_size > self.max_bytes:
-            self.repository.record_unsupported(document_id, "Attachment exceeds the preview size limit")
-            raise ValueError("Attachment exceeds the 15 MB preview limit")
+            reject("Only file attachments can be previewed",
+                   "This Outlook attachment type cannot be safely previewed")
+        if int(item["size_bytes"] or 0) > self.max_bytes:
+            reject("Attachment exceeds the preview size limit",
+                   "Attachment exceeds the 15 MB preview limit")
         content = self.outlook.get_attachment_content(
             str(item["message_id"]), str(item["provider_attachment_id"]), self.max_bytes,
         )
         if len(content) > self.max_bytes:
-            self.repository.record_unsupported(document_id, "Attachment exceeds the preview size limit")
-            raise ValueError("Attachment exceeds the 15 MB preview limit")
+            reject("Attachment exceeds the preview size limit",
+                   "Attachment exceeds the 15 MB preview limit")
         content_type = sniff_content_type(content)
         if content_type not in PREVIEW_MIME_TYPES:
-            self.repository.record_unsupported(document_id, "Attachment bytes are not an approved preview type")
-            raise ValueError("Preview unavailable: only validated PDF, JPEG, PNG and WebP files are supported")
+            reject("Attachment bytes are not an approved preview type",
+                   "Preview unavailable: only validated PDF, JPEG, PNG and WebP files are supported")
         reported = str(item["reported_content_type"] or "").split(";", 1)[0].strip().lower()
         if reported and reported not in {content_type, "application/octet-stream", "binary/octet-stream"}:
-            self.repository.record_unsupported(document_id, "Reported and verified MIME types do not match")
-            raise ValueError("Preview blocked because the reported file type does not match its bytes")
+            reject("Reported and verified MIME types do not match",
+                   "Preview blocked because the reported file type does not match its bytes")
+        return dict(item), content, content_type
+
+    def load(self, document_id: str) -> PreviewPayload:
+        item, content, content_type = self.fetch_verified(document_id)
         revision = self.repository.mark_inspected(document_id, content, content_type)
         self.state.record_audit(
             "document.preview.read", "document", document_id, {},
@@ -838,6 +856,118 @@ class DocumentPreviewService:
             company_id=self.company_id,
         )
         return PreviewPayload(document_id, _safe_filename(item["file_name"]), content_type, content, revision)
+
+
+#: Longest edge of a rendered tile thumbnail, in pixels.
+THUMBNAIL_EDGE = 320
+
+
+class DocumentThumbnailService:
+    """First-page renders for the document grid, cached on disk.
+
+    The grid shows 50+ documents and the bytes live in Outlook, so rendering on
+    every visit would mean a Graph download per tile per page load. Renders are
+    therefore cached, keyed by the document revision so a replaced attachment
+    invalidates its own thumbnail.
+
+    This is the one place MailOps keeps a picture of a document on disk. It is a
+    deliberate trade for a usable grid: the render is low-resolution, the cache
+    is 0700/0600, and it is derived from the same bytes whose extracted text and
+    source excerpts the database already stores. Full-fidelity bytes are still
+    never persisted — only the ticketed preview stream shows those.
+    """
+
+    def __init__(
+        self, preview: DocumentPreviewService, cache_directory: str,
+        edge: int = THUMBNAIL_EDGE,
+    ) -> None:
+        self.preview = preview
+        self.directory = Path(cache_directory)
+        self.edge = edge
+        self.pdftoppm = shutil.which("pdftoppm") or (
+            "/opt/homebrew/bin/pdftoppm" if os.path.isfile("/opt/homebrew/bin/pdftoppm") else ""
+        )
+        self.sips = shutil.which("sips") or ("/usr/bin/sips" if os.path.isfile("/usr/bin/sips") else "")
+
+    def status(self) -> Dict[str, Any]:
+        return {"pdf": bool(self.pdftoppm), "image": bool(self.sips), "cache": str(self.directory)}
+
+    def _cache_path(self, document_id: str, revision: str) -> Path:
+        # The document id is provider-controlled, so it never touches the path:
+        # the name is a digest of id and revision, which is both traversal-proof
+        # and self-invalidating when the attachment is replaced.
+        digest = hashlib.sha256("{}\x00{}".format(document_id, revision).encode("utf-8")).hexdigest()
+        return self.directory / "{}.png".format(digest[:32])
+
+    def thumbnail(self, document_id: str) -> bytes:
+        item = self.preview.repository.attachment(document_id)
+        revision = str(item["document_revision"] or item["provider_revision"] or "")
+        path = self._cache_path(document_id, revision)
+        if path.is_file():
+            return path.read_bytes()
+        # record_failures stays off: an unrenderable tile must not push the
+        # attachment into an "unsupported" state that the review queue reacts to.
+        _item, content, content_type = self.preview.fetch_verified(document_id, record_failures=False)
+        rendered = self._render(content, content_type)
+        if not rendered:
+            raise ValueError("No local renderer is available for this file type")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.directory, 0o700)
+        temporary = path.with_suffix(".png.part")
+        temporary.write_bytes(rendered)
+        os.chmod(temporary, 0o600)
+        temporary.replace(path)
+        self.preview.state.record_audit(
+            "document.thumbnail.render", "document", document_id, {},
+            {"content_type": content_type, "bytes": len(rendered), "document_revision": revision},
+            company_id=self.preview.company_id,
+        )
+        return rendered
+
+    def _render(self, content: bytes, content_type: str) -> bytes:
+        if content_type == "application/pdf":
+            return self._render_pdf(content)
+        return self._render_image(content)
+
+    def _render_pdf(self, content: bytes) -> bytes:
+        if not self.pdftoppm:
+            return b""
+        with tempfile.TemporaryDirectory(prefix="mailops-thumb-") as directory:
+            os.chmod(directory, 0o700)
+            source = Path(directory) / "source.pdf"
+            source.write_bytes(content)
+            try:
+                process = subprocess.run(
+                    [self.pdftoppm, "-png", "-f", "1", "-l", "1",
+                     "-scale-to", str(self.edge), str(source), str(Path(directory) / "page")],
+                    capture_output=True, check=False, timeout=30,
+                )
+            except subprocess.TimeoutExpired:
+                return b""
+            if process.returncode:
+                return b""
+            pages = sorted(Path(directory).glob("page-*.png"))
+            return pages[0].read_bytes() if pages else b""
+
+    def _render_image(self, content: bytes) -> bytes:
+        if not self.sips:
+            return b""
+        with tempfile.TemporaryDirectory(prefix="mailops-thumb-") as directory:
+            os.chmod(directory, 0o700)
+            source = Path(directory) / "source"
+            source.write_bytes(content)
+            target = Path(directory) / "thumb.png"
+            try:
+                process = subprocess.run(
+                    [self.sips, "-Z", str(self.edge), "-s", "format", "png",
+                     str(source), "--out", str(target)],
+                    capture_output=True, check=False, timeout=30,
+                )
+            except subprocess.TimeoutExpired:
+                return b""
+            if process.returncode or not target.is_file():
+                return b""
+            return target.read_bytes()
 
 
 class LocalDocumentExtractor:
