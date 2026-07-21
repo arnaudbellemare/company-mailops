@@ -47,3 +47,46 @@
 Record whom the company is waiting for, what response or artifact is expected, the
 last verified contact time, and the review date. Deduplicate by real-world request and
 deal rather than creating one task per message. Completion requires outcome evidence.
+
+## The follow-up loop (real-estate road tools)
+
+The MCP now carries the loop directly; the phone app, calendar, and sending are
+the connectors' jobs, and these tools are the record-keeping half.
+
+- `sales_followups_get` — every open deal with its health (`on_track` /
+  `stale` / `overdue` / `rotting`), the reason, and the stage's suggested
+  remedy. This is the morning brief's deal section; `rotting_only: true` is the
+  "what am I dropping" view.
+- `sales_inquiries_list` — Centris notifications and French/English visit
+  requests, each with whether the sender is already a client, their open deals,
+  and any availability offered in the message.
+- `sales_client_file_get` — one call, everything on a client: deals with
+  health, filed documents, cases, visit history.
+
+Writes ride the standard exact-approval loop (`sales_write_propose` →
+`sales_approval_decide` → `sales_approved_execute`) with three operations:
+
+- `deal.next_action` — `{deal_id, action, due_at?, by}`. Schedule the one next
+  action a deal carries.
+- `visit.schedule` — `{deal_id, starts_at, address?, listing_ref?,
+  external_ref?, by}`. Books the showing and makes holding it the deal's next
+  action.
+- `visit.outcome` — `{activity_id, outcome: liked|disliked|reschedule|no_show,
+  notes?, availability_text?, by}`. Closes the visit and re-arms the deal from
+  the outcome playbook; any availability text is parsed into candidates, never
+  auto-booked.
+
+### Choreography with the Outlook connector
+
+- **Calendar**: create the event with the connector (its own approval flow),
+  then pass the returned event id as `external_ref` in `visit.schedule` so the
+  visit and the calendar entry can always find each other. This system never
+  writes the calendar itself.
+- **Sending**: this runtime cannot send mail by design. Draft with the
+  connector, get the human's approval in its flow, send with the connector,
+  then record the touch here (`record_communication` via the canonical write
+  path) so follow-up state stays truthful.
+- **Rescheduling**: when a client's reply offers new times, close the old visit
+  with `visit.outcome: reschedule` and pass the reply text as
+  `availability_text` — the candidates come back parsed for the human to pick
+  from before any new event is created.

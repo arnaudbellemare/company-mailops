@@ -485,6 +485,7 @@ VISIT_OUTCOME_ACTIONS: Dict[str, Tuple[str, int]] = {
 def schedule_visit(
     state: StateStore, company_id: str, deal_id: str, starts_at: str,
     actor: str, address: str = "", listing_ref: str = "", source_message_id: str = "",
+    external_ref: str = "",
 ) -> Dict[str, Any]:
     """Book a showing and arm the deal with it as the next action.
 
@@ -512,13 +513,24 @@ def schedule_visit(
         metadata={"address": address, "listing_ref": listing_ref},
         provenance={"source": "operator", "message_id": source_message_id},
     ))
+    if external_ref:
+        # The visit's twin on the real calendar (the Outlook connector's event
+        # id), so the two records can always find each other. This system never
+        # writes the calendar itself; the connector does, under its own approval.
+        with state.connect() as connection:
+            connection.execute(
+                """UPDATE sales_activities SET external_activity_ref=? 
+                   WHERE company_id=? AND activity_id=?""",
+                (str(external_ref)[:200], company_id, activity["activity_id"]),
+            )
     set_next_action(
         state, company_id, deal_id,
         "Hold the visit: {}".format(address or listing_ref or deal[0]["title"]),
         when.isoformat(), actor,
     )
     return {"activity_id": activity["activity_id"], "subject": subject,
-            "starts_at": when.isoformat(), "deal_id": deal_id}
+            "starts_at": when.isoformat(), "deal_id": deal_id,
+            "external_ref": str(external_ref or "")}
 
 
 def record_visit_outcome(

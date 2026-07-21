@@ -242,5 +242,120 @@ class SalesMCPStdioTests(unittest.TestCase):
                     stream.close()
 
 
+
+
+class RoadLoopMCPTests(SalesMCPContractTests):
+    """The road loop, reachable from a Claude or Codex session over MCP."""
+
+    def seed_road(self):
+        from velora_mailops.realestate import seed_pipeline
+        from velora_mailops.sales import SalesPersonInput
+        seed_pipeline(self.state, "gestion-velora", "tester")
+        sales = SalesRecordService(self.state)
+        person = sales.create_person(SalesPersonInput(display_name="Sarah Morin"))
+        deal = sales.create_deal(SalesDealInput(
+            "Condo Mackay", "pipeline-real-estate", "stage-showing",
+            deal_id="deal-road", person_id=person["person_id"],
+        ))
+        return person, deal
+
+    def approve_and_execute(self, proposal):
+        self.call("sales_approval_decide", {
+            "approval_id": proposal["approval_id"], "approve": True,
+            "decided_by": "Arnaud Bellemare", "arguments": proposal["arguments"],
+        })
+        return self.call("sales_approved_execute", {"approval_id": proposal["approval_id"]})
+
+    def test_new_tools_are_listed_with_the_right_annotations(self):
+        tools = {item["name"]: item for item in self.request("tools/list")["result"]["tools"]}
+        for name in ("sales_followups_get", "sales_client_file_get", "sales_inquiries_list"):
+            self.assertIn(name, tools)
+            self.assertTrue(tools[name]["annotations"]["readOnlyHint"], name)
+        operations = tools["sales_write_propose"]["inputSchema"]["properties"]["operation"]["enum"]
+        for operation in ("deal.next_action", "visit.schedule", "visit.outcome"):
+            self.assertIn(operation, operations)
+
+    def test_next_action_rides_the_approval_loop_and_arms_the_deal(self):
+        self.seed_road()
+        proposal = self.call("sales_write_propose", {
+            "operation_id": "op-arm-1", "operation": "deal.next_action",
+            "input": {"deal_id": "deal-road", "action": "Call about the offer",
+                      "due_at": "2026-07-24T15:00:00+00:00", "by": "Arnaud Bellemare"},
+            "evidence": [{"type": "case", "id": "case-1"}],
+            "reason": "Client asked for a call back",
+        })
+        self.assertEqual(proposal["status"], "pending")
+        result = self.approve_and_execute(proposal)
+        self.assertEqual(result["status"], "executed")
+        followups = self.call("sales_followups_get", {})
+        self.assertEqual(followups["counts"]["on_track"], 1)
+        self.assertEqual(followups["deals"][0]["next_action"], "Call about the offer")
+
+    def test_an_update_executes_even_though_the_deal_already_exists(self):
+        # The create precheck answers "record exists" with the existing record;
+        # for an update that would silently skip the write.
+        self.seed_road()
+        proposal = self.call("sales_write_propose", {
+            "operation_id": "op-arm-2", "operation": "deal.next_action",
+            "input": {"deal_id": "deal-road", "action": "Send new listings"},
+            "evidence": [{"type": "operator", "id": "board"}], "reason": "Re-arm",
+        })
+        result = self.approve_and_execute(proposal)
+        self.assertEqual(result["result"]["next_action"], "Send new listings")
+
+    def test_visit_lifecycle_over_mcp_carries_the_calendar_ref(self):
+        self.seed_road()
+        booked = self.approve_and_execute(self.call("sales_write_propose", {
+            "operation_id": "op-visit-1", "operation": "visit.schedule",
+            "input": {"deal_id": "deal-road", "starts_at": "2026-07-23T14:00:00+00:00",
+                      "address": "1160 Mackay #303",
+                      "external_ref": "outlook-event-AAMkAD123", "by": "Arnaud Bellemare"},
+            "evidence": [{"type": "message", "id": "inq-1"}], "reason": "Client confirmed",
+        }))
+        activity_id = booked["result"]["activity_id"]
+        stored = self.state.rows(
+            "SELECT external_activity_ref FROM sales_activities WHERE activity_id=?",
+            (activity_id,))[0]
+        self.assertEqual(stored["external_activity_ref"], "outlook-event-AAMkAD123")
+        closed = self.approve_and_execute(self.call("sales_write_propose", {
+            "operation_id": "op-visit-2", "operation": "visit.outcome",
+            "input": {"activity_id": activity_id, "outcome": "liked",
+                      "notes": "Wants to talk numbers", "by": "Arnaud Bellemare"},
+            "evidence": [{"type": "visit", "id": activity_id}], "reason": "Post-visit",
+        }))
+        self.assertEqual(closed["result"]["status"], "done")
+        self.assertIn("offer", closed["result"]["next_action"].lower())
+
+    def test_road_writes_never_default_the_record_id(self):
+        response = self.request("tools/call", {"name": "sales_write_propose", "arguments": {
+            "operation_id": "op-bad-1", "operation": "deal.next_action",
+            "input": {"action": "Call"}, "evidence": [], "reason": "x",
+        }})
+        self.assertIn("error", response)
+        self.assertIn("deal_id", response["error"]["message"])
+
+    def test_a_bogus_outcome_is_refused_before_approval(self):
+        response = self.request("tools/call", {"name": "sales_write_propose", "arguments": {
+            "operation_id": "op-bad-2", "operation": "visit.outcome",
+            "input": {"activity_id": "a-1", "outcome": "maybe"}, "evidence": [], "reason": "x",
+        }})
+        self.assertIn("error", response)
+        self.assertIn("outcome", response["error"]["message"])
+
+    def test_client_file_is_readable_and_unknown_clients_are_a_clean_error(self):
+        self.seed_road()
+        sales = SalesRecordService(self.state)
+        sales.add_person_channel(
+            self.state.rows("SELECT person_id FROM sales_people")[0]["person_id"],
+            "email", "sarah.morin@live.ca", primary=True,
+        )
+        result = self.call("sales_client_file_get", {"client": "sarah.morin@live.ca"})
+        self.assertEqual(result["person"]["display_name"], "Sarah Morin")
+        self.assertEqual(len(result["deals"]), 1)
+        response = self.request("tools/call", {
+            "name": "sales_client_file_get", "arguments": {"client": "nobody@x.com"}})
+        self.assertIn("error", response)
+
+
 if __name__ == "__main__":
     unittest.main()

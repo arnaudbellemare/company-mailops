@@ -27,6 +27,11 @@ from .sales_sync import SalesSyncService
 
 SERVER_VERSION = "0.1.0"
 WRITE_OPERATIONS = {"person.create", "deal.create", "activity.create"}
+#: Road-loop writes. They ride the same propose/approve/execute machinery, but
+#: they are updates to existing records, not creates — no id is defaulted for
+#: them and the created-record precheck does not apply.
+ROAD_OPERATIONS = {"deal.next_action", "visit.schedule", "visit.outcome"}
+WRITE_OPERATIONS = WRITE_OPERATIONS | ROAD_OPERATIONS
 
 
 class MCPProtocolError(ValueError):
@@ -179,6 +184,21 @@ class SalesMCPServer:
             self._tool(
                 "sales_sync_conflicts_list", "List unresolved CRM conflicts with both preserved versions for operator review.",
                 {"integration_id": self._string()}, [], read=True,
+            ),
+            self._tool(
+                "sales_followups_get",
+                "Every open deal with its stage, next action, and follow-up health (on_track/stale/overdue/rotting) with the stage's suggested remedy.",
+                {"rotting_only": {"type": "boolean"}}, [], read=True,
+            ),
+            self._tool(
+                "sales_client_file_get",
+                "Everything on one client: person, channels, deals with health, filed documents, cases, and visit history.",
+                {"client": self._string()}, ["client"], read=True,
+            ),
+            self._tool(
+                "sales_inquiries_list",
+                "Recent listing inquiries and visit requests with sender resolution state and offered availability.",
+                {"limit": {"type": "integer", "minimum": 1, "maximum": 500}}, [], read=True,
             ),
             self._tool(
                 "sales_write_propose", "Create an exact approval-bound proposal for a local canonical sales write.",
@@ -343,6 +363,12 @@ class SalesMCPServer:
                 value["remote"] = json.loads(value.pop("remote_json"))
                 value["resolution_data"] = json.loads(value.pop("resolution_json"))
             return json_content({"company_id": self.company_id, "conflicts": values})
+        if name == "sales_followups_get":
+            return json_content(self.followups(bool(arguments.get("rotting_only"))))
+        if name == "sales_client_file_get":
+            return json_content(self.client_file(self._required(arguments, "client")))
+        if name == "sales_inquiries_list":
+            return json_content(self.inquiries(int(arguments.get("limit") or 200)))
         if name == "sales_write_propose":
             return json_content(self.propose_write(arguments))
         if name == "sales_approval_decide":
@@ -527,6 +553,34 @@ class SalesMCPServer:
             "has_more": has_more, "limit": limit,
         }
 
+    def followups(self, rotting_only: bool = False) -> Dict[str, Any]:
+        from .realestate import deal_health
+        deals = deal_health(self.state, self.company_id)
+        if rotting_only:
+            deals = [deal for deal in deals if deal["state"] != "on_track"]
+        return {
+            "company_id": self.company_id,
+            "deals": deals,
+            "counts": {
+                key: sum(1 for deal in deals if deal["state"] == key)
+                for key in ("on_track", "stale", "overdue", "rotting")
+            },
+        }
+
+    def client_file(self, ref: str) -> Dict[str, Any]:
+        from .realestate import client_file
+        try:
+            return client_file(self.state, self.company_id, ref)
+        except ValueError as exc:
+            raise MCPProtocolError(-32004, str(exc))
+
+    def inquiries(self, limit: int) -> Dict[str, Any]:
+        from .realestate import list_inquiries
+        mailbox = str(self.state.rows(
+            "SELECT primary_mailbox FROM companies WHERE company_id=?", (self.company_id,)
+        )[0]["primary_mailbox"])
+        return list_inquiries(self.state, self.company_id, mailbox, limit=max(1, min(limit, 500)))
+
     def propose_write(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         operation_id = stable_id("operation", self._required(arguments, "operation_id"))
         operation = self._required(arguments, "operation")
@@ -644,6 +698,29 @@ class SalesMCPServer:
         }
 
     def _execute_operation(self, operation: str, value: Dict[str, Any]) -> Dict[str, Any]:
+        if operation in ROAD_OPERATIONS:
+            from .realestate import record_visit_outcome, schedule_visit, set_next_action
+            actor = str(value.get("by") or "sales-mcp")
+            if operation == "deal.next_action":
+                return set_next_action(
+                    self.state, self.company_id, str(value["deal_id"]),
+                    str(value["action"]), str(value.get("due_at") or ""), actor,
+                )
+            if operation == "visit.schedule":
+                return schedule_visit(
+                    self.state, self.company_id, str(value["deal_id"]),
+                    str(value["starts_at"]), actor,
+                    address=str(value.get("address") or ""),
+                    listing_ref=str(value.get("listing_ref") or ""),
+                    source_message_id=str(value.get("source_message_id") or ""),
+                    external_ref=str(value.get("external_ref") or ""),
+                )
+            return record_visit_outcome(
+                self.state, self.company_id, str(value["activity_id"]),
+                str(value["outcome"]), actor,
+                notes=str(value.get("notes") or ""),
+                availability_text=str(value.get("availability_text") or ""),
+            )
         entity_type = operation.split(".", 1)[0]
         expected_id = value.get("{}_id".format(entity_type))
         if expected_id:
@@ -681,6 +758,31 @@ class SalesMCPServer:
         self, operation_id: str, operation: str, value: Dict[str, Any],
     ) -> Dict[str, Any]:
         result = dict(value)
+        if operation in ROAD_OPERATIONS:
+            # Updates must name the real record; a defaulted id would let an
+            # approval bind to a deal or visit that does not exist.
+            from .realestate import VISIT_OUTCOME_ACTIONS, _parse
+            if operation == "deal.next_action":
+                for name in ("deal_id", "action"):
+                    if not str(result.get(name) or "").strip():
+                        raise MCPProtocolError(-32602, "deal.next_action requires {}".format(name))
+                if result.get("due_at") and _parse(str(result["due_at"])) is None:
+                    raise MCPProtocolError(-32602, "due_at must be an ISO datetime")
+            elif operation == "visit.schedule":
+                for name in ("deal_id", "starts_at"):
+                    if not str(result.get(name) or "").strip():
+                        raise MCPProtocolError(-32602, "visit.schedule requires {}".format(name))
+                if _parse(str(result["starts_at"])) is None:
+                    raise MCPProtocolError(-32602, "starts_at must be an ISO datetime")
+            elif operation == "visit.outcome":
+                if not str(result.get("activity_id") or "").strip():
+                    raise MCPProtocolError(-32602, "visit.outcome requires activity_id")
+                if result.get("outcome") not in VISIT_OUTCOME_ACTIONS:
+                    raise MCPProtocolError(
+                        -32602,
+                        "outcome must be one of: {}".format(", ".join(sorted(VISIT_OUTCOME_ACTIONS))),
+                    )
+            return result
         entity = operation.split(".", 1)[0]
         result.setdefault(
             "{}_id".format(entity),
