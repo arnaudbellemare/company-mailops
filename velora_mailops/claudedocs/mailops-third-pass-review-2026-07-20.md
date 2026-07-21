@@ -235,3 +235,21 @@ drive the real script against a temporary directory.
 grows — at 500 MB/copy the 1200 MB budget holds two. That is deliberate on a
 volume this tight, but it is a real reduction in coverage, and the honest fix is
 more disk, not a larger cap.
+
+**Two follow-ups that only running it against production revealed**, both now
+fixed and tested:
+
+- The orphan sweep only caught sidecars whose `.db` was already gone, so a
+  *retained* legacy copy kept its `-wal`/`-shm` — and stayed in WAL mode, meaning
+  restoring it by copying the `.db` alone would silently discard whatever the
+  `-wal` held. Every retained file is now checkpointed, converted, and
+  integrity-checked once (`cca9c2f`).
+- That conversion refreshed mtimes, and since both retention passes order by
+  mtime, the very next run pruned a backup taken minutes earlier while keeping
+  one from midday. Conversion now preserves the timestamp (`a3b7a59`): retention
+  order is a property of when a backup was taken, not of when maintenance last
+  touched the file.
+
+Final production state: 4 copies, 1028 MB of the 1200 MB budget, zero sidecars,
+every copy `journal_mode=delete` with `integrity_check=ok` and a readable message
+count.
