@@ -672,3 +672,15 @@ button.docket-cell:hover { background: var(--control); }
 .deal-reason { margin-top: 4px; font-size: 10px; color: #a33; }
 .deal-suggest { margin-top: 8px; width: 100%; text-align: left; padding: 7px 9px; border: 1px dashed var(--rule-strong); border-radius: 6px; background: var(--sheet); color: var(--ink); font-size: 11px; cursor: pointer; }
 .deal-suggest:hover { background: var(--control); }
+
+/* Deal composer: one small form, on the board itself. */
+.deal-header-actions { display: flex; align-items: center; gap: 12px; }
+#newDealButton { padding: 9px 14px; border: 0; border-radius: 7px; background: var(--ink); color: var(--sheet); font-size: 12px; font-weight: 700; cursor: pointer; }
+.deal-composer { margin: 0 22px; padding: 14px; border: 1px solid var(--rule-strong); border-radius: var(--radius-md); background: var(--sheet); }
+.deal-composer-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.deal-composer label { display: flex; flex-direction: column; gap: 4px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-secondary); }
+.deal-composer input, .deal-composer select { padding: 8px 9px; border: 1px solid var(--rule); border-radius: 6px; background: var(--paper); color: var(--ink); font-size: 12px; }
+.deal-composer-actions { margin-top: 12px; display: flex; align-items: center; gap: 10px; justify-content: flex-end; }
+#composerError { margin-right: auto; color: #a33; font-size: 11px; }
+#composerCancel { padding: 8px 12px; border: 1px solid var(--rule); border-radius: 6px; background: var(--sheet); cursor: pointer; font-size: 12px; }
+#composerSubmit { padding: 8px 14px; border: 0; border-radius: 6px; background: var(--ink); color: var(--sheet); font-weight: 700; cursor: pointer; font-size: 12px; }

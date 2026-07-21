@@ -646,5 +646,86 @@ class ClientDocumentsTest(unittest.TestCase):
             client_file(self.state, "gestion-velora", "nobody@nowhere.com")
 
 
+class DealComposerTest(unittest.TestCase):
+    """Opening a deal from the operator's board, with or without a new client."""
+
+    def setUp(self):
+        from unittest import mock
+        from velora_mailops import kanban as kanban_module
+        self.temp = tempfile.TemporaryDirectory()
+        state_path = str(Path(self.temp.name) / "s.db")
+        self.state = StateStore(state_path)
+        seed_pipeline(self.state, "gestion-velora", "tester")
+        records = SalesRecordService(self.state, "gestion-velora")
+        self.person = records.create_person(SalesPersonInput(display_name="Sarah Morin"))
+        records.add_person_channel(
+            self.person["person_id"], "email", "sarah.morin@live.ca", primary=True)
+
+        class _NoBeads:
+            def __init__(self, workspace):
+                pass
+
+            def issues(self):
+                return []
+
+        patcher = mock.patch.object(kanban_module, "BeadsClient", _NoBeads)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.service = kanban_module.KanbanService(state_path, self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_existing_client_by_email(self):
+        result = self.service.create_deal_from_board({
+            "title": "Condo Mackay #303 — buyer", "stage_id": "stage-new-lead",
+            "client_email": "SARAH.MORIN@LIVE.CA",
+        })
+        self.assertFalse(result["created_client"])
+        self.assertEqual(result["person_id"], self.person["person_id"])
+
+    def test_new_client_is_created_with_channel_and_name(self):
+        result = self.service.create_deal_from_board({
+            "title": "Plateau 2BR — buyer", "stage_id": "stage-contacted",
+            "client_email": "marc.tremblay@gmail.com", "client_name": "Marc Tremblay",
+            "value": "450000", "next_action": "Call to qualify",
+        })
+        self.assertTrue(result["created_client"])
+        person = self.state.rows(
+            "SELECT display_name FROM sales_people WHERE person_id=?",
+            (result["person_id"],))[0]
+        self.assertEqual(person["display_name"], "Marc Tremblay")
+        deal = self.state.rows(
+            "SELECT value_minor,next_action FROM sales_deals WHERE deal_id=?",
+            (result["deal_id"],))[0]
+        self.assertEqual(deal["value_minor"], 45000000)
+        self.assertEqual(deal["next_action"], "Call to qualify")
+        self.assertTrue(find_person_by_email(self.state, "gestion-velora", "marc.tremblay@gmail.com"))
+
+    def test_refusals_are_specific(self):
+        with self.assertRaises(ValueError):
+            self.service.create_deal_from_board({"title": "", "stage_id": "stage-new-lead"})
+        with self.assertRaises(ValueError):
+            self.service.create_deal_from_board({
+                "title": "x", "stage_id": "stage-closed-won",
+                "client_email": "sarah.morin@live.ca"})
+        with self.assertRaises(ValueError):
+            self.service.create_deal_from_board({"title": "x", "stage_id": "stage-new-lead"})
+        with self.assertRaises(ValueError):
+            self.service.create_deal_from_board({
+                "title": "x", "stage_id": "stage-new-lead",
+                "client_email": "sarah.morin@live.ca", "value": "lots"})
+
+    def test_the_new_deal_lands_on_the_board_with_health(self):
+        self.service.create_deal_from_board({
+            "title": "Condo Mackay", "stage_id": "stage-new-lead",
+            "client_email": "sarah.morin@live.ca",
+        })
+        payload = self.service.field_sales()
+        deal = payload["clients"][0]
+        self.assertEqual(deal["health"]["state"], "rotting")
+        self.assertEqual(payload["deal_states"]["rotting"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -746,6 +746,62 @@
 
   const DEAL_STATE_LABELS = { on_track: "On track", stale: "Stale", overdue: "Overdue", rotting: "No next action" };
 
+  let clientRoster = null;
+  async function openDealComposer() {
+    const composer = $("#dealComposer");
+    composer.hidden = false;
+    $("#composerError").textContent = "";
+    // The roster and stage list load on first open, not on page load — 335
+    // clients have no business in the boot path of the mail board.
+    if (!clientRoster) {
+      clientRoster = (await api("/api/clients")).clients;
+      $("#clientOptions").innerHTML = clientRoster
+        .filter((client) => client.email)
+        .map((client) => `<option value="${escapeHtml(client.email)}">${escapeHtml(client.display_name)}</option>`)
+        .join("");
+    }
+    const stageSelect = $("#composerStage");
+    if (!stageSelect.options.length) {
+      (state.fieldData?.stages || []).filter((stage) => stage.terminal_outcome === "none")
+        .forEach((stage) => stageSelect.add(new Option(stage.name, stage.stage_id)));
+    }
+    $("#composerClient").focus();
+  }
+
+  async function submitDealComposer(event) {
+    event.preventDefault();
+    const error = $("#composerError");
+    error.textContent = "";
+    const submit = $("#composerSubmit");
+    submit.disabled = true;
+    try {
+      const client = $("#composerClient").value.trim();
+      const known = clientRoster?.find((item) =>
+        (item.email || "").toLowerCase() === client.toLowerCase());
+      await api("/api/deals/create", {
+        method: "POST",
+        body: JSON.stringify({
+          title: $("#composerTitle").value,
+          stage_id: $("#composerStage").value,
+          person_id: known ? known.person_id : "",
+          client_email: known ? "" : client,
+          client_name: $("#composerClientName").value,
+          value: $("#composerValue").value.trim(),
+          next_action: $("#composerAction").value,
+        }),
+      });
+      clientRoster = null; // a new client may exist now; refetch next open
+      $("#dealComposer").hidden = true;
+      $("#dealComposer").reset();
+      await loadData({ quiet: true });
+      renderDeals();
+    } catch (failure) {
+      error.textContent = failure.message;
+    } finally {
+      submit.disabled = false;
+    }
+  }
+
   function dealCard(item) {
     const health = item.health || {};
     const stateKey = health.state || "on_track";
@@ -1217,6 +1273,9 @@
   $$(".docket-cell[data-filter-column]").forEach((button) => button.addEventListener("click", () => { clearFilters(); state.forcedColumn = button.dataset.filterColumn; renderBoard(); }));
   $$(".docket-cell[data-special-filter]").forEach((button) => button.addEventListener("click", () => { clearFilters(); state.signals.add(button.dataset.specialFilter); renderBoard(); }));
   $$(".rail-item[data-desktop-view]").forEach((button) => button.addEventListener("click", () => switchDesktopView(button.dataset.desktopView)));
+  $("#newDealButton").addEventListener("click", openDealComposer);
+  $("#composerCancel").addEventListener("click", () => { $("#dealComposer").hidden = true; });
+  $("#dealComposer").addEventListener("submit", submitDealComposer);
   $$(".rail-item[data-view]").forEach((button) => button.addEventListener("click", () => { switchDesktopView("board"); clearFilters(); if (button.dataset.view === "invoices") state.signals.add("invoice"); if (button.dataset.view === "review") state.signals.add("review"); if (button.dataset.view === "autopilots") state.signals.add("alerts"); renderBoard(); }));
   $$("[data-document-scope]").forEach((button) => button.addEventListener("click", () => { state.documentScope = button.dataset.documentScope; $$("[data-document-scope]").forEach((value) => value.classList.toggle("is-active", value === button)); renderDocuments(); }));
   $("#documentSearch").addEventListener("input", (event) => { state.documentSearch = event.target.value; renderDocuments(); });

@@ -90,8 +90,19 @@
       <section class="deal-workspace desktop-deals" id="dealWorkspace" aria-labelledby="dealsTitle" hidden>
         <header class="document-heading">
           <div><p class="eyebrow">Client pipeline</p><h1 id="dealsTitle">Deals</h1><p>Every open deal, its stage, and whether its follow-up loop is armed. A deal with no scheduled next action is rotting and says so.</p></div>
-          <div class="deal-tally" id="dealTally" aria-label="Deal health"></div>
+          <div class="deal-header-actions"><div class="deal-tally" id="dealTally" aria-label="Deal health"></div><button type="button" id="newDealButton">New deal</button></div>
         </header>
+        <form class="deal-composer" id="dealComposer" hidden aria-label="New deal">
+          <div class="deal-composer-grid">
+            <label>Client <input id="composerClient" list="clientOptions" placeholder="Type a name or email…" autocomplete="off"><datalist id="clientOptions"></datalist></label>
+            <label>New client's name <input id="composerClientName" placeholder="Only if the client is new"></label>
+            <label>Deal title <input id="composerTitle" placeholder="e.g. Condo 1160 Mackay #303 — buyer" required></label>
+            <label>Stage <select id="composerStage"></select></label>
+            <label>Value (CAD) <input id="composerValue" inputmode="decimal" placeholder="Optional"></label>
+            <label>First next action <input id="composerAction" placeholder="Optional — otherwise the stage suggests one"></label>
+          </div>
+          <div class="deal-composer-actions"><span id="composerError" role="alert"></span><button type="button" id="composerCancel">Cancel</button><button type="submit" id="composerSubmit">Open the deal</button></div>
+        </form>
         <div class="deal-board" id="dealBoard" aria-label="Deals by stage"></div>
       </section>
       <section class="document-workspace desktop-documents" id="documentWorkspace" aria-labelledby="documentsTitle" hidden>

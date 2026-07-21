@@ -831,6 +831,97 @@ class KanbanService:
             raise ValueError("Thumbnails are not configured for this dashboard process")
         return self.document_thumbnails.thumbnail(document_id)
 
+    def clients(self) -> Dict[str, Any]:
+        """The client roster, for the deal composer's picker."""
+        rows = self.state.rows(
+            """SELECT p.person_id, p.display_name, c.value AS email
+               FROM sales_people p
+               LEFT JOIN sales_person_channels c
+                 ON c.company_id=p.company_id AND c.person_id=p.person_id
+                AND c.channel_type='email' AND c.is_primary=1
+               WHERE p.company_id=? AND p.deleted_at IS NULL
+               ORDER BY p.display_name""",
+            (self.supervisor.company_id,),
+        )
+        return {"clients": [dict(row) for row in rows]}
+
+    def create_deal_from_board(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Open a deal from the operator's own board, creating the client if new.
+
+        A direct operator write, like move/assign/next-action: the mutation token
+        and Host guard authenticate the human, and the approval loop stays what it
+        is — the gate for agent-initiated writes, not for the operator's own hand.
+        Everything lands through SalesRecordService, so it is audited identically.
+        """
+        from .realestate import (
+            REAL_ESTATE_PIPELINE_ID, display_name_for, find_person_by_email,
+            set_next_action,
+        )
+        from .sales import SalesDealInput, SalesPersonInput, SalesRecordService
+
+        company_id = self.supervisor.company_id
+        title = str(body.get("title") or "").strip()
+        if not title:
+            raise ValueError("A deal title is required")
+        stage_id = str(body.get("stage_id") or "").strip()
+        stages = {
+            str(row["stage_id"]) for row in self.state.rows(
+                """SELECT stage_id FROM sales_stages
+                   WHERE company_id=? AND pipeline_id=? AND terminal_outcome='none'""",
+                (company_id, REAL_ESTATE_PIPELINE_ID),
+            )
+        }
+        if stage_id not in stages:
+            raise ValueError("Stage must be one of the pipeline's working stages")
+        records = SalesRecordService(self.state, company_id)
+
+        person_id = str(body.get("person_id") or "").strip()
+        email = str(body.get("client_email") or "").strip().lower()
+        created_client = False
+        if not person_id and email:
+            person_id = find_person_by_email(self.state, company_id, email)
+            if not person_id:
+                if "@" not in email:
+                    raise ValueError("Client email is not a valid address")
+                person = records.create_person(SalesPersonInput(
+                    display_name=display_name_for(email, str(body.get("client_name") or "")),
+                    provenance={"source": "operator", "surface": "deal-board"},
+                ))
+                person_id = str(person["person_id"])
+                records.add_person_channel(
+                    person_id, "email", email, primary=True,
+                    provenance={"source": "operator", "surface": "deal-board"},
+                )
+                created_client = True
+        if not person_id:
+            raise ValueError("Pick an existing client or provide an email for a new one")
+
+        value_dollars = body.get("value")
+        value_minor = None
+        if value_dollars not in (None, ""):
+            try:
+                value_minor = int(round(float(value_dollars) * 100))
+            except (TypeError, ValueError):
+                raise ValueError("Deal value must be a number of dollars")
+            if value_minor < 0:
+                raise ValueError("Deal value cannot be negative")
+
+        deal = records.create_deal(SalesDealInput(
+            title=title, pipeline_id=REAL_ESTATE_PIPELINE_ID, stage_id=stage_id,
+            person_id=person_id, value_minor=value_minor,
+            provenance={"source": "operator", "surface": "deal-board"},
+        ))
+        next_action = str(body.get("next_action") or "").strip()
+        if next_action:
+            set_next_action(
+                self.state, company_id, str(deal["deal_id"]), next_action,
+                str(body.get("next_action_due_at") or ""), "Operator",
+            )
+        return {
+            "deal_id": str(deal["deal_id"]), "person_id": person_id,
+            "created_client": created_client, "stage_id": stage_id,
+        }
+
     def set_deal_next_action(self, deal_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         from .realestate import set_next_action
         return set_next_action(
@@ -1125,6 +1216,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self._json(self.service.field_sales())
             elif path == "/api/documents":
                 self._json(self.service.documents())
+            elif path == "/api/clients":
+                self._json(self.service.clients())
             elif path == "/api/agents":
                 self._json(self.service.supervisor.overview())
             elif path == "/api/playbooks":
@@ -1178,6 +1271,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self._json(self.service.update(parts[2], body))
             elif len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "assign":
                 self._json(self.service.assign(parts[2], body))
+            elif len(parts) == 3 and parts[:2] == ["api", "deals"] and parts[2] == "create":
+                self._json(self.service.create_deal_from_board(body))
             elif len(parts) == 4 and parts[:2] == ["api", "deals"] and parts[3] == "next-action":
                 self._json(self.service.set_deal_next_action(parts[2], body))
             elif len(parts) == 4 and parts[:2] == ["api", "alerts"] and parts[3] == "status":
