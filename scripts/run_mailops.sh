@@ -17,9 +17,15 @@ cd "$ROOT"
 
 case "${1:-}" in
   sync)
-    exec /usr/bin/python3 -m velora_mailops --db var/mailops.db graph-sync \
+    /usr/bin/python3 -m velora_mailops --db var/mailops.db graph-sync \
       --mailbox info@gestionvelora.com --folders inbox sentitems --limit 100 \
       --workspace "$BEADS_WORKSPACE" --beads-parent gvmail-p0x --create-tasks --summary-only
+    # File new attachments onto their sender's client record as soon as the
+    # sync that saw them finishes. Derived data for already-known clients only
+    # (idempotent, audited); creating a NEW client stays an operator decision
+    # via sales-clients-sync.
+    exec /usr/bin/python3 -m velora_mailops --db var/mailops.db sales-documents-sync \
+      --apply --by "scheduled-sync"
     ;;
   backfill)
     exec /usr/bin/python3 -m velora_mailops --db var/mailops.db graph-sync \
