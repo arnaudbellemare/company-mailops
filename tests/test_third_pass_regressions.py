@@ -27,6 +27,7 @@ from velora_mailops.documents import (
 from velora_mailops.models import (
     Classification, EmailAddress, EmailMessage, Language, RequestType, Topic,
 )
+from velora_mailops.kanban import _preview_csp
 from velora_mailops.privacy import redact, sanitize_audit_payload
 from velora_mailops.semantic_tags import SemanticTagAssist, attachment_topic_signals
 from tests.test_second_pass_regressions import _image_pdf
@@ -483,6 +484,29 @@ class DocumentThumbnailTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             service.thumbnail("doc-1")
         self.assertEqual(list(self.cache.glob("*.png")), [])
+
+
+class PreviewCspTest(unittest.TestCase):
+    """The sandboxed opaque origin stopped the browser's PDF viewer reading its
+    own document, so it painted its backdrop and never rendered a page."""
+
+    def test_pdf_gets_the_same_origin_grant_its_viewer_needs(self):
+        policy = _preview_csp("application/pdf")
+        self.assertIn("allow-same-origin", policy)
+        self.assertIn("allow-scripts", policy)
+
+    def test_images_keep_the_stricter_sandbox(self):
+        for content_type in ("image/jpeg", "image/png", "image/webp"):
+            policy = _preview_csp(content_type)
+            self.assertNotIn("allow-same-origin", policy)
+            self.assertNotIn("allow-scripts", policy)
+            self.assertIn("sandbox", policy)
+
+    def test_every_type_keeps_the_baseline_restrictions(self):
+        for content_type in ("application/pdf", "image/png"):
+            policy = _preview_csp(content_type)
+            self.assertIn("default-src 'none'", policy)
+            self.assertIn("frame-ancestors 'self'", policy)
 
 
 class BackupRetentionTest(unittest.TestCase):

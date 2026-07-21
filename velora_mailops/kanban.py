@@ -984,7 +984,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'self'; sandbox allow-scripts")
+        self.send_header("Content-Security-Policy", _preview_csp(payload.content_type))
         self.end_headers()
         self.wfile.write(payload.content)
 
@@ -1128,6 +1128,26 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--company", default="gestion-velora")
     result.add_argument("--mailbox", default=os.environ.get("MS_GRAPH_MAILBOX", "info@gestionvelora.com"))
     return result
+
+
+def _preview_csp(content_type: str) -> str:
+    """Least privilege the browser needs to display each previewable type.
+
+    A sandboxed response gets an opaque origin, and the browser's PDF viewer
+    cannot read its own document across that boundary: it paints its backdrop
+    and never renders a page, which reads to the operator as a black rectangle.
+    ``allow-same-origin`` is what the viewer needs, and granting it alongside
+    ``allow-scripts`` is only dangerous for content that could be HTML — this
+    endpoint sniffs the bytes and refuses anything outside a four-type allowlist,
+    and serves the verified type with ``nosniff``, so the response cannot be a
+    document that scripts against this origin.
+
+    Images need neither, so they keep the stricter sandbox.
+    """
+    base = "default-src 'none'; frame-ancestors 'self'; sandbox"
+    if content_type == "application/pdf":
+        return "{} allow-scripts allow-same-origin".format(base)
+    return base
 
 
 def allowed_hosts(host: str, port: int) -> frozenset:
