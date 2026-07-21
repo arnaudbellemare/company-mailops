@@ -91,20 +91,44 @@ class GraphOutlookClient(OutlookClient):
             raise ValueError("Microsoft Graph authentication is not configured")
         return self.token_provider.access_token()
 
+    def _forget_token(self) -> bool:
+        """Discard a cached access token so the next call mints a fresh one.
+
+        A long-lived process can hold a token the provider still believes is
+        valid while Microsoft has already expired it — the cache is keyed on an
+        elapsed-time estimate, and any under-count (a suspended machine, a clock
+        adjustment) makes it optimistic. The dashboard is exactly such a process,
+        and the symptom is a preview that fails until the service is restarted.
+        Rather than trusting the estimate, treat a 401 as authoritative.
+        """
+        if self._static_token or self.token_provider is None:
+            return False
+        self.token_provider.invalidate()
+        return True
+
     def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         url = path if path.startswith("http") else "{}/{}".format(GRAPH_BASE, path.lstrip("/"))
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        request = urllib.request.Request(
-            url,
-            data=data,
-            method=method,
-            headers={"Authorization": "Bearer {}".format(self.token), "Content-Type": "application/json"},
-        )
-        try:
+
+        def attempt() -> Dict[str, Any]:
+            request = urllib.request.Request(
+                url,
+                data=data,
+                method=method,
+                headers={"Authorization": "Bearer {}".format(self.token), "Content-Type": "application/json"},
+            )
             with urllib.request.urlopen(request, timeout=30) as response:
                 content = response.read().decode("utf-8")
                 return json.loads(content) if content else {}
+
+        try:
+            return attempt()
         except urllib.error.HTTPError as exc:
+            if exc.code == 401 and self._forget_token():
+                try:
+                    return attempt()
+                except urllib.error.HTTPError as retry_exc:
+                    exc = retry_exc
             detail = _graph_error_detail(exc.read().decode("utf-8", errors="replace"))
             raise RuntimeError("Graph {} request failed: {} {}".format(method, exc.code, detail)) from exc
 
@@ -112,18 +136,27 @@ class GraphOutlookClient(OutlookClient):
         if max_bytes < 1:
             raise ValueError("Attachment byte limit must be positive")
         url = path if path.startswith("http") else "{}/{}".format(GRAPH_BASE, path.lstrip("/"))
-        request = urllib.request.Request(
-            url,
-            method=method,
-            headers={"Authorization": "Bearer {}".format(self.token), "Accept": "application/octet-stream"},
-        )
-        try:
+
+        def attempt() -> bytes:
+            request = urllib.request.Request(
+                url,
+                method=method,
+                headers={"Authorization": "Bearer {}".format(self.token), "Accept": "application/octet-stream"},
+            )
             with urllib.request.urlopen(request, timeout=45) as response:
                 content = response.read(max_bytes + 1)
                 if len(content) > max_bytes:
                     raise ValueError("Graph attachment exceeded the configured preview size limit")
                 return content
+
+        try:
+            return attempt()
         except urllib.error.HTTPError as exc:
+            if exc.code == 401 and self._forget_token():
+                try:
+                    return attempt()
+                except urllib.error.HTTPError as retry_exc:
+                    exc = retry_exc
             detail = _graph_error_detail(exc.read(4096).decode("utf-8", errors="replace"))
             raise RuntimeError("Graph attachment content request failed: {} {}".format(exc.code, detail)) from exc
 

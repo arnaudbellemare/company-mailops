@@ -50,7 +50,13 @@ class ClientCredentialTokenProvider:
         tenant_id: str,
         client_id: str,
         secret_loader: Optional[Callable[[], str]] = None,
-        clock: Callable[[], float] = time.monotonic,
+        # Wall clock, not time.monotonic: a token's lifetime is counted by the
+        # issuer in real seconds, and on macOS the monotonic clock does not
+        # advance while the machine is asleep. A laptop that sleeps for an hour
+        # wakes holding a token the provider still considers fresh and Microsoft
+        # has already expired. Wall clock can be stepped by NTP, which is why the
+        # client also treats a 401 as authoritative and re-mints.
+        clock: Callable[[], float] = time.time,
     ) -> None:
         if not tenant_id or not client_id:
             raise ValueError("MS_GRAPH_TENANT_ID and MS_GRAPH_CLIENT_ID are required")
@@ -67,6 +73,11 @@ class ClientCredentialTokenProvider:
             tenant_id=os.environ.get("MS_GRAPH_TENANT_ID", ""),
             client_id=os.environ.get("MS_GRAPH_CLIENT_ID", ""),
         )
+
+    def invalidate(self) -> None:
+        """Drop the cached token so the next call mints a fresh one."""
+        self._token = ""
+        self._expires_at = 0.0
 
     def access_token(self) -> str:
         if self._token and self.clock() < self._expires_at - 300:

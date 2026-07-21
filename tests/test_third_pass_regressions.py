@@ -5,6 +5,7 @@ Each test corresponds to a finding in
 Every one of these fails against the pre-fix code.
 """
 
+import io
 import math
 import os
 import plistlib
@@ -15,11 +16,16 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 import warnings
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
 from velora_mailops import database
+from velora_mailops.auth import ClientCredentialTokenProvider
+from velora_mailops.outlook import GraphOutlookClient
 from velora_mailops.database import SEMANTIC_ASSIST_RULE_ID, StateStore, now_iso
 from velora_mailops.documents import (
     DocumentThumbnailService, LocalDocumentExtractor, PreviewPayload,
@@ -564,6 +570,116 @@ class VendorServingTest(unittest.TestCase):
         self.assertIn(guessed, (None, "text/javascript", "application/javascript"))
         source = (Path(__file__).resolve().parent.parent / "velora_mailops" / "kanban.py").read_text(encoding="utf-8")
         self.assertIn('elif path.suffix == ".mjs":', source)
+
+
+class ExpiredGraphTokenTest(unittest.TestCase):
+    """H18: the dashboard held a token its own elapsed-time estimate still
+    considered valid while Microsoft had expired it, so document previews failed
+    with a 401 until the service was restarted."""
+
+    def _provider(self, clock):
+        minted = []
+
+        def loader():
+            return "secret"
+
+        provider = ClientCredentialTokenProvider("tenant", "client", loader, clock=clock)
+
+        def fake_fetch():
+            minted.append(len(minted))
+            provider._token = "token-{}".format(len(minted))
+            provider._expires_at = clock() + 3600
+            return provider._token
+
+        provider.access_token = lambda: (
+            provider._token if provider._token and clock() < provider._expires_at - 300 else fake_fetch()
+        )
+        return provider, minted
+
+    def test_expiry_is_tracked_on_a_clock_that_advances_during_sleep(self):
+        # time.monotonic does not advance while a Mac is asleep, so a token's
+        # real lifetime outruns it and the cache stays optimistic.
+        import inspect
+        signature = inspect.signature(ClientCredentialTokenProvider.__init__)
+        self.assertIs(signature.parameters["clock"].default, time.time)
+
+    def test_invalidate_forces_the_next_call_to_mint(self):
+        clock = lambda: 1000.0
+        provider, minted = self._provider(clock)
+        self.assertEqual(provider.access_token(), "token-1")
+        self.assertEqual(provider.access_token(), "token-1")
+        ClientCredentialTokenProvider.invalidate(provider)
+        self.assertEqual(provider.access_token(), "token-2")
+        self.assertEqual(len(minted), 2)
+
+    def test_a_401_re_mints_and_retries_once(self):
+        calls = []
+
+        class _Provider:
+            def __init__(self):
+                self.token = "stale"
+                self.invalidated = 0
+
+            def access_token(self):
+                return self.token
+
+            def invalidate(self):
+                self.invalidated += 1
+                self.token = "fresh"
+
+        provider = _Provider()
+        client = GraphOutlookClient(mailbox="info@example.test", token_provider=provider)
+
+        def fake_urlopen(request, timeout=0):
+            calls.append(request.headers.get("Authorization"))
+            if request.headers.get("Authorization") == "Bearer stale":
+                raise urllib.error.HTTPError(
+                    "u", 401, "Unauthorized", {},
+                    io.BytesIO(b'{"error":{"message":"token is expired"}}'),
+                )
+            return _FakeResponse(b"%PDF-1.4 ok")
+
+        with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+            content = client._request_bytes("GET", "https://graph.test/x", 1024)
+        self.assertEqual(content, b"%PDF-1.4 ok")
+        self.assertEqual(calls, ["Bearer stale", "Bearer fresh"])
+        self.assertEqual(provider.invalidated, 1)
+
+    def test_a_second_401_surfaces_the_error_rather_than_looping(self):
+        class _Provider:
+            def access_token(self):
+                return "always-stale"
+
+            def invalidate(self):
+                pass
+
+        client = GraphOutlookClient(mailbox="info@example.test", token_provider=_Provider())
+        attempts = []
+
+        def fake_urlopen(request, timeout=0):
+            attempts.append(1)
+            raise urllib.error.HTTPError(
+                "u", 401, "Unauthorized", {}, io.BytesIO(b'{"error":{"message":"expired"}}'),
+            )
+
+        with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(RuntimeError):
+                client._request_bytes("GET", "https://graph.test/x", 1024)
+        self.assertEqual(len(attempts), 2, "exactly one retry, not a loop")
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def read(self, size=-1):
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
 
 
 class BackupRetentionTest(unittest.TestCase):
