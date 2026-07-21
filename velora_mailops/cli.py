@@ -1048,7 +1048,6 @@ def parser() -> argparse.ArgumentParser:
     ocr_config.add_argument("--disable", action="store_true")
     ocr_config.add_argument("--by", required=True)
     ocr_config.set_defaults(func=command_document_ocr_configure)
-    tagging_shared = dict(default=None)
     tagging_eval = sub.add_parser("tagging-evaluate", help="Holdout evaluation: can embedding-kNN recover the rule-anchored topics?")
     tagging_review = sub.add_parser("tagging-review", help="Shadow report: semantic tag suggestions for fallback-classified mail (read-only)")
     tagging_apply = sub.add_parser("tagging-apply", help="Retag fallback messages whose suggestion clears the vote threshold; audited per message")

@@ -3,6 +3,39 @@ import re
 from typing import Any, Dict
 
 
+#: Countries that issue IBANs. A shape-only IBAN rule matched ordinary business
+#: identifiers — purchase orders like ``PO2024ABCDEF123456`` and file numbers like
+#: ``QC2025000123456`` were stored as ``[REDACTED_IBAN]``. Because message bodies
+#: are redacted before they are persisted, that erased the very references the
+#: mailbox is searched by, from the stored preview, the FTS index, and the
+#: embeddings alike. Pairing the country code with the ISO 7064 check makes a
+#: false positive a ~1-in-9700 event instead of a routine one.
+IBAN_COUNTRIES = frozenset("""
+AD AE AL AT AZ BA BE BG BH BR BY CH CR CY CZ DE DK DO EE EG ES FI FO FR GB GE GI
+GL GR GT HR HU IE IL IQ IS IT JO KW KZ LB LC LI LT LU LV LY MC MD ME MK MR MT MU
+NL NO PK PL PS PT QA RO RS SA SC SD SE SI SK SM ST SV TL TN TR UA VA VG XK
+""".split())
+
+_IBAN_CANDIDATE = re.compile(r"\b([A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30})\b")
+
+
+def _iban_mod97(compact: str) -> int:
+    rotated = compact[4:] + compact[:4]
+    digits = "".join(
+        str(ord(character) - 55) if character.isalpha() else character
+        for character in rotated
+    )
+    return int(digits) % 97
+
+
+def _redact_iban(match: "re.Match") -> str:
+    """Replace only strings that are actually IBANs, not merely IBAN-shaped."""
+    compact = match.group(1).replace(" ", "")
+    if compact[:2] not in IBAN_COUNTRIES or not 15 <= len(compact) <= 34:
+        return match.group(0)
+    return "[REDACTED_IBAN]" if _iban_mod97(compact) == 1 else match.group(0)
+
+
 # Order matters: the separated payment-card and government-id forms must be tried
 # before the phone and bare-digit-run patterns, which would otherwise consume part
 # of them and leave the remainder in cleartext.
@@ -16,8 +49,11 @@ SENSITIVE_PATTERNS = [
         "[REDACTED_SECRET]",
     ),
     (re.compile(r"\bBearer\s+[A-Za-z0-9_\-.=]{16,}", re.I), "[REDACTED_SECRET]"),
-    # IBAN: two letters, two check digits, then the country-specific body.
-    (re.compile(r"\b[A-Z]{2}\d{2}[ ]?(?:[A-Z0-9][ ]?){10,30}\b"), "[REDACTED_IBAN]"),
+    # IBAN: issuing country, check digits, and a body that satisfies ISO 7064.
+    # The optional separator sits *before* each character so the match always ends
+    # on an alphanumeric — the old rule swallowed the trailing space and welded
+    # the redaction onto the next word.
+    (_IBAN_CANDIDATE, _redact_iban),
     # Payment cards written in separated groups (13-19 digits total).
     (re.compile(r"\b\d{4}(?:[ -]\d{4}){2,4}\b"), "[REDACTED_ACCOUNT]"),
     # Government ids written as separated triplets (e.g. Canadian SIN) or a US SSN.
@@ -56,7 +92,13 @@ def sanitize_audit_payload(value: Dict[str, Any]) -> Dict[str, Any]:
     sanitized: Dict[str, Any] = {}
     for key, item in value.items():
         lower = key.lower()
-        if any(token in lower for token in ("token", "secret", "password", "bank", "account_number")):
+        # Deliberately specific: a bare "key" would redact field_key, task_key,
+        # case_key, and dedupe_key — the identifiers the audit trail is read by —
+        # and a bare "auth" would redact "author".
+        if any(token in lower for token in (
+            "token", "secret", "password", "passphrase", "bank", "account_number",
+            "api_key", "apikey", "credential", "authorization", "private_key",
+        )):
             sanitized[key] = "[REDACTED]"
         else:
             # Lists previously fell through unredacted, so a secret nested in a list

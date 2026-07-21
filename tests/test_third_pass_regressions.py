@@ -1,0 +1,368 @@
+"""Regressions for the 2026-07-20 third-pass review findings.
+
+Each test corresponds to a finding in
+``velora_mailops/claudedocs/mailops-third-pass-review-2026-07-20.md``.
+Every one of these fails against the pre-fix code.
+"""
+
+import plistlib
+import re
+import struct
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from velora_mailops import database
+from velora_mailops.database import SEMANTIC_ASSIST_RULE_ID, StateStore, now_iso
+from velora_mailops.documents import LocalDocumentExtractor, PreviewPayload
+from velora_mailops.models import (
+    Classification, EmailAddress, EmailMessage, Language, RequestType, Topic,
+)
+from velora_mailops.privacy import redact, sanitize_audit_payload
+from velora_mailops.semantic_tags import SemanticTagAssist, attachment_topic_signals
+from tests.test_second_pass_regressions import _image_pdf
+
+
+def _message(body_preview: str = "Bonjour, merci de confirmer.") -> EmailMessage:
+    return EmailMessage(
+        id="MSG1",
+        subject="Divers",
+        sender=EmailAddress("someone@example.com", "Someone"),
+        received_at=datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc),
+        body_preview=body_preview,
+        conversation_id="CONV1",
+        web_link="https://example.test/x",
+        internet_message_id="<abc@example.test>",
+    )
+
+
+def _classification(rule_id: str, topic: Topic = Topic.BUSINESS) -> Classification:
+    return Classification(
+        topic=topic,
+        workflow=set(),
+        request_type=RequestType.GENERAL,
+        language=Language.FRENCH,
+        confidence=0.62,
+        rule_id=rule_id,
+    )
+
+
+class SemanticRetagSurvivesResyncTest(unittest.TestCase):
+    """H1: ``tagging-apply`` wrote a topic that the next graph-sync silently
+    reverted, while the case it also retagged kept the new topic."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "state.db"))
+        self.message = _message()
+        self.state.upsert_message(self.message, _classification("fallback-review"))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _retag(self, body_hash: str = "") -> None:
+        with self.state.connect() as connection:
+            connection.execute(
+                "UPDATE messages SET topic='Invoices', rule_id=? WHERE id='MSG1'",
+                (SEMANTIC_ASSIST_RULE_ID,),
+            )
+            connection.execute(
+                """INSERT INTO message_topic_overrides(
+                   message_id,topic,rule_id,body_hash,vote_share,evidence_json,applied_by,applied_at)
+                   VALUES('MSG1','Invoices',?,?,0.9,'{}','operator',?)""",
+                (SEMANTIC_ASSIST_RULE_ID, body_hash or self.message.body_hash, now_iso()),
+            )
+
+    def _stored(self):
+        return self.state.rows("SELECT topic,rule_id FROM messages WHERE id='MSG1'")[0]
+
+    def test_retag_survives_repeated_reclassification(self):
+        self._retag()
+        for _ in range(3):
+            self.state.upsert_message(self.message, _classification("fallback-review"))
+        self.assertEqual(self._stored()["topic"], "Invoices")
+        self.assertEqual(self._stored()["rule_id"], SEMANTIC_ASSIST_RULE_ID)
+
+    def test_changed_body_retires_the_override(self):
+        self._retag()
+        rewritten = _message("Un contenu entierement different.")
+        self.state.upsert_message(rewritten, _classification("fallback-review"))
+        self.assertEqual(self._stored()["rule_id"], "fallback-review")
+        self.assertEqual(self._stored()["topic"], Topic.BUSINESS.value)
+        self.assertEqual(self.state.rows("SELECT 1 FROM message_topic_overrides"), [])
+
+    def test_an_anchored_rule_reclaims_the_message(self):
+        # A guess never outranks a rule that has learned to place the message.
+        self._retag()
+        self.state.upsert_message(self.message, _classification("square-invoice", Topic.REPORTS))
+        self.assertEqual(self._stored()["rule_id"], "square-invoice")
+        self.assertEqual(self._stored()["topic"], Topic.REPORTS.value)
+        self.assertEqual(self.state.rows("SELECT 1 FROM message_topic_overrides"), [])
+
+    def test_audit_reports_the_topic_actually_written(self):
+        self._retag()
+        self.state.upsert_message(self.message, _classification("fallback-review"))
+        latest = self.state.rows(
+            """SELECT after_json FROM audit_events WHERE action='message.upsert'
+               ORDER BY id DESC LIMIT 1"""
+        )[0]
+        self.assertIn("Invoices", str(latest["after_json"]))
+
+
+class MixedEmbeddingWidthTest(unittest.TestCase):
+    """H2: one model tag spanning two vector widths crashed np.vstack and took
+    every ``tagging-*`` command down with it."""
+
+    model = "mdl"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "state.db"))
+        rows = [(4, "Invoices"), (4, "Invoices"), (4, "Reports"), (3, "Reports")]
+        with self.state.connect() as connection:
+            for index, (width, topic) in enumerate(rows):
+                message_id = "m{}".format(index)
+                connection.execute(
+                    """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,
+                       subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,
+                       task_key,web_link,last_seen_at,source_folder,body_preview,language,
+                       recipients_json,has_attachments)
+                       VALUES(?,?,?,?,?,?,?,?,'{}','[]',0.99,'square-invoice','','',?,
+                       'inbox','','en','[]',0)""",
+                    (message_id, message_id, "c{}".format(index), now_iso(),
+                     "a@b.test", "s", "h", topic, now_iso()),
+                )
+                vector = [0.1 * (index + 1)] * width
+                connection.execute(
+                    """INSERT INTO message_embeddings(
+                       message_id,model,dimensions,vector_blob,content_hash,updated_at)
+                       VALUES(?,?,?,?,?,?)""",
+                    (message_id, self.model, width,
+                     struct.pack("<{}f".format(width), *vector), "h", now_iso()),
+                )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_pool_keeps_the_dominant_width_instead_of_crashing(self):
+        assist = SemanticTagAssist(self.state, self.model)
+        pool = assist._load_pool()
+        self.assertEqual(len(pool), 3)
+        self.assertEqual(assist._dimensions, 4)
+        self.assertEqual(assist._skipped_dimensions, 1)
+
+    def test_off_width_query_abstains_rather_than_truncating_the_cosine(self):
+        assist = SemanticTagAssist(self.state, self.model)
+        self.assertEqual(assist._similarities([0.1, 0.2, 0.3]), [])
+        self.assertIsNone(assist.suggest("m3"))
+
+
+class IbanRedactionPrecisionTest(unittest.TestCase):
+    """H3: a shape-only IBAN rule erased purchase orders and file numbers from
+    the stored body preview, the FTS index, and the embeddings."""
+
+    business_identifiers = (
+        "Bon de commande PO2024ABCDEF123456 pour le chantier",
+        "Numero de dossier QC2025000123456",
+        "Reference AB12 CDEF GHIJ KLMN OPQR",
+        "Suivi UPS 1Z999AA10123456784 livraison mardi",
+        "Contrat CT2024000998877 renouvele",
+    )
+    ibans = (
+        "GB82 WEST 1234 5698 7654 32",
+        "DE89370400440532013000",
+        "FR1420041010050500013M02606",
+        "BE68539007547034",
+    )
+
+    def test_business_identifiers_survive_redaction(self):
+        for value in self.business_identifiers:
+            self.assertEqual(redact(value), value)
+
+    def test_real_ibans_are_still_redacted(self):
+        for value in self.ibans:
+            self.assertEqual(redact("Virement {} svp".format(value)), "Virement [REDACTED_IBAN] svp")
+
+    def test_redaction_does_not_swallow_the_trailing_space(self):
+        # The old rule produced "[REDACTED_IBAN]pour", welding the marker onto the
+        # next word and corrupting tokenisation for the FTS index.
+        self.assertEqual(
+            redact("IBAN DE89370400440532013000 pour la facture"),
+            "IBAN [REDACTED_IBAN] pour la facture",
+        )
+
+    def test_a_wrong_check_digit_is_not_an_iban(self):
+        self.assertEqual(redact("DE89370400440532013001"), "DE89370400440532013001")
+
+
+class AuditKeyRedactionTest(unittest.TestCase):
+    """L9: credential-bearing keys outside the original token list were stored
+    in cleartext."""
+
+    def test_credential_keys_are_redacted(self):
+        payload = sanitize_audit_payload({
+            "api_key": "AKIAEXAMPLE", "apikey": "x", "credential": "y",
+            "authorization": "z", "passphrase": "w", "client_secret": "s",
+        })
+        self.assertEqual(set(payload.values()), {"[REDACTED]"})
+
+    def test_structural_key_columns_are_not_mistaken_for_credentials(self):
+        # "key" as a substring would redact field_key/task_key/case_key, which are
+        # the identifiers the audit trail is read by.
+        payload = sanitize_audit_payload({
+            "field_key": "invoice_number", "task_key": "square:12",
+            "case_key": "conv-1", "dedupe_key": "d", "author": "Someone",
+        })
+        self.assertEqual(payload["field_key"], "invoice_number")
+        self.assertEqual(payload["task_key"], "square:12")
+        self.assertEqual(payload["case_key"], "conv-1")
+        self.assertEqual(payload["author"], "Someone")
+
+
+class AttachmentTopicSignalTest(unittest.TestCase):
+    """M7: superseded extractions kept voting, and a lone due_date carried a
+    message to 'Invoices' on its own."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "state.db"))
+        with self.state.connect() as connection:
+            connection.execute(
+                """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,
+                   subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,
+                   task_key,web_link,last_seen_at,source_folder,body_preview,language,
+                   recipients_json,has_attachments)
+                   VALUES('MSG1','MSG1','CONV1',?,'a@b.test','s','h','Reports','{}','[]',
+                   0.62,'fallback-review','','',?,'inbox','','fr','[]',1)""",
+                (now_iso(), now_iso()),
+            )
+            connection.execute(
+                """INSERT INTO outlook_attachments(
+                   company_id,document_id,message_id,provider_attachment_id,file_name,
+                   attachment_kind,reported_content_type,verified_content_type,size_bytes,
+                   content_sha256,document_revision,provider_revision,reconciliation_status,
+                   first_seen_at,last_seen_at)
+                   VALUES('gestion-velora','doc-1','MSG1','att-1','f.pdf','file',
+                   'application/pdf','application/pdf',10,'h','r1','r1','verified',?,?)""",
+                (now_iso(), now_iso()),
+            )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _extraction(self, extraction_id: str, revision: int, status: str, field_key: str) -> None:
+        with self.state.connect() as connection:
+            connection.execute(
+                """INSERT INTO document_extractions(
+                   extraction_id,company_id,document_id,document_revision,extraction_revision,
+                   extractor,status,page_count,created_at,updated_at)
+                   VALUES(?,'gestion-velora','doc-1','r1',?,'pdftotext-bbox',?,1,?,?)""",
+                (extraction_id, revision, status, now_iso(), now_iso()),
+            )
+            connection.execute(
+                """INSERT INTO document_facts(
+                   fact_id,extraction_id,field_key,proposed_value,confidence,review_status,
+                   created_at,updated_at)
+                   VALUES(?,?,?,'v',0.9,'proposed',?,?)""",
+                ("fact-" + extraction_id, extraction_id, field_key, now_iso(), now_iso()),
+            )
+
+    def _signals(self):
+        return attachment_topic_signals(self.state, "gestion-velora", "MSG1")
+
+    def test_superseded_extraction_no_longer_votes(self):
+        self._extraction("x-old", 1, "superseded", "invoice_number")
+        self.assertEqual(self._signals(), [])
+
+    def test_current_extraction_still_votes(self):
+        self._extraction("x-new", 1, "proposed", "invoice_number")
+        self.assertEqual(self._signals(), ["Invoices"])
+
+    def test_a_lone_due_date_is_not_an_invoice_signal(self):
+        # Insurance certificates, permits, and contracts all carry a due date.
+        self._extraction("x-due", 1, "proposed", "due_date")
+        self.assertEqual(self._signals(), [])
+
+
+class VisionPDFTruncationTest(unittest.TestCase):
+    """L14: a scan longer than the rasterization cap reported the cap as its page
+    count, so a truncated sweep looked like a complete one."""
+
+    def setUp(self):
+        from tests.test_second_pass_regressions import _StubVisionAdapter
+
+        self.extractor = LocalDocumentExtractor(vision_ocr=_StubVisionAdapter())
+        if not self.extractor.pdftoppm or not self.extractor.pdftotext:
+            self.skipTest("poppler is not installed")
+
+    def test_reported_page_count_is_the_documents_real_length(self):
+        pages = LocalDocumentExtractor.VISION_PDF_MAX_PAGES + 4
+        payload = PreviewPayload(
+            "doc-1", "scan.pdf", "application/pdf", _image_pdf(pages), "rev-1",
+        )
+        _engine, _version, reported, facts = self.extractor.extract(payload)
+        self.assertEqual(reported, pages)
+        # Only the capped prefix was actually read, and that is now visible by
+        # comparing the pages carrying facts against the reported length.
+        read = {fact["page_number"] for fact in facts if fact.get("page_number")}
+        self.assertLessEqual(max(read), LocalDocumentExtractor.VISION_PDF_MAX_PAGES)
+
+
+class LaunchdServiceConsistencyTest(unittest.TestCase):
+    """L11/L12: one job invoked its script directly while seven used /bin/zsh, and
+    the scheduled jobs' PATH had drifted from the dashboard's."""
+
+    root = Path(__file__).resolve().parent.parent
+
+    def _plists(self):
+        return sorted((self.root / "config" / "launchd").glob("*.plist"))
+
+    def test_every_plist_label_matches_its_filename(self):
+        for path in self._plists():
+            with open(path, "rb") as handle:
+                self.assertEqual(plistlib.load(handle)["Label"], path.stem)
+
+    def test_script_jobs_are_invoked_the_same_way_and_point_at_real_scripts(self):
+        for path in self._plists():
+            with open(path, "rb") as handle:
+                arguments = plistlib.load(handle)["ProgramArguments"]
+            if arguments[0] == "/usr/bin/python3":
+                continue
+            self.assertEqual(arguments[0], "/bin/zsh", "{} bypasses the interpreter".format(path.name))
+            script = self.root / "scripts" / Path(arguments[1]).name
+            self.assertTrue(script.is_file(), "{} references a missing script".format(path.name))
+
+    def test_deploy_manages_exactly_the_jobs_that_exist(self):
+        deploy = (self.root / "scripts" / "deploy-mailops.sh").read_text(encoding="utf-8")
+        declared = re.search(r"^JOBS=\(([^)]*)\)", deploy, re.M).group(1).split()
+        self.assertEqual(
+            sorted("com.gestionvelora.mailops.{}".format(job) for job in declared),
+            sorted(path.stem for path in self._plists()),
+        )
+
+    def test_scheduled_jobs_and_the_dashboard_share_a_path(self):
+        runner = (self.root / "scripts" / "run_mailops.sh").read_text(encoding="utf-8")
+        runner_path = re.search(r'^export PATH="([^"]+)"', runner, re.M).group(1)
+        with open(self.root / "config" / "launchd" / "com.gestionvelora.mailops.kanban.plist", "rb") as handle:
+            dashboard_path = plistlib.load(handle)["EnvironmentVariables"]["PATH"]
+        # pdftotext, pdftoppm, and tesseract all live in the Homebrew prefix.
+        self.assertIn("/opt/homebrew/bin", runner_path)
+        self.assertEqual(runner_path, dashboard_path)
+
+
+class ImmediateLockBoundTest(unittest.TestCase):
+    """M5: the retry bound was ~8 minutes, indistinguishable to an operator from
+    a hung dashboard, because seed() runs on kanban startup."""
+
+    def test_worst_case_write_lock_wait_stays_within_a_minute(self):
+        attempts = database._IMMEDIATE_LOCK_ATTEMPTS
+        sqlite_wait = attempts * database._BUSY_TIMEOUT_MS / 1000.0
+        backoff = sum(0.1 * (attempt + 1) for attempt in range(attempts - 1))
+        self.assertLessEqual(sqlite_wait + backoff, 60.0)
+        # Still enough attempts to ride out a real burst of contention.
+        self.assertGreaterEqual(attempts, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

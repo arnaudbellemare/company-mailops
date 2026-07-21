@@ -1396,6 +1396,20 @@ ON call_outcome_proposals(company_id,call_id,status,updated_at);
 """
 
 
+SEMANTIC_TAG_SCHEMA_MIGRATION_7 = """
+CREATE TABLE IF NOT EXISTS message_topic_overrides (
+    message_id TEXT PRIMARY KEY,
+    topic TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    vote_share REAL NOT NULL DEFAULT 0.0,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    applied_by TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);
+"""
+
+
 SCHEMA_MIGRATIONS = (
     (1, "canonical-sales-model", SALES_SCHEMA_MIGRATION_1),
     (2, "conversational-mcp-executions", MCP_SCHEMA_MIGRATION_2),
@@ -1403,12 +1417,28 @@ SCHEMA_MIGRATIONS = (
     (4, "document-workspace-attachments", DOCUMENT_WORKSPACE_SCHEMA_MIGRATION_4),
     (5, "secure-document-evidence-review", DOCUMENT_EVIDENCE_SCHEMA_MIGRATION_5),
     (6, "approval-first-call-operations", CALL_OPS_SCHEMA_MIGRATION_6),
+    (7, "operator-semantic-tag-overrides", SEMANTIC_TAG_SCHEMA_MIGRATION_7),
 )
 
 
+#: The rule verdicts an operator-applied semantic tag is allowed to replace. An
+#: anchored rule is never overridden — if the classifier stops returning one of
+#: these, the rules have learned something the assist was only guessing at, and
+#: the rule wins.
+ASSIST_OVERRIDABLE_RULE_IDS = frozenset({"fallback-review"})
+#: Marks a topic an operator applied through ``tagging-apply``.
+SEMANTIC_ASSIST_RULE_ID = "semantic-assist"
+
+
 #: Times to retry acquiring the write lock for an immediate transaction before
-#: giving up. Bounded so a genuinely wedged database still surfaces an error.
-_IMMEDIATE_LOCK_ATTEMPTS = 40
+#: giving up. Each attempt already waits out the full ``busy_timeout`` below, so
+#: the retries exist only for the case where that wait is itself exhausted — four
+#: of them bound the total at roughly 40 s. Forty attempts bounded it at ~8
+#: minutes instead, which is not a failure an operator can distinguish from a
+#: hung dashboard: ``AgentSupervisor.seed()`` runs on kanban startup.
+_IMMEDIATE_LOCK_ATTEMPTS = 4
+#: Milliseconds SQLite itself waits for a contended write lock per attempt.
+_BUSY_TIMEOUT_MS = 10000
 
 
 def amounts_differ(stored: Any, current: Any) -> bool:
@@ -1442,7 +1472,7 @@ class StateStore:
         connection = sqlite3.connect(str(self.path), timeout=10.0)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA busy_timeout=10000")
+        connection.execute("PRAGMA busy_timeout={}".format(_BUSY_TIMEOUT_MS))
         if immediate:
             # A transaction that SELECTs and then writes takes a read snapshot first
             # and only upgrades to a write on the INSERT. In WAL mode that upgrade
@@ -1686,14 +1716,44 @@ class StateStore:
                 ),
             )
 
+    def _effective_topic(
+        self, connection: sqlite3.Connection, message: EmailMessage, classification: Classification
+    ) -> Tuple[str, str]:
+        """Topic and rule to persist, honouring an operator's semantic retag.
+
+        Re-classification runs on every sync, so without this an operator's
+        ``tagging-apply`` verdict was overwritten by the fallback rule within the
+        next quarter hour while the case it also retagged kept the new topic —
+        message and case silently disagreed. The override survives only while it
+        is still the best answer: a changed body or a rule that now claims the
+        message confidently retires it.
+        """
+        override = connection.execute(
+            "SELECT topic,rule_id,body_hash FROM message_topic_overrides WHERE message_id=?",
+            (message.id,),
+        ).fetchone()
+        if not override:
+            return classification.topic.value, classification.rule_id
+        stale = (
+            override["body_hash"] != message.body_hash
+            or classification.rule_id not in ASSIST_OVERRIDABLE_RULE_IDS
+        )
+        if stale:
+            connection.execute(
+                "DELETE FROM message_topic_overrides WHERE message_id=?", (message.id,)
+            )
+            return classification.topic.value, classification.rule_id
+        return str(override["topic"]), str(override["rule_id"])
+
     def upsert_message(self, message: EmailMessage, classification: Classification) -> bool:
         with self.connect() as connection:
             previous = connection.execute("SELECT * FROM messages WHERE id=?", (message.id,)).fetchone()
+            topic, rule_id = self._effective_topic(connection, message, classification)
             payload = (
                 message.id, message.stable_identity, message.conversation_id, message.received_at.isoformat(),
-                message.sender.address, message.subject, message.body_hash, classification.topic.value,
+                message.sender.address, message.subject, message.body_hash, topic,
                 json.dumps(sorted(x.value for x in classification.workflow)), json.dumps(message.categories), classification.confidence,
-                classification.rule_id, classification.task_key, message.web_link, now_iso(), message.source_folder,
+                rule_id, classification.task_key, message.web_link, now_iso(), message.source_folder,
                 redact(message.body_preview[:2000]), classification.language.value,
                 json.dumps(sorted({recipient.address for recipient in message.recipients if recipient.address})),
                 int(message.has_attachments),
@@ -1707,7 +1767,7 @@ class StateStore:
         self.record_audit(
             "message.upsert", "message", message.id,
             dict(previous) if previous else {},
-            {"topic": classification.topic.value, "workflow": sorted(x.value for x in classification.workflow), "rule": classification.rule_id},
+            {"topic": topic, "workflow": sorted(x.value for x in classification.workflow), "rule": rule_id},
         )
         return previous is None or previous["body_hash"] != message.body_hash
 

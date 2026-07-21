@@ -903,9 +903,15 @@ class LocalDocumentExtractor:
 
     def extract(self, payload: PreviewPayload) -> Tuple[str, str, int, List[Dict[str, Any]]]:
         primary_error = ""
+        # pdftotext emits a <page> element per page even when a scan carries no
+        # text layer, so the failed text pass still tells us how long the document
+        # really is. Keeping it makes the vision lane's rasterization cap visible:
+        # a 40-page scan reports 40 pages with facts only for the first ten.
+        document_pages = 0
         try:
             if payload.content_type == "application/pdf":
                 words, pages = self._pdf_words(payload.content)
+                document_pages = pages
                 engine = "pdftotext-bbox"
                 version = self._binary_version(self.pdftotext)
             elif payload.content_type.startswith("image/"):
@@ -926,7 +932,7 @@ class LocalDocumentExtractor:
         # Scanned PDFs are rasterized page by page so they can take this lane too.
         if self.vision_ocr.status()["available"]:
             if payload.content_type == "application/pdf":
-                engine, version, pages, words = self._vision_pdf(payload)
+                engine, version, pages, words = self._vision_pdf(payload, document_pages)
             else:
                 engine, version, pages, words = self.vision_ocr.extract(payload)
             return engine, version, pages, self._facts(words)
@@ -941,8 +947,15 @@ class LocalDocumentExtractor:
     #: the truncation is visible in the returned page count.
     VISION_PDF_MAX_PAGES = 10
 
-    def _vision_pdf(self, payload: PreviewPayload) -> Tuple[str, str, int, List[WordBox]]:
-        """Rasterize a scanned PDF and run each page through the vision lane."""
+    def _vision_pdf(
+        self, payload: PreviewPayload, document_pages: int = 0
+    ) -> Tuple[str, str, int, List[WordBox]]:
+        """Rasterize a scanned PDF and run each page through the vision lane.
+
+        ``document_pages`` is the document's real length, taken from the text pass
+        that found nothing. It is reported as the page count so a truncated sweep
+        is distinguishable from a document that genuinely ends at the cap.
+        """
         if not self.pdftoppm:
             raise ValueError("Local PDF rasterization is not installed")
         page_images = self._pdf_page_images(payload.content, self.VISION_PDF_MAX_PAGES)
@@ -968,7 +981,7 @@ class LocalDocumentExtractor:
             )
         if not words:
             raise ValueError("Local vision OCR found no readable text in the PDF")
-        return engine, version, len(page_images), words
+        return engine, version, max(document_pages, len(page_images)), words
 
     def _pdf_page_images(self, content: bytes, max_pages: int) -> List[bytes]:
         with tempfile.TemporaryDirectory(prefix="mailops-raster-") as directory:

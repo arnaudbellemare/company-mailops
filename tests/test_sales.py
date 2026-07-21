@@ -64,6 +64,7 @@ class CanonicalSalesModelTests(unittest.TestCase):
             (4, "document-workspace-attachments"),
             (5, "secure-document-evidence-review"),
             (6, "approval-first-call-operations"),
+            (7, "operator-semantic-tag-overrides"),
         ])
         names = {
             item["name"] for item in self.state.rows(

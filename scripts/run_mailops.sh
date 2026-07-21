@@ -4,7 +4,11 @@ set -eu
 ROOT="${0:A:h:h}"
 BEADS_WORKSPACE="/Users/cno/Documents/Codex/2026-07-16/outlook-email-plugin-outlook-email-openai"
 export PYTHONPATH="$ROOT"
-export PATH="/Users/cno/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# /opt/homebrew/bin carries pdftotext, pdftoppm, and tesseract. documents.py
+# hardcodes a fallback to that directory for exactly those three, but nothing
+# else does — keep the scheduled jobs' PATH matching the dashboard's so the next
+# tool added does not silently go missing only on the schedule.
+export PATH="/opt/homebrew/bin:/Users/cno/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export MS_GRAPH_TENANT_ID="083236bf-8a33-410c-8ebf-d5bc09b53f12"
 export MS_GRAPH_CLIENT_ID="8865e8b7-955e-463f-bc43-702d3efa4021"
 

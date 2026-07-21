@@ -6,6 +6,7 @@
   <string>com.gestionvelora.mailops.autopilots</string>
   <key>ProgramArguments</key>
   <array>
+    <string>/bin/zsh</string>
     <string>/Users/cno/Library/Application Support/GestionVeloraMailOps/scripts/run_mailops.sh</string>
     <string>autopilots</string>
   </array>

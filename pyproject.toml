@@ -14,3 +14,9 @@ velora-mailops = "velora_mailops.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["velora_mailops*"]
+
+# The dashboard resolves its assets next to the module (kanban.py's STATIC_ROOT).
+# setuptools ships only .py by default, so without this an installed package
+# serves 404 for /, /app.js, and /styles.css.
+[tool.setuptools.package-data]
+velora_mailops = ["web/*"]

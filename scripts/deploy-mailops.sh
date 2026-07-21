@@ -34,15 +34,41 @@ rsync -a --delete "$ROOT/scripts/" "$DEST_ROOT/scripts/"
 rsync -a --delete "$ROOT/config/" "$DEST_ROOT/config/"
 echo "$COMMIT $(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$DEST_ROOT/velora_mailops/DEPLOYED"
 
+# Apply schema migrations here, deliberately, rather than letting whichever
+# process opens the database first win the race. StateStore.initialize() skips
+# straight to a read when the database is already current, but an out-of-date one
+# takes the write-heavy rebuild path — and several services may boot at once.
+# This also takes the pre-migration backup that the racing path never would.
+DB="$DEST_ROOT/var/mailops.db"
+if [[ -f "$DB" ]]; then
+  echo "== applying schema migrations =="
+  "$DEST_ROOT/scripts/migrate-mailops-schema.sh" \
+    --db "$DB" \
+    --backup "$DEST_ROOT/var/backups/pre-migration-$(date -u +%Y%m%d-%H%M%S).db" \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); print("  integrity={} version={}".format(d["integrity"], d["schema_versions"][-1]["version"]))'
+fi
+
 echo "== installing launchd services =="
 UID_NUM="$(id -u)"
+# launchd holds the job definition it was bootstrapped with, not the file on
+# disk. Copying an edited plist over an already-loaded label therefore changes
+# nothing until the next logout — a schedule or environment change deploys
+# silently and never takes effect. Compare first, and re-bootstrap what changed.
 for job in "${JOBS[@]}"; do
   label="com.gestionvelora.mailops.$job"
   plist="$ROOT/config/launchd/$label.plist"
   [[ -f "$plist" ]] || { echo "  missing $plist" >&2; continue; }
-  cp "$plist" "$AGENTS/$label.plist"
-  if ! launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1; then
-    launchctl bootstrap "gui/$UID_NUM" "$AGENTS/$label.plist" && echo "  bootstrapped $label"
+  installed="$AGENTS/$label.plist"
+  if launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1; then
+    if cmp -s "$plist" "$installed"; then
+      continue
+    fi
+    cp "$plist" "$installed"
+    launchctl bootout "gui/$UID_NUM/$label" 2>/dev/null || true
+    launchctl bootstrap "gui/$UID_NUM" "$installed" && echo "  reloaded $label (definition changed)"
+  else
+    cp "$plist" "$installed"
+    launchctl bootstrap "gui/$UID_NUM" "$installed" && echo "  bootstrapped $label"
   fi
 done
 

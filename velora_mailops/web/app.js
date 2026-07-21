@@ -56,6 +56,11 @@
     setTimeout(() => node.remove(), 2800);
   }
 
+  function isReplaySafe(path, method) {
+    if (method !== "POST") return true;
+    return !path.endsWith("/extract");
+  }
+
   async function api(path, options = {}) {
     const headers = { ...(options.headers || {}) };
     if (options.method === "POST") {
@@ -74,6 +79,12 @@
       // A refused connection (the local service briefly restarting) rejects the
       // fetch rather than returning a status. Wait a moment and retry once, and
       // re-mint the token in case the restart rotated it.
+      //
+      // A rejected fetch cannot distinguish "never arrived" from "arrived, then
+      // the server died before answering", so only replay requests that are safe
+      // to run twice. Every board mutation sets state to a given value and is
+      // idempotent; /extract creates a new extraction revision and is not.
+      if (!isReplaySafe(path, options.method)) throw networkError;
       await new Promise((resolve) => setTimeout(resolve, 900));
       if (options.method === "POST") {
         const session = await fetch("/api/session", { cache: "no-store" }).catch(() => null);

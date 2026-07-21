@@ -7,10 +7,13 @@ embedding. This module votes a topic for weakly-classified messages using their
 nearest confidently-classified neighbours, and treats attachment facts extracted by
 the document lane (an invoice number or amount) as a finance signal.
 
-Approval posture: the assist never rewrites a tag by itself. It runs in shadow —
-producing suggestions with neighbour evidence, recorded for review — until the
-operator enables production via ``tagging-configure``. Even then it only upgrades
-messages the rules sent to fallback; anchored rule verdicts are never overridden.
+Approval posture: the assist never rewrites a tag by itself and is never
+scheduled. ``tagging-evaluate`` and ``tagging-review`` are read-only; the only
+write path is ``tagging-apply``, which an operator invokes explicitly with
+``--by`` and which audits every change with its neighbour evidence. It only
+upgrades messages the rules sent to fallback; anchored rule verdicts are never
+overridden, and an applied tag is retired automatically once the body changes or
+a rule starts claiming the message (see ``StateStore._effective_topic``).
 """
 
 from __future__ import annotations
@@ -21,7 +24,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import math
 
-from .database import StateStore, now_iso
+from .database import (
+    ASSIST_OVERRIDABLE_RULE_IDS,
+    SEMANTIC_ASSIST_RULE_ID,
+    StateStore,
+    now_iso,
+)
 from .retrieval import _cosine, _unpack_vector
 
 
@@ -36,8 +44,9 @@ except Exception:  # pragma: no cover
 
 #: Rules whose verdicts are trustworthy enough to serve as kNN labels.
 LABEL_MIN_CONFIDENCE = 0.9
-#: The assist only speaks about messages the rules could not place.
-ASSIST_RULE_IDS = {"fallback-review"}
+#: The assist only speaks about messages the rules could not place. Shared with
+#: the store so the write path and the survival rule cannot drift apart.
+ASSIST_RULE_IDS = ASSIST_OVERRIDABLE_RULE_IDS
 #: A suggestion requires this much weighted agreement among neighbours.
 DEFAULT_VOTE_THRESHOLD = 0.7
 DEFAULT_NEIGHBOURS = 12
@@ -89,6 +98,8 @@ class SemanticTagAssist:
         self._norms = None
         self._topic_counts: Dict[str, int] = {}
         self._topic_domains: Dict[str, set] = {}
+        self._dimensions = 0
+        self._skipped_dimensions = 0
 
     # -- label pool -------------------------------------------------------
 
@@ -104,11 +115,19 @@ class SemanticTagAssist:
                  AND m.source_folder NOT IN ('sentitems','sent items','sent')""",
             (self.model, LABEL_MIN_CONFIDENCE),
         )
-        pool = []
-        for row in rows:
-            if row["rule_id"] in ASSIST_RULE_IDS:
-                continue
-            pool.append(dict(row))
+        candidates = [dict(row) for row in rows if row["rule_id"] not in ASSIST_RULE_IDS]
+        # One model tag can span two vector widths: re-pulling an Ollama model
+        # only re-embeds messages whose *content* changed, so rows embedded by the
+        # previous revision keep their old width. Mixing them crashes np.vstack
+        # outright, and silently truncates the dot product in the pure-Python
+        # lane. Keep the width the bulk of the corpus agrees on and drop the rest,
+        # exactly as the retriever does.
+        widths: Dict[int, int] = {}
+        for row in candidates:
+            widths[int(row["dimensions"])] = widths.get(int(row["dimensions"]), 0) + 1
+        self._dimensions = max(widths.items(), key=lambda item: item[1])[0] if widths else 0
+        pool = [row for row in candidates if int(row["dimensions"]) == self._dimensions]
+        self._skipped_dimensions = len(candidates) - len(pool)
         self._pool = pool
         # Reports alone is ~62% of the anchors; unweighted votes drag every
         # ambiguous human conversation toward the biggest machine-mail cluster.
@@ -138,7 +157,9 @@ class SemanticTagAssist:
 
     def _similarities(self, vector: Sequence[float]) -> List[Tuple[int, float]]:
         pool = self._load_pool()
-        if not pool:
+        if not pool or len(vector) != self._dimensions:
+            # A query embedded at a different width than the pool carries no
+            # comparable geometry; abstaining beats a truncated cosine.
             return []
         if np is not None and self._matrix is not None:
             query = np.nan_to_num(
@@ -248,17 +269,24 @@ class SemanticTagAssist:
 
 
 def attachment_topic_signals(state: StateStore, company_id: str, message_id: str) -> List[str]:
-    """Topics implied by reviewed-or-proposed facts on the message's attachments."""
+    """Topics implied by reviewed-or-proposed facts on the message's attachments.
+
+    Superseded extractions are excluded: a re-extraction retires the previous
+    revision, and its facts must stop voting with it. ``due_date`` is deliberately
+    not an invoice signal on its own — insurance certificates, permits, and
+    contracts all carry one — so it only corroborates an invoice number or amount.
+    """
     rows = state.rows(
         """SELECT f.field_key FROM document_facts f
            JOIN document_extractions x ON x.extraction_id=f.extraction_id
            JOIN outlook_attachments a
              ON a.company_id=x.company_id AND a.document_id=x.document_id
-           WHERE a.company_id=? AND a.message_id=? AND f.review_status IN ('proposed','approved')""",
+           WHERE a.company_id=? AND a.message_id=? AND f.review_status IN ('proposed','approved')
+             AND x.status <> 'superseded'""",
         (company_id, message_id),
     )
     keys = {str(row["field_key"]) for row in rows}
-    if keys & {"invoice_number", "amount", "due_date"}:
+    if keys & {"invoice_number", "amount"}:
         return ["Invoices"]
     return []
 
@@ -316,29 +344,57 @@ def apply_suggestions(
     """
     report = review_fallback(state, company_id, model, limit, neighbours, vote_threshold)
     applied = []
+    timestamp = now_iso()
     for item in report["suggestions"]:
         message_id = item["message_id"]
-        with state.connect() as connection:
+        with state.connect(immediate=True) as connection:
             row = connection.execute(
-                "SELECT topic, rule_id, conversation_id FROM messages WHERE id=?", (message_id,)
+                "SELECT topic, rule_id, conversation_id, body_hash FROM messages WHERE id=?",
+                (message_id,),
             ).fetchone()
             if not row or row["rule_id"] not in ASSIST_RULE_IDS:
                 continue
+            # Re-read rather than trusting the suggestion: the message may have
+            # been re-classified between the review and the apply, and the audit
+            # must name the topic actually replaced.
+            previous_topic = str(row["topic"] or "")
             connection.execute(
-                "UPDATE messages SET topic=?, rule_id='semantic-assist' WHERE id=?",
-                (item["suggested_topic"], message_id),
+                "UPDATE messages SET topic=?, rule_id=? WHERE id=?",
+                (item["suggested_topic"], SEMANTIC_ASSIST_RULE_ID, message_id),
+            )
+            # Recorded in the same transaction as the retag: re-classification
+            # runs on every sync and would otherwise restore the fallback verdict
+            # within the quarter hour, leaving the case below retagged and the
+            # message not.
+            connection.execute(
+                """INSERT INTO message_topic_overrides(
+                   message_id,topic,rule_id,body_hash,vote_share,evidence_json,applied_by,applied_at)
+                   VALUES(?,?,?,?,?,?,?,?)
+                   ON CONFLICT(message_id) DO UPDATE SET
+                   topic=excluded.topic,rule_id=excluded.rule_id,body_hash=excluded.body_hash,
+                   vote_share=excluded.vote_share,evidence_json=excluded.evidence_json,
+                   applied_by=excluded.applied_by,applied_at=excluded.applied_at""",
+                (
+                    message_id, item["suggested_topic"], SEMANTIC_ASSIST_RULE_ID,
+                    str(row["body_hash"] or ""), float(item["vote_share"]),
+                    json.dumps(
+                        {"neighbours": item["neighbours"], "signals": item["signals"]},
+                        sort_keys=True,
+                    ),
+                    actor, timestamp,
+                ),
             )
             connection.execute(
                 """UPDATE cases SET topic=?, updated_at=? WHERE conversation_id=?
                    AND topic=?""",
                 (
-                    item["suggested_topic"], now_iso(),
-                    str(row["conversation_id"] or ""), str(row["topic"] or ""),
+                    item["suggested_topic"], timestamp,
+                    str(row["conversation_id"] or ""), previous_topic,
                 ),
             )
         state.record_audit(
             "tagging.semantic.apply", "message", message_id,
-            {"topic": item["current_topic"]},
+            {"topic": previous_topic},
             {
                 "topic": item["suggested_topic"], "vote_share": item["vote_share"],
                 "neighbours": item["neighbours"], "signals": item["signals"],
@@ -346,7 +402,7 @@ def apply_suggestions(
             actor=actor, company_id=company_id,
         )
         applied.append({
-            "message_id": message_id, "from": item["current_topic"],
+            "message_id": message_id, "from": previous_topic,
             "to": item["suggested_topic"], "vote_share": item["vote_share"],
         })
     return {

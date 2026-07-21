@@ -1,0 +1,163 @@
+# MailOps Third-Pass Review — 2026-07-20
+
+> **STATUS: all findings below are fixed** on `fix/review-findings`. Regression
+> coverage lives in `tests/test_third_pass_regressions.py` (21 tests); the full
+> suite is **224 passing** (was 203). Each fix was reproduced against the pre-fix
+> code before being applied — the reproductions are quoted inline below.
+
+Third fresh-eyes pass, run after the wave-1/wave-2 fixes and the three commits
+that followed them (`271361b` tiles, `bae2a0b` semantic tags, `8b164cf`/`6c34c95`
+DB locks). Reviewed against the prior two passes: **every item here is new.**
+
+The pass deliberately weighted the newest code, on the theory that it had the
+least review behind it. That turned out to be exactly where the defects were:
+four of the eight non-trivial findings are in `semantic_tags.py`, which had never
+been reviewed at all.
+
+---
+
+## HIGH
+
+### H1. `tagging-apply` was undone by the next sync, and split the case from its message
+`semantic_tags.apply_suggestions` wrote `topic` + `rule_id='semantic-assist'`,
+but `upsert_message`'s `ON CONFLICT(id) DO UPDATE` re-applied the classifier's
+verdict, and `engine.process_message` re-classifies unconditionally on every
+pass. The launchd `sync` job runs every 900 s over the newest 100 messages, so a
+retag reverted inside a quarter hour; `backfill` reverted all of them.
+
+```
+1. after first sync   : {'topic': 'Business / Partnerships', 'rule_id': 'fallback-review'}
+2. after tagging-apply: {'topic': 'Invoices', 'rule_id': 'semantic-assist'}
+3. after next sync    : {'topic': 'Business / Partnerships', 'rule_id': 'fallback-review'}
+```
+
+Worse than a no-op: the `cases` topic that `apply_suggestions` also wrote was
+*not* reverted, so message and case disagreed permanently, and the audit trail
+described a change that no longer existed.
+
+**Fix:** new `message_topic_overrides` table (schema migration 7) written in the
+same transaction as the retag, and `StateStore._effective_topic` consulted by
+`upsert_message`. The override survives re-classification but retires itself when
+the body changes or when a rule outside `ASSIST_OVERRIDABLE_RULE_IDS` starts
+claiming the message — a guess never outranks a rule that has learned to place it.
+`ASSIST_RULE_IDS` now aliases the store's constant so the write path and the
+survival rule cannot drift apart.
+
+### H2. Mixed embedding widths crashed every `tagging-*` command
+`retrieval.py` filters `row["dimensions"] == len(query_vector)` on both its numpy
+and pure-Python paths — that filter was itself a fix from the first pass.
+`semantic_tags.py` reintroduced the defect with no filter at all:
+
+```
+CRASH: ValueError all the input array dimensions except for the concatenation axis
+must match exactly, but along dimension 1, the array at index 0 has size 4 and the
+array at index 2 has size 3
+```
+
+Reachable because `EmbeddingIndexer.index` only re-embeds rows whose *content*
+changed: re-pulling an Ollama model under the same tag leaves the corpus split
+across two widths. Without numpy it was worse — `_cosine` zips mismatched vectors
+and returns a silently truncated similarity rather than failing.
+
+**Fix:** `_load_pool` keeps the width the bulk of the corpus agrees on and counts
+what it dropped (`_skipped_dimensions`); `_similarities` abstains when the query
+width disagrees.
+
+### H3. `redact()` erased business identifiers from the searchable corpus
+The IBAN rule was shape-only, and `upsert_message` stores `redact(body_preview)`
+— the text that feeds `messages_fts` *and* the embedding index:
+
+```
+'Bon de commande PO2024ABCDEF123456 pour le chantier' -> 'Bon de commande [REDACTED_IBAN]pour le chantier'
+'Numero de dossier QC2025000123456'                   -> 'Numero de dossier [REDACTED_IBAN]'
+```
+
+Purchase orders and file numbers are the tokens this mailbox is searched by, and
+they were gone from storage. The rule also swallowed the trailing space, welding
+the marker onto the next word and corrupting tokenisation.
+
+**Fix:** the candidate must carry an IBAN-issuing country code and satisfy the
+ISO 7064 mod-97 check, making a false positive a ~1-in-9700 event instead of a
+routine one. The optional separator now sits *before* each character so a match
+always ends on an alphanumeric. Classification was never affected — rules run on
+the live message, before redaction.
+
+---
+
+## MEDIUM
+
+- **M4 `deploy-mailops.sh`** copied edited plists over already-loaded labels and
+  skipped `bootstrap`, so schedule and environment changes deployed silently and
+  took effect only at next logout. Now compares first and re-bootstraps what
+  changed.
+- **M5 `connect(immediate=True)`** bounded the write-lock wait at **478 s** — 40
+  attempts each waiting out a 10 s `busy_timeout`, plus 82 s of backoff. Since
+  `AgentSupervisor.seed()` runs at kanban startup, that is indistinguishable to an
+  operator from a hung dashboard. Now 4 attempts, ~41 s worst case, with the
+  budget asserted in a test.
+- **M6** the module docstring described a `tagging-configure` gate that **does not
+  exist**; `tagging-apply` writes immediately. Misstating the approval posture of
+  a write path is the one documentation error this codebase cannot afford.
+  Rewritten to describe what the three commands actually do.
+- **M7 `attachment_topic_signals`** let superseded extractions keep voting, and
+  treated a lone `due_date` as an invoice signal strong enough to carry a message
+  on its own — insurance certificates, permits, and contracts all carry one. Now
+  filters `status <> 'superseded'` and requires an invoice number or amount.
+- **M8 `pyproject.toml`** declared no package data, so a wheel install shipped no
+  `web/` and the dashboard served 404 for `/`, `/app.js`, `/styles.css`. Latent
+  (production deploys by rsync) but the project advertises a console script.
+
+## LOW
+
+- **L9** `sanitize_audit_payload` missed `api_key`/`credential`/`authorization`.
+  Added — deliberately *not* a bare `key` (would redact `field_key`, `task_key`,
+  `case_key`) or bare `auth` (would redact `author`), both now asserted.
+- **L10** `cli.py` `tagging_shared = dict(default=None)` was dead. Removed.
+- **L11** `run_mailops.sh` PATH omitted `/opt/homebrew/bin` while the dashboard
+  plist included it. Harmless only because `documents.py` hardcodes a fallback for
+  exactly three binaries; `focr` has none. Now matched, and the parity is asserted.
+- **L12** `autopilots.plist` invoked its script directly while the other seven
+  used `/bin/zsh` — one `chmod` away from the launchd exit 2 the system review
+  already saw once. Now uniform, and asserted across all plists.
+- **L13** `apply_suggestions` audited the suggestion's `current_topic` rather than
+  the topic actually replaced. Now re-reads inside the transaction.
+- **L14** a scan longer than the 10-page rasterization cap reported the cap as its
+  page count, so a truncated sweep looked complete. `pdftotext -bbox` emits a
+  `<page>` element per page even with no text layer (verified: 14 pages, 0 words
+  on a textless PDF), so the real length was already available and discarded —
+  now threaded into `_vision_pdf`.
+- **L15** the dashboard's network-error retry replayed POSTs. A rejected `fetch`
+  cannot distinguish "never arrived" from "arrived, then the server died", so
+  `/extract` — the one non-idempotent route, it creates an extraction revision —
+  is no longer replayed.
+
+---
+
+## Checked and sound — verified, not assumed
+
+Several of these looked like defects until tested:
+
+- **pdftoppm page ordering.** `sorted()` over `page-1…page-10` would mis-order
+  pages and corrupt the citation chain. Tested at the boundary: padding tracks the
+  *document's* page count, and the 10-page cap means the unpadded case never
+  exceeds 9 files. Correct in both directions.
+- **Unread request body on a failed token check** cannot desync the connection:
+  `protocol_version` stays HTTP/1.0, so connections close per response.
+- **Partially-applied migrations** are safe to re-run — all but #4 are
+  `IF NOT EXISTS`, and #4 is special-cased in Python behind `PRAGMA table_info`.
+- **The v6→v7 upgrade** was rehearsed against a database built by the pre-fix
+  code: migration applies, `integrity_check` ok, re-opening is a no-op.
+- Compiles clean under the actual runtime (3.9.6); no bare `except:`, mutable
+  default arguments, naive `datetime.now()`, `utcnow`, `assert`, or TODOs; no
+  committed secrets.
+- The two headline gaps from the system review are genuinely closed: the deployed
+  tree is byte-identical to HEAD, and all 8 launchd jobs report last exit 0.
+
+## Still open
+
+Unchanged from the second pass: the deferred-defect list (audit rows in a
+separate transaction, attachment replacement with identical name/type/size,
+sales-sync cursor freeze, missing `receivedDateTime`, probability `1` ambiguity),
+plus the standing decisions — multi-tenant posture, send path, first real CRM
+integration, CallOps telephony, CI, and JS tests. `web/app.js` still has no test
+coverage, which is why L15 is asserted only by reading.
