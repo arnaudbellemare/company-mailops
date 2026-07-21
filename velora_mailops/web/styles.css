@@ -45,6 +45,31 @@ button, a, select { -webkit-tap-highlight-color: transparent; }
 button { color: inherit; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--cobalt); outline-offset: 2px; }
 
+/* Dropdowns: one treatment everywhere. appearance:none strips the OS chrome;
+   the chevron is our own. Context rules below size it, and deliberately set
+   background-color rather than the background shorthand — the shorthand would
+   erase this image. */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  background-color: var(--sheet);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%234c5754' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  padding: 8px 30px 8px 10px;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: border-color .16s var(--ease), background-color .16s var(--ease), box-shadow .16s var(--ease);
+}
+select:hover:not(:disabled) { border-color: var(--rule-strong); background-color: var(--control); }
+select:focus { border-color: rgba(17,103,197,.48); box-shadow: 0 0 0 3px rgba(17,103,197,.09); }
+select:disabled { opacity: .45; cursor: not-allowed; }
+
+
 .mobile-topbar, .mobile-field-sales, .mobile-tabbar { display: none; }
 
 .app-shell { display: grid; grid-template-columns: var(--rail-width) minmax(0, 1fr); height: 100vh; }
@@ -175,7 +200,7 @@ button.docket-cell:hover { background: var(--control); }
 .document-toolbar { display: flex; align-items: center; gap: 8px; padding: 0 22px 10px; }
 .document-search { width: min(430px, 38vw); background: var(--sheet); border-color: var(--rule); }
 .document-type-filter { min-height: 32px; display: flex; align-items: center; gap: 7px; padding: 0 8px; border: 1px solid var(--rule); border-radius: 7px; background: var(--sheet); color: var(--ink-tertiary); font-size: 10px; }
-.document-type-filter select { max-width: 150px; border: 0; outline: 0; background: transparent; color: var(--ink); font-size: 11px; }
+.document-type-filter select { max-width: 150px; border: 0; outline: 0; background-color: transparent; background-position: right 4px center; padding: 4px 20px 4px 4px; color: var(--ink); font-size: 11px; border-radius: 4px; }
 .document-toolbar .safe-mode { margin-left: auto; }
 .document-browser { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 26vw); border-top: 1px solid var(--rule); background: var(--paper); }
 /* grid-auto-rows must be explicit: with the container's definite height, WebKit
@@ -267,7 +292,7 @@ button.docket-cell:hover { background: var(--control); }
 .evidence-viewer-controls button { width: 28px; padding: 0; }
 .evidence-viewer-controls label { display: flex; align-items: center; gap: 4px; color: var(--ink-tertiary); font-size: 9px; white-space: nowrap; }
 .evidence-viewer-controls input { width: 34px; min-height: 28px; border: 1px solid var(--rule); border-radius: 5px; background: var(--control); color: var(--ink); text-align: center; }
-.evidence-viewer-controls select { min-height: 28px; border: 1px solid var(--rule); border-radius: 5px; background: var(--control); color: var(--ink-secondary); font-size: 9px; }
+.evidence-viewer-controls select { min-height: 28px; border: 1px solid var(--rule); border-radius: 5px; background-color: var(--control); background-position: right 7px center; padding: 3px 24px 3px 8px; color: var(--ink-secondary); font-size: 9px; }
 .evidence-viewer-controls :disabled { opacity: .38; }
 .evidence-mode-tabs { display: flex; gap: 2px; }
 .evidence-mode-tabs button { min-height: 26px !important; padding: 0 9px !important; border: 0 !important; background: transparent !important; color: var(--ink-tertiary) !important; }
@@ -358,7 +383,7 @@ button.docket-cell:hover { background: var(--control); }
 .drawer-foot a { text-decoration: none; display: inline-grid; place-items: center; }
 .drawer-foot a.is-disabled { pointer-events: none; opacity: .4; }
 .move-control { display: flex; align-items: center; gap: 8px; color: var(--ink-tertiary); font-size: 10px; text-transform: uppercase; font-weight: 700; letter-spacing: .05em; }
-.move-control select { border: 1px solid var(--rule); background: var(--control); border-radius: 7px; padding: 7px 28px 7px 9px; color: var(--ink); text-transform: none; letter-spacing: 0; font-size: 12px; }
+.move-control select { border: 1px solid var(--rule); background-color: var(--control); border-radius: 7px; padding: 7px 28px 7px 9px; color: var(--ink); text-transform: none; letter-spacing: 0; font-size: 12px; }
 
 .analysis-card { border: 1px solid var(--rule); background: var(--sheet); border-radius: var(--radius-md); margin-bottom: 11px; overflow: hidden; }
 .analysis-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 11px 12px 7px; }
@@ -399,7 +424,8 @@ button.docket-cell:hover { background: var(--control); }
 .assignment-form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 4px 12px 12px; }
 .assignment-form label { display: grid; gap: 5px; }
 .assignment-form label > span { color: var(--ink-tertiary); font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
-.assignment-form input, .assignment-form select { min-height: 34px; border: 1px solid var(--rule); background: var(--control); border-radius: 6px; padding: 0 8px; color: var(--ink); }
+.assignment-form input, .assignment-form select { min-height: 34px; border: 1px solid var(--rule); background-color: var(--control); border-radius: 6px; padding: 0 8px; color: var(--ink); }
+.assignment-form select { padding-right: 28px; }
 .assignment-watchers, .routing-reason { grid-column: 1 / -1; }
 .routing-reason { margin: 0; color: var(--ink-secondary); font-size: 10px; line-height: 1.45; }
 .assignment-form .primary-button { justify-self: start; }
@@ -423,7 +449,8 @@ button.docket-cell:hover { background: var(--control); }
 .edit-form { padding: 18px 20px; display: grid; gap: 16px; overflow: auto; }
 .edit-form label { display: grid; gap: 6px; }
 .edit-form label > span { color: var(--ink-secondary); font-size: 11px; font-weight: 700; }
-.edit-form input, .edit-form select { width: 100%; border: 1px solid var(--rule); border-radius: 7px; background: var(--control); min-height: 38px; padding: 0 10px; color: var(--ink); outline: 0; }
+.edit-form input, .edit-form select { width: 100%; border: 1px solid var(--rule); border-radius: 7px; background-color: var(--control); min-height: 38px; padding: 0 10px; color: var(--ink); outline: 0; }
+.edit-form select { padding-right: 30px; }
 .edit-form input:focus, .edit-form select:focus { border-color: rgba(17,103,197,.48); box-shadow: 0 0 0 3px rgba(17,103,197,.09); }
 .form-grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 12px; }
 .edit-context { padding: 11px; border: 1px solid rgba(46,113,88,.16); background: var(--ledger-soft); border-radius: var(--radius-sm); }
@@ -679,7 +706,8 @@ button.docket-cell:hover { background: var(--control); }
 .deal-composer { margin: 0 22px; padding: 14px; border: 1px solid var(--rule-strong); border-radius: var(--radius-md); background: var(--sheet); }
 .deal-composer-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
 .deal-composer label { display: flex; flex-direction: column; gap: 4px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-secondary); }
-.deal-composer input, .deal-composer select { padding: 8px 9px; border: 1px solid var(--rule); border-radius: 6px; background: var(--paper); color: var(--ink); font-size: 12px; }
+.deal-composer input, .deal-composer select { padding: 8px 9px; border: 1px solid var(--rule); border-radius: 6px; background-color: var(--paper); color: var(--ink); font-size: 12px; }
+.deal-composer select { padding-right: 30px; }
 .deal-composer-actions { margin-top: 12px; display: flex; align-items: center; gap: 10px; justify-content: flex-end; }
 #composerError { margin-right: auto; color: #a33; font-size: 11px; }
 #composerCancel { padding: 8px 12px; border: 1px solid var(--rule); border-radius: 6px; background: var(--sheet); cursor: pointer; font-size: 12px; }
@@ -688,7 +716,8 @@ button.docket-cell:hover { background: var(--control); }
 /* Deal drawer: the in-the-car surface — controls first, evidence after. */
 .deal-edit-block { display: flex; flex-direction: column; gap: 10px; padding-bottom: 14px; border-bottom: 1px solid var(--rule); margin-bottom: 14px; }
 .drawer-field { display: flex; flex-direction: column; gap: 4px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-secondary); }
-.drawer-field input, .drawer-field select { padding: 10px; border: 1px solid var(--rule); border-radius: 7px; background: var(--paper); color: var(--ink); font-size: 13px; }
+.drawer-field input, .drawer-field select { padding: 10px; border: 1px solid var(--rule); border-radius: 7px; background-color: var(--paper); color: var(--ink); font-size: 13px; }
+.drawer-field select { padding-right: 32px; }
 .deal-edit-actions { display: flex; flex-direction: column; gap: 8px; }
 .deal-edit-actions button { padding: 11px 12px; border: 0; border-radius: 7px; background: var(--ink); color: var(--sheet); font-weight: 700; font-size: 12px; cursor: pointer; text-align: left; }
 #dealUseSuggestion { background: var(--ledger); }
