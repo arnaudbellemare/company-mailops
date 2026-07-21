@@ -324,7 +324,7 @@
     bindDocumentReviewActions(item);
   }
 
-  function openDocumentReview(documentId) {
+  function openDocumentReview(documentId, { loadPreview = false } = {}) {
     state.selectedDocumentId = documentId;
     const item = currentDocument();
     state.selectedFactId = item?.extraction?.facts?.[0]?.fact_id || null;
@@ -336,6 +336,11 @@
     document.body.classList.add("has-document-review");
     renderDocumentReview();
     overlay.querySelector("[data-close-document-review]").focus();
+    // Opening straight onto the document is itself the operator asking for the
+    // bytes, so the gate has already been answered — but only fetch what can
+    // actually be shown, and leave the explanatory placeholder in place
+    // otherwise instead of failing into an error card.
+    if (loadPreview && item?.preview?.available) loadSecurePreview(item);
   }
 
   function closeDocumentReview() {
@@ -533,7 +538,11 @@
     const results = $("#documentResults");
     results.classList.toggle("is-list", state.documentView === "list");
     results.innerHTML = items.length ? items.map(documentTile).join("") : `<div class="empty-column">No documents match this view. Outlook attachment bundles appear after the next message sync; CRM files appear after a provider is connected.</div>`;
-    $$('[data-document-id]').forEach((button) => button.addEventListener("click", () => { state.selectedDocumentId = button.dataset.documentId; renderDocuments(); }));
+    $$('[data-document-id]').forEach((button) => button.addEventListener("click", () => {
+      if (state.selectedDocumentId === button.dataset.documentId) return;
+      state.selectedDocumentId = button.dataset.documentId;
+      renderDocuments();
+    }));
     renderDocumentInspector();
   }
 
@@ -986,6 +995,17 @@
   window.addEventListener("offline", updateConnectionState);
   document.addEventListener("keydown", (event) => { if (event.key === "Escape") { if (!$("#documentReviewOverlay").hidden) closeDocumentReview(); else if ($("#editDrawer").classList.contains("is-open")) closeEditor(); else closeDrawer(); } });
   document.addEventListener("click", (event) => { if (!$("#filterPopover").hidden && !$("#filterPopover").contains(event.target) && !(event.target instanceof Element && event.target.closest("#filterButton"))) { $("#filterPopover").hidden = true; $("#filterButton").setAttribute("aria-expanded", "false"); } });
+  // Delegated, and bound once on the container rather than per tile: the first
+  // click of the pair re-renders the grid, so the two clicks land on different
+  // nodes and the browser dispatches dblclick to their common ancestor. A
+  // per-tile listener would simply never fire.
+  $("#documentResults").addEventListener("dblclick", (event) => {
+    const tile = event.target instanceof Element ? event.target.closest("[data-document-id]") : null;
+    if (!tile) return;
+    event.preventDefault();
+    window.getSelection()?.removeAllRanges();
+    openDocumentReview(tile.dataset.documentId, { loadPreview: true });
+  });
 
   loadData();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/service-worker.js").catch(() => {});
