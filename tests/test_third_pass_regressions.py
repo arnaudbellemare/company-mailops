@@ -477,6 +477,21 @@ class BackupRetentionTest(unittest.TestCase):
         self.assertEqual(list(self.backups.glob("*-wal")), [])
         self.assertEqual(list(self.backups.glob("*-shm")), [])
 
+    def test_conversion_preserves_age_so_retention_order_survives(self):
+        # Both retention passes order by mtime. If converting refreshed it, the
+        # size cap would prune a newer backup and keep an older one.
+        old = self._seed("mailops-20260601-000000.db", days_old=3)
+        subprocess.run(
+            ["sqlite3", str(old), "PRAGMA journal_mode=WAL;"], capture_output=True, check=True,
+        )
+        before = old.stat().st_mtime
+        result = self._run(MAILOPS_BACKUP_MIN_FREE_MB="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertAlmostEqual(old.stat().st_mtime, before, delta=2)
+        # ...and it is therefore still the oldest, so the cap drops it first.
+        newest = max(self.backups.glob("*.db"), key=lambda path: path.stat().st_mtime)
+        self.assertNotEqual(newest.name, old.name)
+
     def test_the_kept_copy_is_intact_and_readable(self):
         result = self._run(MAILOPS_BACKUP_MIN_FREE_MB="1")
         self.assertEqual(result.returncode, 0, result.stderr)

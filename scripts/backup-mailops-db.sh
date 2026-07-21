@@ -57,15 +57,21 @@ _sweep_orphans() {
 # still held. Converge them once, here, rather than trusting that the sidecar
 # happened to be empty.
 _normalize() {
-  local file="$1"
+  local file="$1" stamp
   [[ "$(sqlite3 "$file" 'PRAGMA journal_mode;')" == "wal" ]] || return 0
+  # Both retention passes order by mtime, so converting must not make an old
+  # copy look new — otherwise the size cap prunes a newer backup and keeps an
+  # older one. Capture the age first and put it back afterwards.
+  stamp="$(stat -f "%Sm" -t "%Y%m%d%H%M.%S" "$file")"
   sqlite3 "$file" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null
   sqlite3 "$file" "PRAGMA journal_mode=DELETE;" >/dev/null
   if [[ "$(sqlite3 "$file" 'PRAGMA integrity_check;')" != "ok" ]]; then
     echo "  WARNING: $(basename -- "$file") failed integrity check after conversion" >&2
+    touch -t "$stamp" "$file"
     return 0
   fi
   rm -f -- "$file-wal" "$file-shm"
+  touch -t "$stamp" "$file"
   echo "  converted $(basename -- "$file") out of WAL mode"
 }
 
