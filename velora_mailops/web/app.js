@@ -733,12 +733,69 @@
   }
 
   function switchDesktopView(view) {
-    state.desktopView = view === "documents" ? "documents" : "board";
+    state.desktopView = ["documents", "deals"].includes(view) ? view : "board";
     $("#documentWorkspace").hidden = state.desktopView !== "documents";
-    $$(".desktop-surface").forEach((element) => { if (!element.classList.contains("workspace-header")) element.hidden = state.desktopView === "documents"; });
-    $("#breadcrumbCompany").nextElementSibling.nextElementSibling.textContent = state.desktopView === "documents" ? "Documents & evidence" : "Email operations";
+    $("#dealWorkspace").hidden = state.desktopView !== "deals";
+    $$(".desktop-surface").forEach((element) => { if (!element.classList.contains("workspace-header")) element.hidden = state.desktopView !== "board"; });
+    const crumb = { board: "Email operations", documents: "Documents & evidence", deals: "Deals & follow-ups" };
+    $("#breadcrumbCompany").nextElementSibling.nextElementSibling.textContent = crumb[state.desktopView];
     $$(".rail-item").forEach((button) => button.classList.toggle("is-active", button.dataset.desktopView === state.desktopView));
     if (state.desktopView === "documents") renderDocuments();
+    if (state.desktopView === "deals") renderDeals();
+  }
+
+  const DEAL_STATE_LABELS = { on_track: "On track", stale: "Stale", overdue: "Overdue", rotting: "No next action" };
+
+  function dealCard(item) {
+    const health = item.health || {};
+    const stateKey = health.state || "on_track";
+    const due = item.next_action_due_at ? formatDate(item.next_action_due_at, true) : "";
+    // The card answers the road question in one glance: who, what next, when —
+    // and if the loop is unarmed, the stage's suggested action is one tap away.
+    return `<article class="deal-card is-${escapeHtml(stateKey)}" data-deal-id="${escapeHtml(item.deal_id)}">
+      <header><strong>${escapeHtml(item.display_name)}</strong><span class="deal-state is-${escapeHtml(stateKey)}">${escapeHtml(DEAL_STATE_LABELS[stateKey] || stateKey)}</span></header>
+      <p class="deal-title">${escapeHtml(item.title)}</p>
+      ${item.next_action ? `<p class="deal-next"><b>Next:</b> ${escapeHtml(item.next_action)}${due ? ` <small>· ${escapeHtml(due)}</small>` : ""}</p>` : ""}
+      ${health.reason && stateKey !== "on_track" ? `<p class="deal-reason">${escapeHtml(health.reason)}</p>` : ""}
+      ${health.suggested_action ? `<button type="button" class="deal-suggest" data-deal-suggest="${escapeHtml(item.deal_id)}" data-suggest-action="${escapeHtml(health.suggested_action)}" data-suggest-days="${health.suggested_due_days || 1}">Schedule: ${escapeHtml(health.suggested_action)}</button>` : ""}
+    </article>`;
+  }
+
+  function renderDeals() {
+    const data = state.fieldData;
+    if (!data) return;
+    const tally = $("#dealTally");
+    const states = data.deal_states || {};
+    tally.innerHTML = ["rotting", "overdue", "stale", "on_track"].map((key) =>
+      `<span class="deal-tally-chip is-${key}"><b>${states[key] || 0}</b> ${escapeHtml(DEAL_STATE_LABELS[key])}</span>`).join("");
+    const board = $("#dealBoard");
+    const stages = (data.stages || []).filter((stage) => stage.terminal_outcome === "none");
+    const open = (data.clients || []).filter((item) => item.status === "open" && item.health);
+    if (!stages.length) {
+      board.innerHTML = `<div class="empty-column">No pipeline is seeded yet. Run <code>sales-pipeline-seed</code> to create the real-estate stages.</div>`;
+      return;
+    }
+    board.innerHTML = stages.map((stage) => {
+      const deals = open.filter((item) => item.stage_id === stage.stage_id);
+      return `<section class="deal-column"><header><h2>${escapeHtml(stage.name)}</h2><span>${deals.length}</span></header>
+        <div class="deal-column-cards">${deals.map(dealCard).join("") || `<div class="deal-empty">No deals at this stage</div>`}</div></section>`;
+    }).join("");
+    $$("[data-deal-suggest]").forEach((button) => button.addEventListener("click", async () => {
+      const days = Number(button.dataset.suggestDays) || 1;
+      const due = new Date(Date.now() + days * 86400000).toISOString();
+      button.disabled = true;
+      try {
+        await api(`/api/deals/${encodeURIComponent(button.dataset.dealSuggest)}/next-action`, {
+          method: "POST",
+          body: JSON.stringify({ action: button.dataset.suggestAction, due_at: due, by: "Operator" }),
+        });
+        await loadData({ quiet: true });
+        renderDeals();
+      } catch (error) {
+        button.disabled = false;
+        button.textContent = error.message;
+      }
+    }));
   }
 
   function mobileCard(card, context = "task") {

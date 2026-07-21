@@ -419,12 +419,35 @@ class KanbanService:
             if str(item.get("activity_type") or "").lower() in route_types:
                 route.append(item)
 
+        # Health rides on each deal so the board can show not just where a deal
+        # sits but whether its follow-up loop is armed — the road agent's actual
+        # question. Suggested actions arrive with the rot, ready to accept.
+        from .realestate import REAL_ESTATE_PIPELINE_ID, deal_health
+        health_by_deal = {
+            item["deal_id"]: item
+            for item in deal_health(self.state, self.supervisor.company_id, now)
+        }
+        stages = [
+            dict(row) for row in self.state.rows(
+                """SELECT stage_id,name,position,probability,terminal_outcome
+                FROM sales_stages WHERE company_id=? AND pipeline_id=? ORDER BY position""",
+                (self.supervisor.company_id, REAL_ESTATE_PIPELINE_ID),
+            )
+        ]
+
         clients: List[Dict[str, Any]] = []
         for row in deal_rows:
             item = dict(row)
             item["display_name"] = item.get("person_name") or item.get("organization_name") or item["title"]
             item["activities"] = activities_by_deal.get(str(item["deal_id"]), [])[:3]
             item["next_activity"] = item["activities"][0] if item["activities"] else None
+            health = health_by_deal.get(str(item["deal_id"]))
+            item["health"] = {
+                "state": health["state"], "reason": health["reason"],
+                "idle_days": health["idle_days"],
+                "suggested_action": health["suggested_action"],
+                "suggested_due_days": health["suggested_due_days"],
+            } if health else None
             clients.append(item)
 
         # Legacy client journeys stay visible while providers migrate to the
@@ -474,6 +497,11 @@ class KanbanService:
             "latest_mail_sync": board["latest_mail_sync"],
             "today": today,
             "clients": clients,
+            "stages": stages,
+            "deal_states": {
+                key: sum(1 for c in clients if (c.get("health") or {}).get("state") == key)
+                for key in ("on_track", "stale", "overdue", "rotting")
+            },
             "route": route,
             "approvals": approvals,
             "waiting": waiting,
@@ -802,6 +830,14 @@ class KanbanService:
         if not self.document_thumbnails:
             raise ValueError("Thumbnails are not configured for this dashboard process")
         return self.document_thumbnails.thumbnail(document_id)
+
+    def set_deal_next_action(self, deal_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        from .realestate import set_next_action
+        return set_next_action(
+            self.state, self.supervisor.company_id, deal_id,
+            str(body.get("action") or ""), str(body.get("due_at") or ""),
+            str(body.get("by") or "Operator"),
+        )
 
     def extract_document(self, document_id: str) -> Dict[str, Any]:
         if not self.document_extraction:
@@ -1142,6 +1178,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self._json(self.service.update(parts[2], body))
             elif len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "assign":
                 self._json(self.service.assign(parts[2], body))
+            elif len(parts) == 4 and parts[:2] == ["api", "deals"] and parts[3] == "next-action":
+                self._json(self.service.set_deal_next_action(parts[2], body))
             elif len(parts) == 4 and parts[:2] == ["api", "alerts"] and parts[3] == "status":
                 self._json(self.service.alert_status(int(parts[2]), str(body.get("status") or "")))
             elif len(parts) == 4 and parts[:2] == ["api", "documents"] and parts[3] == "preview-ticket":

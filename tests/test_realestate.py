@@ -424,5 +424,75 @@ class StageSuggestionTest(unittest.TestCase):
         self.assertEqual(deal_health(self.state, "gestion-velora", NOW)[0]["suggested_action"], "")
 
 
+class FieldSalesPayloadTest(unittest.TestCase):
+    """The board's contract: stages, per-deal health, and the tally."""
+
+    def test_field_sales_carries_stages_health_and_tally(self):
+        from unittest import mock
+        from velora_mailops import kanban as kanban_module
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        state_path = str(Path(temp.name) / "s.db")
+        state = StateStore(state_path)
+        seed_pipeline(state, "gestion-velora", "agent")
+        records = SalesRecordService(state, "gestion-velora")
+        person = records.create_person(SalesPersonInput(display_name="Sarah Morin"))
+        records.create_deal(SalesDealInput(
+            title="Duplex Rosemont", pipeline_id="pipeline-real-estate",
+            stage_id="stage-offer", person_id=person["person_id"]))
+
+        class _NoBeads:
+            def __init__(self, workspace):
+                pass
+
+            def issues(self):
+                return []
+
+        with mock.patch.object(kanban_module, "BeadsClient", _NoBeads):
+            service = kanban_module.KanbanService(state_path, temp.name)
+            payload = service.field_sales()
+
+        working = [s_ for s_ in payload["stages"] if s_["terminal_outcome"] == "none"]
+        self.assertEqual(len(working), 6)
+        self.assertEqual(payload["deal_states"]["rotting"], 1)
+        deal = next(c for c in payload["clients"] if c["title"] == "Duplex Rosemont")
+        self.assertEqual(deal["health"]["state"], "rotting")
+        self.assertEqual(deal["health"]["suggested_action"], "Follow up on the offer response")
+        self.assertEqual(deal["display_name"], "Sarah Morin")
+
+    def test_next_action_endpoint_arms_the_deal(self):
+        from unittest import mock
+        from velora_mailops import kanban as kanban_module
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        state_path = str(Path(temp.name) / "s.db")
+        state = StateStore(state_path)
+        seed_pipeline(state, "gestion-velora", "agent")
+        records = SalesRecordService(state, "gestion-velora")
+        deal = records.create_deal(SalesDealInput(
+            title="Duplex", pipeline_id="pipeline-real-estate", stage_id="stage-offer"))
+
+        class _NoBeads:
+            def __init__(self, workspace):
+                pass
+
+            def issues(self):
+                return []
+
+        with mock.patch.object(kanban_module, "BeadsClient", _NoBeads):
+            service = kanban_module.KanbanService(state_path, temp.name)
+            service.set_deal_next_action(deal["deal_id"], {
+                "action": "Chase the response",
+                "due_at": (NOW + timedelta(days=1)).isoformat(),
+                "by": "Operator",
+            })
+            payload = service.field_sales()
+        item = next(c for c in payload["clients"] if c["deal_id"] == deal["deal_id"])
+        self.assertEqual(item["health"]["state"], "on_track")
+        self.assertEqual(item["next_action"], "Chase the response")
+
+
 if __name__ == "__main__":
     unittest.main()

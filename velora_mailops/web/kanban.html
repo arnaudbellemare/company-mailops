@@ -24,6 +24,7 @@
       <nav>
         <button class="rail-item is-active" type="button" data-desktop-view="board"><span class="rail-icon">▦</span><span>Board</span></button>
         <button class="rail-item" type="button" data-desktop-view="documents"><span class="rail-icon">▤</span><span>Documents</span></button>
+        <button class="rail-item" type="button" data-desktop-view="deals"><span class="rail-icon">◆</span><span>Deals</span></button>
         <button class="rail-item" type="button" data-view="cases"><span class="rail-icon">⌁</span><span>Cases</span></button>
         <button class="rail-item" type="button" data-view="invoices"><span class="rail-icon">◫</span><span>Invoices</span></button>
         <button class="rail-item" type="button" data-view="review"><span class="rail-icon">◇</span><span>Needs review</span></button>
@@ -86,6 +87,13 @@
         <div class="kanban-board" id="kanbanBoard" aria-live="polite"></div>
       </section>
 
+      <section class="deal-workspace desktop-deals" id="dealWorkspace" aria-labelledby="dealsTitle" hidden>
+        <header class="document-heading">
+          <div><p class="eyebrow">Client pipeline</p><h1 id="dealsTitle">Deals</h1><p>Every open deal, its stage, and whether its follow-up loop is armed. A deal with no scheduled next action is rotting and says so.</p></div>
+          <div class="deal-tally" id="dealTally" aria-label="Deal health"></div>
+        </header>
+        <div class="deal-board" id="dealBoard" aria-label="Deals by stage"></div>
+      </section>
       <section class="document-workspace desktop-documents" id="documentWorkspace" aria-labelledby="documentsTitle" hidden>
         <header class="document-heading">
           <div><p class="eyebrow">Evidence-backed company memory</p><h1 id="documentsTitle">Documents</h1><p>Email attachments, CRM files, proposals, contracts, invoices, insurance and field evidence—linked to the work they support.</p></div>
