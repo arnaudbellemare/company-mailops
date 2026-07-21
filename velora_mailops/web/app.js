@@ -372,10 +372,14 @@
         stage.innerHTML = `<div class="evidence-image-wrap"><img alt="Preview of ${escapeHtml(item.title)}"><span class="evidence-highlight" hidden></span></div>`;
         stage.querySelector("img").src = ticket.url;
       } else {
-        stage.innerHTML = `<iframe class="evidence-pdf" title="Preview of ${escapeHtml(item.title)}"></iframe>`;
+        // Pages are rendered server-side rather than handed to the browser's PDF
+        // plugin, which loads and then paints nothing here. An <img> also lets a
+        // fact's bbox highlight sit over the page, which an opaque plugin never
+        // allowed — so PDFs finally get the same citation proof images have.
+        stage.innerHTML = `<div class="evidence-image-wrap"><img class="evidence-page" alt="Page 1 of ${escapeHtml(item.title)}"><span class="evidence-highlight" hidden></span></div>`;
         stage.dataset.previewPage = "1";
         stage.dataset.previewZoom = "page-width";
-        stage.querySelector("iframe").src = `${ticket.url}#page=1&zoom=page-width`;
+        await showPdfPage(item, 1);
       }
       stage.dataset.previewUrl = ticket.url;
       stage.dataset.previewKind = item.preview_kind;
@@ -389,18 +393,59 @@
     }
   }
 
+  async function showPdfPage(item, page) {
+    const stage = $("#securePreviewStage");
+    const image = stage?.querySelector(".evidence-page");
+    if (!stage || !image) return;
+    const revision = item.provenance?.document_revision || "";
+    const url = `/api/documents/${encodeURIComponent(item.id)}/page?n=${encodeURIComponent(page)}&revision=${encodeURIComponent(revision)}`;
+    try {
+      const response = await fetch(url, { cache: "no-store" });
+      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `Page ${page} could not be rendered`);
+      // The count arrives with the render, so one request both draws the page
+      // and tells the controls how far the document goes.
+      const total = Number(response.headers.get("X-MailOps-Page-Count") || 0);
+      const blob = await response.blob();
+      const previous = image.dataset.objectUrl;
+      const objectUrl = URL.createObjectURL(blob);
+      image.src = objectUrl;
+      image.dataset.objectUrl = objectUrl;
+      image.alt = `Page ${page} of ${item.title}`;
+      if (previous) URL.revokeObjectURL(previous);
+      if (total) {
+        stage.dataset.previewPageCount = String(total);
+        const label = $("[data-preview-pages]");
+        if (label) label.textContent = String(total);
+      }
+      applyPreviewZoom(stage.dataset.previewZoom || "page-width");
+    } catch (error) {
+      stage.innerHTML = `<div class="preview-unavailable is-error"><span aria-hidden="true">!</span><strong>Page could not be rendered</strong><p>${escapeHtml(error.message)}</p><button type="button" data-load-preview="${escapeHtml(item.id)}">Try again</button></div>`;
+      stage.querySelector("[data-load-preview]")?.addEventListener("click", () => loadSecurePreview(item));
+    }
+  }
+
+  function applyPreviewZoom(zoom) {
+    const image = $("#securePreviewStage")?.querySelector(".evidence-page");
+    if (!image) return;
+    image.style.width = zoom === "page-width" ? "100%" : `${Number(zoom) || 100}%`;
+  }
+
   function updatePdfView(page, zoom) {
     const stage = $("#securePreviewStage");
-    const frame = stage?.querySelector("iframe");
-    if (!stage?.dataset.previewUrl || !frame) return;
-    const maximum = Number(currentDocument()?.extraction?.page_count || currentDocument()?.metadata.page_count || 0);
+    const item = currentDocument();
+    if (!stage || !item || stage.dataset.previewKind !== "pdf") return;
+    const maximum = Number(stage.dataset.previewPageCount || item.extraction?.page_count || item.metadata.page_count || 0);
     const nextPage = Math.max(1, maximum ? Math.min(maximum, Number(page) || 1) : Number(page) || 1);
     const nextZoom = zoom || stage.dataset.previewZoom || "page-width";
-    stage.dataset.previewPage = String(nextPage);
     stage.dataset.previewZoom = nextZoom;
-    frame.src = `${stage.dataset.previewUrl}#page=${nextPage}&zoom=${encodeURIComponent(nextZoom)}`;
     const input = $("[data-preview-page]");
     if (input) input.value = String(nextPage);
+    if (String(nextPage) === stage.dataset.previewPage) {
+      applyPreviewZoom(nextZoom);
+      return;
+    }
+    stage.dataset.previewPage = String(nextPage);
+    showPdfPage(item, nextPage);
   }
 
   function highlightSelectedFact() {
@@ -408,7 +453,7 @@
     const stage = $("#securePreviewStage");
     const fact = item?.extraction?.facts?.find((value) => value.fact_id === state.selectedFactId);
     if (!stage || !fact) return;
-    if (stage.dataset.previewKind === "pdf" && stage.dataset.previewUrl && fact.page_number) {
+    if (stage.dataset.previewKind === "pdf" && fact.page_number) {
       updatePdfView(fact.page_number, stage.dataset.previewZoom || "page-width");
     }
     const marker = stage.querySelector(".evidence-highlight");

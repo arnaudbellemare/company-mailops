@@ -860,6 +860,8 @@ class DocumentPreviewService:
 
 #: Longest edge of a rendered tile thumbnail, in pixels.
 THUMBNAIL_EDGE = 320
+#: Longest edge of a readable page render in the evidence pane.
+PAGE_EDGE = 1600
 
 
 class DocumentThumbnailService:
@@ -887,10 +889,83 @@ class DocumentThumbnailService:
         self.pdftoppm = shutil.which("pdftoppm") or (
             "/opt/homebrew/bin/pdftoppm" if os.path.isfile("/opt/homebrew/bin/pdftoppm") else ""
         )
+        self.pdfinfo = shutil.which("pdfinfo") or (
+            "/opt/homebrew/bin/pdfinfo" if os.path.isfile("/opt/homebrew/bin/pdfinfo") else ""
+        )
         self.sips = shutil.which("sips") or ("/usr/bin/sips" if os.path.isfile("/usr/bin/sips") else "")
 
     def status(self) -> Dict[str, Any]:
-        return {"pdf": bool(self.pdftoppm), "image": bool(self.sips), "cache": str(self.directory)}
+        return {
+            "pdf": bool(self.pdftoppm), "image": bool(self.sips),
+            "page_count": bool(self.pdfinfo), "cache": str(self.directory),
+        }
+
+    # -- readable page renders --------------------------------------------
+
+    def page(self, document_id: str, number: int) -> Tuple[bytes, int]:
+        """One page of a PDF as a PNG, with the document's total page count.
+
+        The browser's own PDF viewer will not display these documents inside the
+        evidence pane — it loads and then paints nothing — while pdftoppm reads
+        the very same bytes without complaint. Rendering server-side sidesteps
+        the plugin entirely, works in any browser, and has a second payoff: a
+        page image can carry the bbox highlight that proves where a fact came
+        from, which an opaque PDF plugin never could.
+        """
+        number = max(1, int(number or 1))
+        item = self.preview.repository.attachment(document_id)
+        revision = str(item["document_revision"] or item["provider_revision"] or "")
+        image_path = self._cache_path(document_id, "{}#page{}#{}".format(revision, number, PAGE_EDGE))
+        count_path = self._cache_path(document_id, "{}#pages".format(revision)).with_suffix(".txt")
+        if image_path.is_file() and count_path.is_file():
+            try:
+                return image_path.read_bytes(), int(count_path.read_text().strip() or 1)
+            except ValueError:
+                pass
+        _item, content, content_type = self.preview.fetch_verified(document_id, record_failures=False)
+        if content_type != "application/pdf":
+            raise ValueError("Page rendering only applies to PDF documents")
+        total = self._page_count(content)
+        number = min(number, total) if total else number
+        image_path = self._cache_path(document_id, "{}#page{}#{}".format(revision, number, PAGE_EDGE))
+        rendered = self._render_pdf(content, edge=PAGE_EDGE, page=number)
+        if not rendered:
+            raise ValueError("This page could not be rendered locally")
+        self._write(image_path, rendered)
+        self._write(count_path, str(total).encode("ascii"))
+        return rendered, total
+
+    def _page_count(self, content: bytes) -> int:
+        if not self.pdfinfo:
+            return 0
+        with tempfile.TemporaryDirectory(prefix="mailops-pages-") as directory:
+            os.chmod(directory, 0o700)
+            source = Path(directory) / "source.pdf"
+            source.write_bytes(content)
+            try:
+                process = subprocess.run(
+                    [self.pdfinfo, str(source)], capture_output=True, check=False,
+                    timeout=30, text=True,
+                )
+            except subprocess.TimeoutExpired:
+                return 0
+        if process.returncode:
+            return 0
+        for line in (process.stdout or "").splitlines():
+            if line.lower().startswith("pages:"):
+                try:
+                    return int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    return 0
+        return 0
+
+    def _write(self, path: Path, payload: bytes) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.directory, 0o700)
+        temporary = path.with_name(path.name + ".part")
+        temporary.write_bytes(payload)
+        os.chmod(temporary, 0o600)
+        temporary.replace(path)
 
     def _cache_path(self, document_id: str, revision: str) -> Path:
         # The document id is provider-controlled, so it never touches the path:
@@ -911,12 +986,7 @@ class DocumentThumbnailService:
         rendered = self._render(content, content_type)
         if not rendered:
             raise ValueError("No local renderer is available for this file type")
-        self.directory.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.directory, 0o700)
-        temporary = path.with_suffix(".png.part")
-        temporary.write_bytes(rendered)
-        os.chmod(temporary, 0o600)
-        temporary.replace(path)
+        self._write(path, rendered)
         self.preview.state.record_audit(
             "document.thumbnail.render", "document", document_id, {},
             {"content_type": content_type, "bytes": len(rendered), "document_revision": revision},
@@ -929,7 +999,7 @@ class DocumentThumbnailService:
             return self._render_pdf(content)
         return self._render_image(content)
 
-    def _render_pdf(self, content: bytes) -> bytes:
+    def _render_pdf(self, content: bytes, edge: int = 0, page: int = 1) -> bytes:
         if not self.pdftoppm:
             return b""
         with tempfile.TemporaryDirectory(prefix="mailops-thumb-") as directory:
@@ -938,9 +1008,9 @@ class DocumentThumbnailService:
             source.write_bytes(content)
             try:
                 process = subprocess.run(
-                    [self.pdftoppm, "-png", "-f", "1", "-l", "1",
-                     "-scale-to", str(self.edge), str(source), str(Path(directory) / "page")],
-                    capture_output=True, check=False, timeout=30,
+                    [self.pdftoppm, "-png", "-f", str(page), "-l", str(page),
+                     "-scale-to", str(edge or self.edge), str(source), str(Path(directory) / "page")],
+                    capture_output=True, check=False, timeout=60,
                 )
             except subprocess.TimeoutExpired:
                 return b""

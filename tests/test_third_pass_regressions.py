@@ -478,6 +478,47 @@ class DocumentThumbnailTest(unittest.TestCase):
         self.assertRegex(names[0], r"^[0-9a-f]{32}\.png$")
         self.assertEqual((self.cache / names[0]).stat().st_mode & 0o777, 0o600)
 
+    def test_pages_render_server_side_with_the_document_length(self):
+        # The browser's PDF plugin loads and then paints nothing in the evidence
+        # pane, so pages are rendered here instead.
+        service, _ = self._service(_image_pdf(5), "application/pdf")
+        if not service.pdftoppm or not service.pdfinfo:
+            self.skipTest("poppler is not installed")
+        png, total = service.page("doc-1", 1)
+        self.assertTrue(png.startswith(b"\x89PNG"))
+        self.assertEqual(total, 5)
+
+    def test_a_page_request_past_the_end_clamps_to_the_last_page(self):
+        service, _ = self._service(_image_pdf(3), "application/pdf")
+        if not service.pdftoppm or not service.pdfinfo:
+            self.skipTest("poppler is not installed")
+        _png, total = service.page("doc-1", 99)
+        self.assertEqual(total, 3)
+
+    def test_a_rendered_page_is_cached_per_page(self):
+        service, preview = self._service(_image_pdf(3), "application/pdf")
+        if not service.pdftoppm or not service.pdfinfo:
+            self.skipTest("poppler is not installed")
+        service.page("doc-1", 1)
+        service.page("doc-1", 1)
+        self.assertEqual(preview.fetches, 1)
+        service.page("doc-1", 2)
+        self.assertEqual(preview.fetches, 2, "a different page needs its own render")
+        service.page("doc-1", 2)
+        self.assertEqual(preview.fetches, 2)
+
+    def test_rendering_a_page_never_marks_the_document_inspected(self):
+        service, preview = self._service(_image_pdf(2), "application/pdf")
+        if not service.pdftoppm or not service.pdfinfo:
+            self.skipTest("poppler is not installed")
+        service.page("doc-1", 1)
+        self.assertEqual(preview.marked_inspected, 0)
+
+    def test_page_rendering_refuses_a_non_pdf(self):
+        service, _ = self._service(b"\x89PNG fake", "image/png")
+        with self.assertRaises(ValueError):
+            service.page("doc-1", 1)
+
     def test_an_unrenderable_type_raises_instead_of_caching_an_empty_file(self):
         service, _ = self._service(b"not really an image", "image/webp")
         service.sips = ""

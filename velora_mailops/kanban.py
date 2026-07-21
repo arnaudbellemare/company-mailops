@@ -793,6 +793,11 @@ class KanbanService:
             raise ValueError("Thumbnails are not configured for this dashboard process")
         return self.document_thumbnails.thumbnail(document_id)
 
+    def document_page(self, document_id: str, number: int) -> Any:
+        if not self.document_thumbnails:
+            raise ValueError("Page rendering is not configured for this dashboard process")
+        return self.document_thumbnails.page(document_id, number)
+
     def extract_document(self, document_id: str) -> Dict[str, Any]:
         if not self.document_extraction:
             raise ValueError("Local document extraction is not configured for this dashboard process")
@@ -1004,6 +1009,26 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _page(self, document_id: str, number: str) -> None:
+        try:
+            requested = int(number)
+        except ValueError:
+            raise ValueError("Page number must be an integer")
+        body, total = self.service.document_page(document_id, requested)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(body)))
+        # The total rides back on the render so the viewer learns the document's
+        # length from the same request that draws its first page.
+        self.send_header("X-MailOps-Page-Count", str(total))
+        self.send_header("Cache-Control", "private, max-age=600")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _origin_allowed(self) -> bool:
         """Reject DNS-rebinding and cross-site calls against the local dashboard.
 
@@ -1037,6 +1062,9 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self._preview(parts[2], ticket)
             elif len(parts) == 4 and parts[:2] == ["api", "documents"] and parts[3] == "thumbnail":
                 self._thumbnail(parts[2])
+            elif len(parts) == 4 and parts[:2] == ["api", "documents"] and parts[3] == "page":
+                number = urllib.parse.parse_qs(parsed.query).get("n", ["1"])[0]
+                self._page(parts[2], number)
             elif path == "/api/health":
                 company = self.service.supervisor.overview()["company"]
                 self._json({"ok": True, "service": "Company MailOps Kanban", "company": company["display_name"]})
