@@ -253,3 +253,55 @@ fixed and tested:
 Final production state: 4 copies, 1028 MB of the 1200 MB budget, zero sidecars,
 every copy `journal_mode=delete` with `integrity_check=ok` and a readable message
 count.
+
+## Post-deploy addendum 3 — the document viewer, and H18 behind it
+
+Two findings surfaced from one complaint ("the PDFs aren't loading").
+
+### The viewer
+The browser's built-in PDF plugin loads, paints its backdrop and never renders a
+page inside the evidence pane. Three attempts to coax it failed, and the
+diagnostic harness built to isolate the responsible header was worthless: the
+browser available here downloads PDFs rather than displaying them, so it rendered
+every variant blank regardless. The decisive clue had been on screen the whole
+time — the *tile thumbnail* for the same document rendered correctly, so poppler
+read those bytes without complaint and only the plugin refused.
+
+Server-side page images fixed the symptom but read one page at a time, with no
+text layer, soft zoom past ~2x, and ~1 MB of disk per page viewed (13 MB after a
+handful of pages, on a volume that had been at 99%).
+
+`pdfjs-dist` 6.1.200 (Apache-2.0) is now vendored and driven directly: canvas
+render, continuous scroll, lazily per page with aspect ratios reserved up front,
+zoom that re-renders rather than upscales. Two things follow from owning the
+render — a real text layer, so the evidence can be selected and searched, and a
+per-page highlight, so a fact's bbox lands on the page it came from. Only images
+could show that before.
+
+Vendored narrow at 2.4 MB: engine, worker, standard fonts. Omitted: cmaps (CJK),
+the WebAssembly decoders — so the shell policy still needs no `unsafe-eval` or
+`wasm-unsafe-eval`, only `worker-src 'self'` — and `quickjs-eval`, which runs
+JavaScript embedded in a PDF and has no business in a viewer for untrusted
+attachments. The tarball was checked against the registry's sha512 before
+extraction and that hash is recorded in `VERSION`. The server-side renderer and
+its megabyte page cache are gone; only 4–11 KB tile thumbnails persist.
+
+One trap worth remembering: the first attempt handed the `<img>` a `blob:` URL
+and it silently never decoded — no console error, no failed request — because the
+shell is served `img-src 'self' data:`. A CSP refusal on an image is invisible.
+
+### H18. The dashboard held an expired Graph token until restarted
+Verifying the viewer kept failing with `401 InvalidAuthenticationToken: Lifetime
+validation failed, the token is expired`, while a fresh process fetched the same
+attachment in 0.8 s. The provider counted token lifetime with `time.monotonic`,
+which on macOS does not advance while the machine sleeps — so a laptop that
+sleeps wakes holding a token the cache still believes is fresh and Microsoft has
+already expired, and stays that way until the service restarts. That is why it
+presented as intermittent.
+
+Fixed twice over: lifetimes are tracked on the wall clock they are issued in, and
+a 401 now invalidates the cached token and retries once, because the issuer is
+authoritative about its own tokens and our arithmetic is not. A second 401
+surfaces rather than looping. Both request paths are covered.
+
+Suite: **252 passing**.
