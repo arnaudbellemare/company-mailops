@@ -399,28 +399,30 @@
     if (!stage || !image) return;
     const revision = item.provenance?.document_revision || "";
     const url = `/api/documents/${encodeURIComponent(item.id)}/page?n=${encodeURIComponent(page)}&revision=${encodeURIComponent(revision)}`;
+    // Point the element straight at the endpoint rather than at an object URL:
+    // the page's own policy is `img-src 'self' data:`, so a blob: source is
+    // refused and the image silently never decodes. A same-origin URL satisfies
+    // it without loosening the policy, and the browser reuses the response for
+    // the header read below.
+    image.alt = `Page ${page} of ${item.title}`;
+    image.addEventListener("error", () => {
+      stage.innerHTML = `<div class="preview-unavailable is-error"><span aria-hidden="true">!</span><strong>Page could not be rendered</strong><p>This page could not be rendered locally.</p><button type="button" data-load-preview="${escapeHtml(item.id)}">Try again</button></div>`;
+      stage.querySelector("[data-load-preview]")?.addEventListener("click", () => loadSecurePreview(item));
+    }, { once: true });
+    image.src = url;
+    applyPreviewZoom(stage.dataset.previewZoom || "page-width");
+    // Best effort: the render carries the document's length in a header, so the
+    // pager can show a real "of N". A failure here costs the count, not the page.
     try {
-      const response = await fetch(url, { cache: "no-store" });
-      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `Page ${page} could not be rendered`);
-      // The count arrives with the render, so one request both draws the page
-      // and tells the controls how far the document goes.
+      const response = await fetch(url);
       const total = Number(response.headers.get("X-MailOps-Page-Count") || 0);
-      const blob = await response.blob();
-      const previous = image.dataset.objectUrl;
-      const objectUrl = URL.createObjectURL(blob);
-      image.src = objectUrl;
-      image.dataset.objectUrl = objectUrl;
-      image.alt = `Page ${page} of ${item.title}`;
-      if (previous) URL.revokeObjectURL(previous);
       if (total) {
         stage.dataset.previewPageCount = String(total);
         const label = $("[data-preview-pages]");
         if (label) label.textContent = String(total);
       }
-      applyPreviewZoom(stage.dataset.previewZoom || "page-width");
     } catch (error) {
-      stage.innerHTML = `<div class="preview-unavailable is-error"><span aria-hidden="true">!</span><strong>Page could not be rendered</strong><p>${escapeHtml(error.message)}</p><button type="button" data-load-preview="${escapeHtml(item.id)}">Try again</button></div>`;
-      stage.querySelector("[data-load-preview]")?.addEventListener("click", () => loadSecurePreview(item));
+      /* the page itself is already loading; the count is cosmetic */
     }
   }
 
