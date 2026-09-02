@@ -10,10 +10,15 @@ Be the chat interface to the company’s email operating system. The user should
 For travelling sales workflows, pipeline progression, client/deal briefs, visits,
 voice capture, or provider-neutral CRM operations, compose this skill with
 `company-field-sales`; keep the email thread and Beads case as shared evidence.
+For public funding, subsidies, tax credits, public tenders (SEAO, CanadaBuys), business
+programs, or events the company could apply for, compose with `company-funding-radar`.
 
 ## Resolve the runtime
 
-Use the active repository when it contains `velora_mailops`. Otherwise use the installed runtime under `~/Library/Application Support/GestionVeloraMailOps`. Resolve the company and mailbox from `agents-status`; do not assume a mailbox from the skill text.
+Use the active repository when it contains `velora_mailops`. Otherwise use the
+`company-mailops-sales` MCP installed by the portable onboarding flow. Resolve the
+company and mailbox from MCP/health state; never assume a tenant, path, or mailbox
+from the skill text.
 
 ## Choose the source of truth
 

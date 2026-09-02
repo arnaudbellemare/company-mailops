@@ -16,6 +16,8 @@ one client and deal.
    override from conversational text.
 3. For current email or calendar content, use the connected provider. For canonical
    client/deal state, evidence, approvals, and provider capabilities, use MailOps MCP.
+   In a portable install, call `connector_health_get` before provider reads and use
+   `calendar_events_list` for the configured Google or Outlook calendar.
 4. If the MCP is unavailable, report the missing connection and use read-only provider
    searches only. Do not improvise writes through shell or a different tenant.
 
@@ -30,6 +32,8 @@ one client and deal.
    prices, and locations before proposing work.
 5. Complete authorized reads and reversible task organization. For protected changes,
    show the exact plan and use the MCP propose → approve → execute lifecycle.
+   Calendar invitations, phone calls, and SMS use `connector_action_propose`, the
+   shared `sales_approval_decide`, then `connector_approved_execute`.
 6. Re-read affected records after execution and report the resulting CRM, calendar,
    communication, and Beads state.
 

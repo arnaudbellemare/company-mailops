@@ -10,7 +10,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST_ROOT="$HOME/Library/Application Support/GestionVeloraMailOps"
 AGENTS="$HOME/Library/LaunchAgents"
-JOBS=(sync daily weekly followups autopilots kanban backup retrieval-index)
+JOBS=(sync daily weekly followups autopilots kanban backup retrieval-index funding obligations verification)
+RENDER_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mailops-launchd.XXXXXX")"
+trap 'rm -rf "$RENDER_ROOT"' EXIT
 
 if [[ ! -d "$ROOT/.git" ]]; then
   echo "error: $ROOT is not the MailOps git repo" >&2
@@ -69,16 +71,41 @@ for job in "${JOBS[@]}"; do
   label="com.gestionvelora.mailops.$job"
   plist="$ROOT/config/launchd/$label.plist"
   [[ -f "$plist" ]] || { echo "  missing $plist" >&2; continue; }
+  rendered="$RENDER_ROOT/$label.plist"
+  MAILOPS_RENDER_RUNTIME="$DEST_ROOT" MAILOPS_RENDER_WORKSPACE="$ROOT" \
+    python3 - "$plist" "$rendered" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:3])
+text = source.read_text(encoding="utf-8")
+values = {
+    "__MAILOPS_RUNTIME__": os.environ["MAILOPS_RENDER_RUNTIME"],
+    "__MAILOPS_WORKSPACE__": os.environ["MAILOPS_RENDER_WORKSPACE"],
+    "__MAILOPS_HOME__": str(Path.home()),
+    "__MS_GRAPH_TENANT_ID__": os.environ.get("MS_GRAPH_TENANT_ID", ""),
+    "__MS_GRAPH_CLIENT_ID__": os.environ.get("MS_GRAPH_CLIENT_ID", ""),
+    "__MS_GRAPH_MAILBOX__": os.environ.get("MS_GRAPH_MAILBOX", ""),
+}
+for token, value in values.items():
+    if token in text and not value:
+        raise SystemExit("{} is required to render {}".format(token.strip("_"), source.name))
+    text = text.replace(token, value)
+if "__MAILOPS_" in text or "__MS_GRAPH_" in text:
+    raise SystemExit("unresolved launchd template token in {}".format(source.name))
+target.write_text(text, encoding="utf-8")
+PY
   installed="$AGENTS/$label.plist"
   if launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1; then
-    if cmp -s "$plist" "$installed"; then
+    if cmp -s "$rendered" "$installed"; then
       continue
     fi
-    cp "$plist" "$installed"
+    cp "$rendered" "$installed"
     launchctl bootout "gui/$UID_NUM/$label" 2>/dev/null || true
     launchctl bootstrap "gui/$UID_NUM" "$installed" && echo "  reloaded $label (definition changed)"
   else
-    cp "$plist" "$installed"
+    cp "$rendered" "$installed"
     launchctl bootstrap "gui/$UID_NUM" "$installed" && echo "  bootstrapped $label"
   fi
 done

@@ -26,6 +26,9 @@ from .voice import VoiceCommanderBridge
 from .crm import CRMConnector, ClientJourneyService
 from .speech import LocalSpeechOutput
 from .autoresearch import BASELINE, Candidate, evaluate_dataset, freeze_dataset, run_catalog
+from .obligations import KINDS as OBLIGATION_KINDS, STATUSES as OBLIGATION_STATUSES, ObligationsLedger, format_brief_text
+from .verification import CATEGORIES as VERIFICATION_CATEGORIES, VerificationPackService, previous_period
+from .funding import CATEGORIES as FUNDING_CATEGORIES, JURISDICTIONS as FUNDING_JURISDICTIONS, REVIEW_STATUSES as FUNDING_REVIEW_STATUSES, FundingRadar, format_answer_text
 from .retrieval import (
     DEFAULT_EMBEDDING_MODEL,
     EmbeddingIndexer,
@@ -817,6 +820,193 @@ def command_retrieval_review_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def funding_radar(args: argparse.Namespace) -> FundingRadar:
+    return FundingRadar(StateStore(args.db), args.company, timeout=float(getattr(args, "timeout", 45.0) or 45.0))
+
+
+def command_funding_sources(args: argparse.Namespace) -> int:
+    radar = funding_radar(args)
+    if args.enable or args.disable:
+        for source_id in args.enable:
+            radar.set_source_enabled(source_id, True, args.by or "operator")
+        for source_id in args.disable:
+            radar.set_source_enabled(source_id, False, args.by or "operator")
+    rows = radar.sources()
+    if args.format == "text":
+        for row in rows:
+            print("{:<36} {:<9} {:<14} {:<10} {:<8} {} {}".format(
+                row["source_id"], row["jurisdiction"], row["kind"], row["category"],
+                "on" if row["enabled"] else "off", (row.get("last_status") or "never"), (row.get("last_fetched_at") or "")[:16],
+            ))
+        return 0
+    print(json.dumps(rows, indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def command_funding_scan(args: argparse.Namespace) -> int:
+    result = funding_radar(args).scan(args.source or None)
+    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+    return 0 if not result["errors"] or result["new_opportunities"] or any(item["status"] == "ok" for item in result["sources"]) else 1
+
+
+def command_funding_ask(args: argparse.Namespace) -> int:
+    answer = funding_radar(args).ask(
+        question=args.question, category=args.category, jurisdiction=args.jurisdiction, limit=args.limit,
+        min_score=args.min_score, include_reviewed=args.include_reviewed,
+    )
+    if args.format == "text":
+        print(format_answer_text(answer))
+    else:
+        print(json.dumps(answer, indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def command_funding_review(args: argparse.Namespace) -> int:
+    print(json.dumps(funding_radar(args).review(args.id, args.status, args.note, args.by), indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def command_funding_profile(args: argparse.Namespace) -> int:
+    radar = funding_radar(args)
+    if args.set_file or args.set:
+        changes: Dict[str, Any] = {}
+        if args.set_file:
+            changes.update(json.loads(Path(args.set_file).read_text(encoding="utf-8")))
+        for item in args.set:
+            key, _, value = item.partition("=")
+            if not key or not _:
+                raise ValueError("--set expects key=value")
+            try:
+                changes[key.strip()] = json.loads(value)
+            except json.JSONDecodeError:
+                changes[key.strip()] = value
+        profile = radar.update_profile(changes, args.by or "")
+    else:
+        profile = radar.profile()
+    print(json.dumps(profile, indent=2, ensure_ascii=False))
+    gaps = radar.profile_gaps(profile)
+    if gaps:
+        print("profile gaps: {}".format(", ".join(gaps)), file=sys.stderr)
+    return 0
+
+
+def ledger(args: argparse.Namespace) -> ObligationsLedger:
+    return ObligationsLedger(StateStore(args.db), args.company)
+
+
+def _kv_changes(pairs: List[str]) -> Dict[str, Any]:
+    changes: Dict[str, Any] = {}
+    for item in pairs:
+        key, sep, value = item.partition("=")
+        if not key or not sep:
+            raise ValueError("--set expects key=value")
+        try:
+            changes[key.strip()] = json.loads(value)
+        except json.JSONDecodeError:
+            changes[key.strip()] = value
+    return changes
+
+
+def command_obligations_list(args: argparse.Namespace) -> int:
+    rows = ledger(args).list(status=args.status, kind=args.kind, property_key=args.property, include_closed=args.all, limit=args.limit)
+    if args.format == "text":
+        from .obligations import assess
+        now = datetime.now(timezone.utc)
+        for row in rows:
+            level, reason = assess(row, now)
+            print("{:<20} {:<10} {:<11} {:<10} {:<60} {} {}".format(
+                row["obligation_id"], row["kind"], row["status"], (row["due_at"] or "")[:10], row["title"][:60],
+                "{:,.2f}".format(row["amount"]) if row.get("amount") else "", reason,
+            ))
+        return 0
+    print(json.dumps(rows, indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def command_obligations_add(args: argparse.Namespace) -> int:
+    fields: Dict[str, Any] = {
+        "title": args.title, "kind": args.kind, "due_at": args.due, "counterparty": args.counterparty, "amount": args.amount,
+        "owner": args.owner, "property_key": args.property, "consequence": args.consequence, "notes": args.notes,
+        "waiting_on": args.waiting_on, "promised_at": args.promised, "external_ref": args.ref,
+    }
+    if args.status:
+        fields["status"] = args.status
+    if args.evidence:
+        fields["evidence"] = args.evidence
+    if args.recurrence:
+        fields["recurrence"] = json.loads(args.recurrence)
+    if args.case:
+        fields["source_type"], fields["source_id"] = "case", args.case
+    fields = {key: value for key, value in fields.items() if value not in (None, "")}
+    print(json.dumps(ledger(args).add(fields, args.by), indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def command_obligations_update(args: argparse.Namespace) -> int:
+    changes = _kv_changes(args.set)
+    if args.status:
+        changes["status"] = args.status
+    if args.evidence:
+        changes["evidence"] = args.evidence
+    if args.note:
+        changes["notes"] = args.note
+    print(json.dumps(ledger(args).update(args.id, changes, args.by), indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def command_obligations_import(args: argparse.Namespace) -> int:
+    payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    items = payload["obligations"] if isinstance(payload, dict) and "obligations" in payload else payload
+    result = ledger(args).import_items(items, args.by)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if not result["errors"] else 1
+
+
+def command_obligations_sync(args: argparse.Namespace) -> int:
+    print(json.dumps(ledger(args).sync(), indent=2, ensure_ascii=False))
+    return 0
+
+
+def command_obligations_brief(args: argparse.Namespace) -> int:
+    brief = ledger(args).brief(soon_days=args.soon_days, watch_days=args.watch_days)
+    if args.format == "text":
+        print(format_brief_text(brief))
+    else:
+        print(json.dumps(brief, indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def verification(args: argparse.Namespace) -> VerificationPackService:
+    return VerificationPackService(StateStore(args.db), args.company)
+
+
+def command_verification_inputs_import(args: argparse.Namespace) -> int:
+    payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    items = payload.get("verification_inputs", payload) if isinstance(payload, dict) else payload
+    result = verification(args).import_inputs(items, args.by)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if not result["errors"] else 1
+
+
+def command_verification_preview(args: argparse.Namespace) -> int:
+    period = previous_period() if args.period == "previous" else args.period
+    print(json.dumps(verification(args).monthly(period, args.property), indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def command_verification_pack(args: argparse.Namespace) -> int:
+    period = previous_period() if args.period == "previous" else args.period
+    result = verification(args).generate_monthly(period, args.property, args.output_root, args.by)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def command_verification_aga(args: argparse.Namespace) -> int:
+    result = verification(args).generate_annual(args.year, args.property, args.output_root, args.by)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Gestion Velora approval-first mail operations")
     result.add_argument("--db", default="var/mailops.db")
@@ -1230,6 +1420,102 @@ def parser() -> argparse.ArgumentParser:
     retrieval_review.add_argument("--limit", type=int, default=300)
     retrieval_review.add_argument("--engineering-bootstrap", action="store_true", help="Populate weak labels for non-promotable engineering regression only")
     retrieval_review.set_defaults(func=command_retrieval_review_export)
+    funding_sources = sub.add_parser("funding-sources", help="List the public funding, tender, program, and event sources the radar scans, with freshness")
+    funding_sources.add_argument("--format", choices=["json", "text"], default="json")
+    funding_sources.add_argument("--enable", action="append", default=[], help="Source id to enable")
+    funding_sources.add_argument("--disable", action="append", default=[], help="Source id to disable")
+    funding_sources.add_argument("--by", default="")
+    funding_sources.set_defaults(func=command_funding_sources)
+    funding_scan = sub.add_parser("funding-scan", help="Read-only scan of Québec/Canada/Montréal public sources; stores scored opportunities (HTTP GET only)")
+    funding_scan.add_argument("--source", action="append", default=[], help="Scan only this source id (repeatable)")
+    funding_scan.add_argument("--timeout", type=float, default=45.0)
+    funding_scan.set_defaults(func=command_funding_scan)
+    funding_ask = sub.add_parser("funding-ask", help="Ask what funding, tenders, programs, or events the company can apply for right now")
+    funding_ask.add_argument("--question", default="", help="Natural-language question; category words (subvention, appel d'offres, événement…) narrow the answer")
+    funding_ask.add_argument("--category", choices=list(FUNDING_CATEGORIES), default="")
+    funding_ask.add_argument("--jurisdiction", choices=list(FUNDING_JURISDICTIONS), default="")
+    funding_ask.add_argument("--limit", type=int, default=25)
+    funding_ask.add_argument("--min-score", type=float, default=0.0)
+    funding_ask.add_argument("--include-reviewed", action="store_true", help="Also show dismissed and not-eligible items")
+    funding_ask.add_argument("--format", choices=["json", "text"], default="text")
+    funding_ask.set_defaults(func=command_funding_ask)
+    funding_review = sub.add_parser("funding-review", help="Record the operator decision on one opportunity (audited; nothing is submitted)")
+    funding_review.add_argument("--id", required=True)
+    funding_review.add_argument("--status", required=True, choices=list(FUNDING_REVIEW_STATUSES))
+    funding_review.add_argument("--note", default="")
+    funding_review.add_argument("--by", required=True)
+    funding_review.set_defaults(func=command_funding_review)
+    funding_profile = sub.add_parser("funding-profile", help="Show or update the company funding profile used for matching")
+    funding_profile.add_argument("--set-file", default="", help="JSON file whose keys are merged into the profile")
+    funding_profile.add_argument("--set", action="append", default=[], help="key=value (JSON values accepted), repeatable")
+    funding_profile.add_argument("--by", default="")
+    funding_profile.set_defaults(func=command_funding_profile)
+    ob_list = sub.add_parser("obligations-list", help="List ledger obligations (open by default) with their risk")
+    ob_list.add_argument("--status", choices=list(OBLIGATION_STATUSES), default="")
+    ob_list.add_argument("--kind", choices=list(OBLIGATION_KINDS), default="")
+    ob_list.add_argument("--property", default="")
+    ob_list.add_argument("--all", action="store_true", help="Include satisfied and cancelled")
+    ob_list.add_argument("--limit", type=int, default=500)
+    ob_list.add_argument("--format", choices=["json", "text"], default="text")
+    ob_list.set_defaults(func=command_obligations_list)
+    ob_add = sub.add_parser("obligations-add", help="Record one dated commitment in the ledger (audited)")
+    ob_add.add_argument("--title", required=True)
+    ob_add.add_argument("--kind", choices=list(OBLIGATION_KINDS), default="other")
+    ob_add.add_argument("--due", default="", help="ISO date or datetime")
+    ob_add.add_argument("--counterparty", default="")
+    ob_add.add_argument("--amount", default="")
+    ob_add.add_argument("--owner", default="")
+    ob_add.add_argument("--property", default="", help="Building or syndicate key, e.g. 'SDC Enticy'")
+    ob_add.add_argument("--consequence", default="")
+    ob_add.add_argument("--notes", default="")
+    ob_add.add_argument("--status", choices=list(OBLIGATION_STATUSES), default="")
+    ob_add.add_argument("--waiting-on", default="")
+    ob_add.add_argument("--promised", default="", help="Date the third party promised, for waiting obligations")
+    ob_add.add_argument("--evidence", action="append", default=[], help="Evidence label or reference (repeatable)")
+    ob_add.add_argument("--recurrence", default="", help='JSON such as {"months": 1, "until": "2027-07-31"}')
+    ob_add.add_argument("--case", default="", help="MailOps case key this obligation comes from")
+    ob_add.add_argument("--ref", default="", help="External reference for idempotent re-imports")
+    ob_add.add_argument("--by", required=True)
+    ob_add.set_defaults(func=command_obligations_add)
+    ob_update = sub.add_parser("obligations-update", help="Change status, dates, owner, or attach evidence; closing needs evidence")
+    ob_update.add_argument("--id", required=True)
+    ob_update.add_argument("--status", choices=list(OBLIGATION_STATUSES), default="")
+    ob_update.add_argument("--evidence", action="append", default=[])
+    ob_update.add_argument("--note", default="")
+    ob_update.add_argument("--set", action="append", default=[], help="key=value for due_at, promised_at, owner, waiting_on, amount, counterparty…")
+    ob_update.add_argument("--by", required=True)
+    ob_update.set_defaults(func=command_obligations_update)
+    ob_import = sub.add_parser("obligations-import", help="Import obligations from a JSON file (idempotent by external_ref)")
+    ob_import.add_argument("--file", required=True)
+    ob_import.add_argument("--by", required=True)
+    ob_import.set_defaults(func=command_obligations_import)
+    ob_sync = sub.add_parser("obligations-sync", help="Derive obligations from invoice states and funding decisions; mark breaches")
+    ob_sync.set_defaults(func=command_obligations_sync)
+    ob_brief = sub.add_parser("obligations-brief", help="Daily at-risk brief: breached, due soon, waiting past promise, signals")
+    ob_brief.add_argument("--soon-days", type=int, default=7)
+    ob_brief.add_argument("--watch-days", type=int, default=30)
+    ob_brief.add_argument("--format", choices=["json", "text"], default="text")
+    ob_brief.set_defaults(func=command_obligations_brief)
+    verification_import = sub.add_parser("verification-inputs-import", help="Import reviewed accounting controls for deposits, condo fees, UpperBee, insurance, maintenance, and budget")
+    verification_import.add_argument("--file", required=True)
+    verification_import.add_argument("--by", required=True)
+    verification_import.set_defaults(func=command_verification_inputs_import)
+    verification_preview = sub.add_parser("verification-preview", help="Preview a monthly verification pack without writing a PDF")
+    verification_preview.add_argument("--period", default="previous", help="YYYY-MM or previous")
+    verification_preview.add_argument("--property", required=True)
+    verification_preview.set_defaults(func=command_verification_preview)
+    verification_pack = sub.add_parser("verification-pack", help="Generate and receipt an evidence-linked monthly board PDF")
+    verification_pack.add_argument("--period", default="previous", help="YYYY-MM or previous")
+    verification_pack.add_argument("--property", required=True)
+    verification_pack.add_argument("--output-root", default="var/verification-packs")
+    verification_pack.add_argument("--by", required=True)
+    verification_pack.set_defaults(func=command_verification_pack)
+    verification_aga = sub.add_parser("verification-aga", help="Generate an AGA roll-up from twelve monthly pack receipts")
+    verification_aga.add_argument("--year", type=int, required=True)
+    verification_aga.add_argument("--property", required=True)
+    verification_aga.add_argument("--output-root", default="var/verification-packs")
+    verification_aga.add_argument("--by", required=True)
+    verification_aga.set_defaults(func=command_verification_aga)
     return result
 
 

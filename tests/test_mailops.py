@@ -37,7 +37,7 @@ from velora_mailops.autopilots import AutopilotService
 from velora_mailops.agents import AgentSupervisor
 from velora_mailops.memory import CompanyEvidenceService, LociClient
 from velora_mailops.playbooks import PlaybookSupervisor
-from velora_mailops.voice import VoiceCommanderBridge
+from velora_mailops.voice import VoiceCommanderBridge, VoiceRuntimeClient
 from velora_mailops.crm import CRMConnector, ClientJourneyService
 from velora_mailops.crm_mcp import CRMIntegrationRegistry, tool_is_read_only
 from velora_mailops.speech import LocalSpeechOutput
@@ -533,6 +533,27 @@ class AgentSupervisionTests(StoreCase):
         self.assertEqual(send.action_id, "email.send")
         self.assertEqual(send.approval, "double")
 
+    def test_voice_runtime_refines_through_loopback_commander(self):
+        response = unittest.mock.MagicMock()
+        response.read.return_value = json.dumps({
+            "cleanup": {
+                "rawText": "um set the budget to six fifty thousand",
+                "cleanedText": "Set the budget to 650 thousand",
+                "applied": ["filler-words", "numbers"],
+                "engineUsed": "custom",
+            },
+        }).encode()
+        response.__enter__.return_value = response
+        client = VoiceRuntimeClient("http://127.0.0.1:4873")
+        with patch("urllib.request.urlopen", return_value=response) as request:
+            result = client.refine("um set the budget to six fifty thousand")
+        self.assertEqual(result["text"], "Set the budget to 650 thousand")
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["cleanup_model"], "commander-1")
+        self.assertEqual(request.call_args.args[0].full_url, "http://127.0.0.1:4873/api/command/preview")
+        with self.assertRaises(ValueError):
+            VoiceRuntimeClient("https://voice.example.test")
+
 
 class MailOpsAutoresearchTests(StoreCase):
     def _dataset(self):
@@ -872,6 +893,49 @@ class KanbanDashboardTests(StoreCase):
         self.assertNotIn("agentStrip", html)
         self.assertNotIn("renderAgents", script)
         self.assertNotIn('data-view="agents"', html)
+
+    def test_crm_voice_assistant_proposes_then_verifies_writes(self):
+        html = (STATIC_ROOT / "kanban.html").read_text()
+        css = (STATIC_ROOT / "styles.css").read_text()
+        script = (STATIC_ROOT / "app.js").read_text()
+        self.assertIn("Talk to CRM", html)
+        self.assertIn("voiceAssistantPanel", html)
+        self.assertIn("voice-assistant-panel", css)
+        self.assertIn("window.SpeechRecognition || window.webkitSpeechRecognition", script)
+        self.assertIn("Parakeet + Commander-1", html + script)
+        self.assertIn('/api/voice/transcribe', script)
+        self.assertIn('/api/voice/transcribe/partial', script)
+        self.assertIn('setInterval(streamParakeetPartial, 900)', script)
+        self.assertIn('/api/voice/stream/start', script)
+        self.assertIn('/api/voice/stream/audio', script)
+        self.assertIn('/api/voice/stream/finish', script)
+        self.assertIn('pcm16Blob', script)
+        self.assertIn('Parakeet · live transcript', script)
+        self.assertNotIn('setVoiceStatus("Listening locally with Parakeet…"', script)
+        self.assertIn('/api/voice/refine', script)
+        self.assertIn("no command text stored", html + script)
+        self.assertIn("updateVoiceLiveMessage", script)
+        self.assertIn("You · live", script)
+        self.assertIn("voice-message.is-user.is-live", css)
+        self.assertIn("newClientFromVoice", script)
+        self.assertIn('/api/clients/create', script)
+        self.assertIn("+ CRM cleanup", script)
+        self.assertIn("resolveVoiceDeal", script)
+        self.assertIn("contracted", script)
+        self.assertIn("confirmArmedAt", script)
+        self.assertIn("Pointer confirmation is valid", script)
+        self.assertIn("next action(?:\\s+(?:for|of)", script)
+        self.assertIn("change)\\s+.+?\\s+next action", script)
+        self.assertIn("(?:toot|too|two)", script)
+        self.assertIn("function voiceEntityMention", script)
+        self.assertIn("Confirm CRM update", script)
+        self.assertIn("executeVoiceProposal", script)
+        self.assertIn("verifiedClientValue", script)
+        self.assertIn("CRM update verified", script)
+        self.assertIn("deleteDealDialog", html)
+        self.assertIn("deal-danger-zone", css)
+        self.assertIn('/api/deals/${encodeURIComponent(target.dealId)}/delete', script)
+        self.assertIn("expected_title", script)
 
     def test_field_sales_read_model_is_tenant_scoped_and_keeps_writes_off(self):
         service, task_id = self._service()

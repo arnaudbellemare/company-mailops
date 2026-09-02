@@ -1,5 +1,6 @@
 """The real-estate pipeline, the mail-to-client bridge, and the next-action loop."""
 
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -8,7 +9,7 @@ from pathlib import Path
 from velora_mailops.autopilots import AUTOPILOTS, AutopilotService
 from velora_mailops.database import StateStore, now_iso
 from velora_mailops.realestate import (
-    REAL_ESTATE_STAGES, classify_inquiry, client_file, deal_health,
+    REAL_ESTATE_STAGES, classify_inquiry, client_file, deal_health, delete_deal,
     display_name_for, extract_availability, find_person_by_email,
     is_client_sender, list_inquiries, move_deal_stage, record_visit_outcome,
     schedule_visit, seed_pipeline, set_next_action, sync_client_documents,
@@ -550,9 +551,12 @@ class FieldSalesPayloadTest(unittest.TestCase):
 
         with mock.patch.object(kanban_module, "BeadsClient", _NoBeads):
             service = kanban_module.KanbanService(state_path, temp.name)
+            # field_sales() judges health against the real clock, so the due date
+            # must be relative to it: a fixed July date rotted into "overdue" once
+            # the calendar passed it.
             service.set_deal_next_action(deal["deal_id"], {
                 "action": "Chase the response",
-                "due_at": (NOW + timedelta(days=1)).isoformat(),
+                "due_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
                 "by": "Operator",
             })
             payload = service.field_sales()
@@ -703,6 +707,22 @@ class DealComposerTest(unittest.TestCase):
         self.assertEqual(deal["next_action"], "Call to qualify")
         self.assertTrue(find_person_by_email(self.state, "gestion-velora", "marc.tremblay@gmail.com"))
 
+    def test_confirmed_voice_client_can_be_created_without_a_deal(self):
+        result = self.service.create_client_from_voice({
+            "display_name": "Arno Belmore",
+            "email": "asapbelmar@hotmail.com",
+            "phone": "5147771731",
+        })
+        self.assertTrue(result["created"])
+        self.assertEqual(result["client"]["person"]["display_name"], "Arno Belmore")
+        channels = {item["channel_type"]: item["value"] for item in result["client"]["channels"]}
+        self.assertEqual(channels["email"], "asapbelmar@hotmail.com")
+        self.assertEqual(channels["phone"], "5147771731")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.service.create_client_from_voice({
+                "display_name": "Duplicate", "email": "asapbelmar@hotmail.com",
+            })
+
     def test_refusals_are_specific(self):
         with self.assertRaises(ValueError):
             self.service.create_deal_from_board({"title": "", "stage_id": "stage-new-lead"})
@@ -726,6 +746,99 @@ class DealComposerTest(unittest.TestCase):
         deal = payload["clients"][0]
         self.assertEqual(deal["health"]["state"], "rotting")
         self.assertEqual(payload["deal_states"]["rotting"], 1)
+
+    def test_manual_uncheck_cannot_override_canonical_stage_facts(self):
+        result = self.service.create_deal_from_board({
+            "title": "Condo Mackay", "stage_id": "stage-new-lead",
+            "client_email": "sarah.morin@live.ca", "next_action": "Call Sarah",
+        })
+        checklist = self.service.toggle_deal_checklist(result["deal_id"], {
+            "item_id": "identity", "complete": False,
+        })
+        by_id = {item["id"]: item for item in checklist["items"]}
+        self.assertTrue(by_id["identity"]["complete"])
+        self.assertTrue(by_id["identity"]["automatic"])
+        self.assertTrue(by_id["next_action"]["complete"])
+        self.assertTrue(by_id["next_action"]["automatic"])
+
+    def test_interested_property_creates_a_linked_showing(self):
+        result = self.service.create_deal_from_board({
+            "title": "1160 Mackay #303", "stage_id": "stage-showing",
+            "client_email": "sarah.morin@live.ca",
+            "showing_location": "1160 Mackay St, Montréal",
+            "showing_at": "2026-07-25T14:00:00-04:00",
+        })
+        self.assertTrue(result["showing_id"])
+        activity = self.state.rows(
+            "SELECT * FROM sales_activities WHERE activity_id=?",
+            (result["showing_id"],),
+        )[0]
+        self.assertEqual(activity["activity_type"], "showing")
+        self.assertEqual(activity["deal_id"], result["deal_id"])
+        self.assertEqual(activity["person_id"], self.person["person_id"])
+        self.assertIn("1160 Mackay", activity["metadata_json"])
+
+    def test_showing_address_and_time_must_be_supplied_together(self):
+        with self.assertRaisesRegex(ValueError, "both the showing address"):
+            self.service.create_deal_from_board({
+                "title": "1160 Mackay #303", "stage_id": "stage-showing",
+                "client_email": "sarah.morin@live.ca",
+                "showing_location": "1160 Mackay St, Montréal",
+            })
+
+    def test_multiple_interested_properties_persist_and_create_showings(self):
+        properties = [
+            {
+                "reference": "1160 Mackay St, Montréal",
+                "showing_at": "2026-07-25T14:00:00-04:00",
+            },
+            {
+                "reference": "https://example.test/listings/42",
+                "showing_at": "2026-07-26T10:30:00-04:00",
+            },
+            {"reference": "Plateau 2BR shortlist", "showing_at": ""},
+        ]
+        result = self.service.create_deal_from_board({
+            "title": "Buyer shortlist", "stage_id": "stage-showing",
+            "client_email": "sarah.morin@live.ca",
+            "interested_properties": properties,
+        })
+        self.assertEqual(len(result["showing_ids"]), 2)
+        deal = self.state.rows(
+            "SELECT custom_fields_json FROM sales_deals WHERE deal_id=?",
+            (result["deal_id"],),
+        )[0]
+        self.assertEqual(json.loads(deal["custom_fields_json"])["interested_properties"], properties)
+        activities = self.state.rows(
+            "SELECT metadata_json FROM sales_activities WHERE deal_id=? ORDER BY starts_at",
+            (result["deal_id"],),
+        )
+        self.assertEqual(len(activities), 2)
+        self.assertEqual(
+            json.loads(activities[1]["metadata_json"])["listing_url"],
+            "https://example.test/listings/42",
+        )
+
+    def test_property_reference_is_required_when_showing_time_is_set(self):
+        with self.assertRaisesRegex(ValueError, "address or listing link"):
+            self.service.create_deal_from_board({
+                "title": "Buyer shortlist", "stage_id": "stage-showing",
+                "client_email": "sarah.morin@live.ca",
+                "interested_properties": [{
+                    "reference": "",
+                    "showing_at": "2026-07-25T14:00:00-04:00",
+                }],
+            })
+
+    def test_interested_properties_are_limited(self):
+        with self.assertRaisesRegex(ValueError, "no more than 20"):
+            self.service.create_deal_from_board({
+                "title": "Buyer shortlist", "stage_id": "stage-showing",
+                "client_email": "sarah.morin@live.ca",
+                "interested_properties": [
+                    {"reference": "Listing {}".format(index)} for index in range(21)
+                ],
+            })
 
 
 class DealMoveTest(unittest.TestCase):
@@ -787,6 +900,54 @@ class DealMoveTest(unittest.TestCase):
         self.assertEqual(count, 1)
 
 
+class DealDeleteTest(unittest.TestCase):
+    """Deleting a deal hides it while retaining the client and audit history."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(str(Path(self.temp.name) / "s.db"))
+        seed_pipeline(self.state, "gestion-velora", "tester")
+        records = SalesRecordService(self.state, "gestion-velora")
+        self.person = records.create_person(SalesPersonInput(display_name="Sarah Morin"))
+        self.deal = records.create_deal(SalesDealInput(
+            title="Condo Mackay", pipeline_id="pipeline-real-estate",
+            stage_id="stage-new-lead", person_id=self.person["person_id"]))["deal_id"]
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_delete_soft_deletes_only_the_exact_deal(self):
+        result = delete_deal(
+            self.state, "gestion-velora", self.deal, "Condo Mackay", "operator")
+        self.assertTrue(result["deleted"])
+        deleted_at = self.state.rows(
+            "SELECT deleted_at FROM sales_deals WHERE deal_id=?", (self.deal,))[0]["deleted_at"]
+        self.assertTrue(deleted_at)
+        self.assertEqual(deal_health(self.state, "gestion-velora"), [])
+        people = self.state.rows(
+            "SELECT display_name,deleted_at FROM sales_people WHERE person_id=?",
+            (self.person["person_id"],))
+        self.assertEqual(people[0]["display_name"], "Sarah Morin")
+        self.assertIsNone(people[0]["deleted_at"])
+
+    def test_title_guard_refuses_a_stale_or_wrong_confirmation(self):
+        with self.assertRaisesRegex(ValueError, "deal changed"):
+            delete_deal(
+                self.state, "gestion-velora", self.deal, "Different deal", "operator")
+        row = self.state.rows(
+            "SELECT deleted_at FROM sales_deals WHERE deal_id=?", (self.deal,))[0]
+        self.assertIsNone(row["deleted_at"])
+
+    def test_delete_is_audited(self):
+        delete_deal(self.state, "gestion-velora", self.deal, "Condo Mackay", "operator")
+        audits = self.state.rows(
+            "SELECT action,actor FROM audit_events WHERE entity_id=?", (self.deal,))
+        self.assertTrue(any(
+            row["action"] == "sales.deal.delete" and row["actor"] == "operator"
+            for row in audits
+        ))
+
+
 class ClientUpdateTest(unittest.TestCase):
     """Editing a client: name, channels, and the areas they are hunting in."""
 
@@ -835,9 +996,20 @@ class ClientUpdateTest(unittest.TestCase):
     def test_phone_is_added_as_its_own_channel(self):
         self._update(phone="514 555 1234")
         row = self.state.rows(
-            "SELECT normalized_value,is_primary FROM sales_person_channels WHERE channel_type='phone'")[0]
+            "SELECT value,normalized_value,is_primary FROM sales_person_channels WHERE channel_type='phone'")[0]
+        self.assertEqual(row["value"], "514 555 1234")
         self.assertEqual(row["normalized_value"], "5145551234")
         self.assertTrue(row["is_primary"])
+
+    def test_client_file_recovers_legacy_redacted_phone_for_display(self):
+        self._update(phone="514 555 1234")
+        with self.state.connect() as connection:
+            connection.execute(
+                "UPDATE sales_person_channels SET value='[REDACTED_ACCOUNT]' WHERE channel_type='phone'"
+            )
+        result = client_file(self.state, "gestion-velora", self.person["person_id"])
+        phone = next(channel for channel in result["channels"] if channel["channel_type"] == "phone")
+        self.assertEqual(phone["value"], "5145551234")
 
     def test_a_demoted_email_can_be_promoted_back(self):
         self._update(email="new@x.com")

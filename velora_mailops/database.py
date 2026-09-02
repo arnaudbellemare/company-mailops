@@ -1415,6 +1415,179 @@ ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT '';
 """
 
 
+FUNDING_SCHEMA_MIGRATION_9 = """
+CREATE TABLE IF NOT EXISTS funding_sources (
+    company_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    jurisdiction TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    category TEXT NOT NULL,
+    url TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_fetched_at TEXT,
+    last_status TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    last_item_count INTEGER NOT NULL DEFAULT 0,
+    last_content_hash TEXT NOT NULL DEFAULT '',
+    last_changed_at TEXT,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(company_id, source_id)
+);
+CREATE TABLE IF NOT EXISTS funding_opportunities (
+    company_id TEXT NOT NULL,
+    opportunity_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    external_id TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL,
+    jurisdiction TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL,
+    published_at TEXT NOT NULL DEFAULT '',
+    deadline_at TEXT NOT NULL DEFAULT '',
+    starts_at TEXT NOT NULL DEFAULT '',
+    amount_text TEXT NOT NULL DEFAULT '',
+    region TEXT NOT NULL DEFAULT '',
+    language TEXT NOT NULL DEFAULT 'fr',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    raw_json TEXT NOT NULL DEFAULT '{}',
+    match_score REAL NOT NULL DEFAULT 0,
+    match_reasons_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'open',
+    review_status TEXT NOT NULL DEFAULT 'new',
+    review_note TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    reviewed_at TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(company_id, opportunity_id)
+);
+CREATE INDEX IF NOT EXISTS funding_opportunities_rank
+    ON funding_opportunities(company_id, status, category, match_score);
+CREATE INDEX IF NOT EXISTS funding_opportunities_seen
+    ON funding_opportunities(company_id, first_seen_at);
+CREATE TABLE IF NOT EXISTS funding_scan_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    http_status INTEGER NOT NULL DEFAULT 0,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    new_count INTEGER NOT NULL DEFAULT 0,
+    updated_count INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS funding_scan_runs_source
+    ON funding_scan_runs(company_id, source_id, completed_at);
+CREATE TABLE IF NOT EXISTS funding_profiles (
+    company_id TEXT PRIMARY KEY,
+    profile_json TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+OBLIGATIONS_SCHEMA_MIGRATION_10 = """
+CREATE TABLE IF NOT EXISTS obligations (
+    company_id TEXT NOT NULL,
+    obligation_id TEXT NOT NULL,
+    external_ref TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    counterparty TEXT NOT NULL DEFAULT '',
+    property_key TEXT NOT NULL DEFAULT '',
+    amount REAL,
+    currency TEXT NOT NULL DEFAULT 'CAD',
+    due_at TEXT NOT NULL DEFAULT '',
+    promised_at TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    waiting_on TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL DEFAULT 'manual',
+    source_id TEXT NOT NULL DEFAULT '',
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    consequence TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    recurrence_json TEXT NOT NULL DEFAULT '{}',
+    satisfied_at TEXT NOT NULL DEFAULT '',
+    satisfied_by TEXT NOT NULL DEFAULT '',
+    parent_id TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(company_id, obligation_id)
+);
+CREATE INDEX IF NOT EXISTS obligations_due ON obligations(company_id, status, due_at);
+CREATE INDEX IF NOT EXISTS obligations_ref ON obligations(company_id, external_ref);
+CREATE TABLE IF NOT EXISTS obligation_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id TEXT NOT NULL,
+    obligation_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS obligation_events_obligation ON obligation_events(company_id, obligation_id, id);
+"""
+
+
+VERIFICATION_PACK_SCHEMA_MIGRATION_11 = """
+CREATE TABLE IF NOT EXISTS verification_inputs (
+    company_id TEXT NOT NULL,
+    input_id TEXT NOT NULL,
+    external_ref TEXT NOT NULL,
+    property_key TEXT NOT NULL,
+    period TEXT NOT NULL,
+    category TEXT NOT NULL CHECK(category IN (
+        'deposits','condo_fees','upperbee','insurance_claims','maintenance','budget_variance'
+    )),
+    label TEXT NOT NULL,
+    expected_amount REAL,
+    actual_amount REAL,
+    currency TEXT NOT NULL DEFAULT 'CAD',
+    status TEXT NOT NULL CHECK(status IN (
+        'reconciled','pending','exception','not_applicable','source_missing'
+    )),
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT NOT NULL,
+    reviewed_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(company_id,input_id),
+    UNIQUE(company_id,external_ref)
+);
+CREATE INDEX IF NOT EXISTS verification_inputs_period
+    ON verification_inputs(company_id,property_key,period,category,status);
+CREATE TABLE IF NOT EXISTS verification_packs (
+    company_id TEXT NOT NULL,
+    pack_id TEXT NOT NULL,
+    pack_type TEXT NOT NULL CHECK(pack_type IN ('monthly','annual')),
+    property_key TEXT NOT NULL,
+    period TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('verified','incomplete','exception')),
+    manifest_json TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    generated_by TEXT NOT NULL,
+    generated_at TEXT NOT NULL,
+    PRIMARY KEY(company_id,pack_id),
+    UNIQUE(company_id,pack_type,property_key,period,content_sha256)
+);
+CREATE INDEX IF NOT EXISTS verification_packs_period
+    ON verification_packs(company_id,property_key,pack_type,period,generated_at);
+"""
+
+
 SCHEMA_MIGRATIONS = (
     (1, "canonical-sales-model", SALES_SCHEMA_MIGRATION_1),
     (2, "conversational-mcp-executions", MCP_SCHEMA_MIGRATION_2),
@@ -1424,6 +1597,9 @@ SCHEMA_MIGRATIONS = (
     (6, "approval-first-call-operations", CALL_OPS_SCHEMA_MIGRATION_6),
     (7, "operator-semantic-tag-overrides", SEMANTIC_TAG_SCHEMA_MIGRATION_7),
     (8, "sender-display-names", SENDER_NAME_SCHEMA_MIGRATION_8),
+    (9, "funding-opportunity-radar", FUNDING_SCHEMA_MIGRATION_9),
+    (10, "obligations-ledger", OBLIGATIONS_SCHEMA_MIGRATION_10),
+    (11, "monthly-verification-packs", VERIFICATION_PACK_SCHEMA_MIGRATION_11),
 )
 
 

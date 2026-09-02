@@ -377,7 +377,8 @@ class LaunchdServiceConsistencyTest(unittest.TestCase):
             dashboard_path = plistlib.load(handle)["EnvironmentVariables"]["PATH"]
         # pdftotext, pdftoppm, and tesseract all live in the Homebrew prefix.
         self.assertIn("/opt/homebrew/bin", runner_path)
-        self.assertEqual(runner_path, dashboard_path)
+        self.assertNotIn("/Users/", dashboard_path)
+        self.assertEqual(runner_path, dashboard_path.replace("__MAILOPS_HOME__", "$HOME"))
 
 
 class ImmediateLockBoundTest(unittest.TestCase):

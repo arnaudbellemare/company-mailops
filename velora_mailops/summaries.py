@@ -27,7 +27,17 @@ class SummaryService:
             "SELECT invoice_number,customer,amount,state FROM invoices WHERE updated_at>=? ORDER BY updated_at DESC",
             (start,),
         )
-        lines = ["# Gestion Velora Daily Mail Brief", "", "## New and updated mail"]
+        from .obligations import ObligationsLedger, assess
+        at_risk = []
+        for row in ObligationsLedger(self.state).list(include_closed=False, limit=2000):
+            level, reason = assess(row, now)
+            if level in ("breached", "critical", "high", "waiting_overdue"):
+                at_risk.append((level, row, reason))
+        lines = ["# Gestion Velora Daily Mail Brief", "", "## Obligations at risk"]
+        lines.extend("- [{}] {} — {} — {}".format(level.replace("_", " "), row["title"], row["counterparty"] or "no counterparty", reason) for level, row, reason in at_risk)
+        if not at_risk:
+            lines.append("- No obligation is breached, due this week, or waiting past its promise.")
+        lines.extend(["", "## New and updated mail"])
         for item in messages:
             lines.append("- [{}] {} ({:.0%})".format(item["topic"], item["subject"], item["confidence"]))
         lines.extend(["", "## Overdue tasks"])

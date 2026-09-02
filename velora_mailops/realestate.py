@@ -457,6 +457,38 @@ def set_next_action(
     return {"deal_id": deal_id, "next_action": action, "next_action_due_at": due_at}
 
 
+def delete_deal(
+    state: StateStore, company_id: str, deal_id: str, expected_title: str, actor: str,
+) -> Dict[str, Any]:
+    """Soft-delete one exact deal without deleting its client or evidence."""
+    deals = state.rows(
+        """SELECT deal_id,title,person_id,stage_id,status,deleted_at
+           FROM sales_deals WHERE company_id=? AND deal_id=? AND deleted_at IS NULL""",
+        (company_id, deal_id),
+    )
+    if not deals:
+        raise ValueError("Unknown deal")
+    deal = dict(deals[0])
+    if str(expected_title or "").strip() != str(deal["title"]):
+        raise ValueError("The deal changed; reopen it before deleting")
+    timestamp = now_iso()
+    with state.connect() as connection:
+        connection.execute(
+            """UPDATE sales_deals SET deleted_at=?,updated_at=?
+               WHERE company_id=? AND deal_id=? AND deleted_at IS NULL""",
+            (timestamp, timestamp, company_id, deal_id),
+        )
+    state.record_audit(
+        "sales.deal.delete", "deal", deal_id,
+        {key: deal[key] for key in ("title", "person_id", "stage_id", "status")},
+        {"deleted_at": timestamp}, actor=actor, company_id=company_id,
+    )
+    return {
+        "deleted": True, "deal_id": deal_id, "title": str(deal["title"]),
+        "person_id": str(deal.get("person_id") or ""), "deleted_at": timestamp,
+    }
+
+
 # -- the road loop: visits, outcomes, availability -------------------------
 
 #: What an agent should do next when a deal sits in a stage with no scheduled
@@ -810,11 +842,23 @@ def client_file(state: StateStore, company_id: str, ref: str) -> Dict[str, Any]:
     import json as _json
     custom = _json.loads(str(person.pop("custom_fields_json") or "{}"))
     person["preferred_areas"] = custom.get("preferred_areas") or []
+    person["target_price"] = custom.get("target_price") or ""
+    person["property_type"] = custom.get("property_type") or ""
     channels = state.rows(
-        """SELECT channel_type, value, is_primary FROM sales_person_channels
+        """SELECT channel_type, value, normalized_value, is_primary FROM sales_person_channels
            WHERE company_id=? AND person_id=? ORDER BY is_primary DESC""",
         (company_id, person_id),
     )
+    channel_values = []
+    for row in channels:
+        channel = dict(row)
+        if (
+            channel["channel_type"] in {"phone", "whatsapp"}
+            and channel["value"] in {"[REDACTED_ACCOUNT]", "[REDACTED_PHONE]"}
+        ):
+            channel["value"] = channel["normalized_value"]
+        channel.pop("normalized_value", None)
+        channel_values.append(channel)
     deals = [
         deal for deal in deal_health(state, company_id)
         if deal["person_id"] == person_id
@@ -842,7 +886,7 @@ def client_file(state: StateStore, company_id: str, ref: str) -> Dict[str, Any]:
     )
     return {
         "person": person,
-        "channels": [dict(row) for row in channels],
+        "channels": channel_values,
         "deals": deals,
         "documents": [dict(row) for row in documents],
         "cases": [dict(row) for row in cases],
@@ -910,6 +954,7 @@ def update_client(
     state: StateStore, company_id: str, person_ref: str, actor: str,
     display_name: Optional[str] = None, email: Optional[str] = None,
     phone: Optional[str] = None, preferred_areas: Optional[Any] = None,
+    target_price: Optional[str] = None, property_type: Optional[str] = None,
     language: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Edit a client: name, contact channels, and the areas they are hunting in.
@@ -955,18 +1000,30 @@ def update_client(
             after["preferred_language"] = clean
             fields.append("preferred_language=?")
             values.append(clean)
+    custom = _json.loads(str(person["custom_fields_json"] or "{}"))
+    custom_changed = False
     if preferred_areas is not None:
         if isinstance(preferred_areas, str):
             areas = [part.strip() for part in preferred_areas.split(",") if part.strip()]
         else:
             areas = [str(part).strip() for part in preferred_areas if str(part).strip()]
-        custom = _json.loads(str(person["custom_fields_json"] or "{}"))
         if areas != custom.get("preferred_areas"):
             before["preferred_areas"] = custom.get("preferred_areas")
             after["preferred_areas"] = areas
             custom["preferred_areas"] = areas
-            fields.append("custom_fields_json=?")
-            values.append(canonical_json(custom))
+            custom_changed = True
+    for key, raw_value in (("target_price", target_price), ("property_type", property_type)):
+        if raw_value is None:
+            continue
+        clean = str(raw_value).strip()[:120]
+        if clean != str(custom.get(key) or ""):
+            before[key] = custom.get(key)
+            after[key] = clean
+            custom[key] = clean
+            custom_changed = True
+    if custom_changed:
+        fields.append("custom_fields_json=?")
+        values.append(canonical_json(custom))
     if fields:
         with state.connect() as connection:
             connection.execute(

@@ -1,6 +1,19 @@
 (() => {
   "use strict";
 
+  // A dashboard boot failure must never strand the operator behind a spinner.
+  // This boundary also turns deployment-only browser errors into a useful,
+  // visible diagnosis instead of requiring console access.
+  window.addEventListener("error", (event) => {
+    const loading = document.querySelector("#loadingScreen");
+    const banner = document.querySelector("#errorBanner");
+    const message = document.querySelector("#errorMessage");
+    loading?.classList.add("is-hidden");
+    loading?.setAttribute("aria-hidden", "true");
+    if (message) message.textContent = `Interface startup failed: ${event.message || "Unknown browser error"}`;
+    if (banner) banner.hidden = false;
+  });
+
   let mutationToken = "";
   const columnMeta = {
     triage: { title: "New / Triage", hint: "Unscheduled cases" },
@@ -10,7 +23,8 @@
     done: { title: "Done", hint: "Resolved evidence" },
   };
   const priorityMeta = ["Urgent", "High", "Normal", "Low", "Backlog"];
-  const state = { data: null, fieldData: null, documentData: null, detail: null, selectedId: null, selectedDocumentId: null, selectedFactId: null, documentReviewMode: "form", documentDraftValues: {}, activeTab: "overview", desktopView: "board", mobileView: "today", mobileSearch: "", search: "", priorities: new Set(), signals: new Set(), forcedColumn: "", documentSearch: "", documentScope: "all", documentType: "", documentView: "grid" };
+  const state = { data: null, fieldData: null, documentData: null, crmData: null, crmTab: "pipeline", selectedClientId: null, detail: null, selectedId: null, selectedDocumentId: null, selectedFactId: null, documentReviewMode: "form", documentDraftValues: {}, activeTab: "overview", desktopView: "board", mobileView: "today", mobileSearch: "", search: "", priorities: new Set(), signals: new Set(), forcedColumn: "", documentSearch: "", documentScope: "all", documentType: "", documentView: "grid", activeDealDetail: null, deleteDealTarget: null, obligationsData: null, obligationsScope: "risk", obligationsSearch: "", obligationsKind: "", obligationsProperty: "", selectedObligationId: null, obligationsFormOpen: false, fundingData: null, fundingScope: "all", fundingSearch: "", fundingCategory: "", fundingJurisdiction: "", selectedFundingId: null, fundingBusy: false };
+  const voiceState = { recognition: null, captionRecognition: null, recorder: null, stream: null, streamSession: "", chunks: [], confirmArmedAt: 0, discardRecording: false, liveMessage: null, listening: false, listenArmedAt: 0, openedAt: 0, pending: null, proposalShownAt: 0, welcomed: false, runtime: null, lastSource: "typed", partialActive: false, partialAudioContext: null, partialGeneration: 0, partialGain: null, partialInFlight: false, partialPcmChunks: [], partialPcmSamples: 0, partialProcessor: null, partialQueued: false, partialSentChunks: 0, partialSource: null, partialTimer: null };
 
   const $ = (selector) => document.querySelector(selector);
   const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -47,6 +61,13 @@
     const index = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
     return `${(bytes / (1024 ** index)).toFixed(index ? 1 : 0)} ${units[index]}`;
   };
+  const formatPhone = (value) => {
+    const text = String(value || "").trim();
+    const digits = text.replace(/\D/g, "");
+    if (digits.length === 10) return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
+    if (digits.length === 11 && digits.startsWith("1")) return `+1 (${digits.slice(1, 4)}) ${digits.slice(4, 7)}-${digits.slice(7)}`;
+    return text;
+  };
 
   function toast(message) {
     const node = document.createElement("div");
@@ -54,6 +75,726 @@
     node.textContent = message;
     $("#toastRegion").append(node);
     setTimeout(() => node.remove(), 2800);
+  }
+
+  function voiceMessage(role, text) {
+    const conversation = $("#voiceConversation");
+    const node = document.createElement("div");
+    node.className = `voice-message ${role === "You" ? "is-user" : ""}`;
+    node.innerHTML = `<strong>${escapeHtml(role)}</strong>${escapeHtml(text)}`;
+    conversation.append(node);
+    conversation.scrollTop = conversation.scrollHeight;
+    return node;
+  }
+
+  function updateVoiceLiveMessage(text) {
+    const value = String(text || "").trim() || "Listening…";
+    $("#voiceTextInput").value = value === "Listening…" ? "" : value;
+    if (!voiceState.liveMessage) {
+      voiceState.liveMessage = voiceMessage("You", value);
+      voiceState.liveMessage.classList.add("is-live");
+    }
+    voiceState.liveMessage.innerHTML = `<strong>You · live</strong><span>${escapeHtml(value)}</span>`;
+    const conversation = $("#voiceConversation");
+    conversation.scrollTop = conversation.scrollHeight;
+  }
+
+  function commitVoiceLiveMessage(text) {
+    if (!voiceState.liveMessage) return false;
+    voiceState.liveMessage.classList.remove("is-live");
+    voiceState.liveMessage.innerHTML = `<strong>You</strong>${escapeHtml(text)}`;
+    $("#voiceTextInput").value = text;
+    voiceState.liveMessage = null;
+    return true;
+  }
+
+  function clearVoiceLiveMessage() {
+    voiceState.liveMessage?.remove();
+    voiceState.liveMessage = null;
+    $("#voiceTextInput").value = "";
+  }
+
+  function speakVoice(text) {
+    if (!("speechSynthesis" in window) || !text) return;
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = navigator.language || "en-CA";
+    utterance.rate = .98;
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function answerVoice(text, { speak = true } = {}) {
+    voiceMessage("CRM assistant", text);
+    if (speak) speakVoice(text);
+  }
+
+  function setVoiceStatus(text, listening = false) {
+    $("#voiceStatus").textContent = text;
+    $("#voiceStatus").classList.toggle("is-listening", listening);
+  }
+
+  async function loadVoiceRuntime() {
+    try {
+      voiceState.runtime = await api("/api/voice/status");
+    } catch (error) {
+      voiceState.runtime = { connected: false, parakeet_ready: false, commander_ready: false };
+    }
+    const ready = voiceState.runtime.connected && voiceState.runtime.parakeet_ready && voiceState.runtime.commander_ready;
+    $("#voiceRuntime").classList.toggle("is-ready", ready);
+    $("#voiceRuntimeLabel").textContent = ready ? "Parakeet + Commander-1" : "Browser voice fallback";
+    renderVoicePrivacyLabel(ready);
+    return ready;
+  }
+
+  function renderVoicePrivacyLabel(ready = voiceState.runtime?.connected && voiceState.runtime?.parakeet_ready && voiceState.runtime?.commander_ready) {
+    const events = Object.values(voiceState.runtime?.telemetry?.events || {}).reduce((total, value) => total + Number(value || 0), 0);
+    $("#voicePrivacyLabel").textContent = ready ? `${events} private events · no command text stored` : "No command text stored";
+  }
+
+  function incrementVoiceMetric(name) {
+    if (!voiceState.runtime) return;
+    voiceState.runtime.telemetry ||= { events: {} };
+    voiceState.runtime.telemetry.events ||= {};
+    voiceState.runtime.telemetry.events[name] = Number(voiceState.runtime.telemetry.events[name] || 0) + 1;
+    renderVoicePrivacyLabel();
+  }
+
+  function recordVoiceOutcome(outcome) {
+    api("/api/voice/telemetry", { method: "POST", body: JSON.stringify({ outcome, source: voiceState.lastSource }) })
+      .then(() => incrementVoiceMetric(outcome)).catch(() => {});
+  }
+
+  async function refineAndInterpretVoice(text, source = "typed", { reuseLive = false } = {}) {
+    const utterance = String(text || "").trim();
+    if (!utterance) return;
+    voiceState.lastSource = source;
+    if (reuseLive) updateVoiceLiveMessage(utterance);
+    const control = utterance.toLowerCase().replace(/[?.!]+$/g, "");
+    if (["confirm", "confirm it", "yes confirm", "apply it", "do it", "cancel", "cancel it", "never mind", "do not do it"].includes(control)) {
+      interpretVoice(utterance, { reuseLive });
+      return;
+    }
+    setVoiceStatus(source === "typed" ? "Refining with Commander-1…" : "Cleaning the transcript with Commander-1…");
+    try {
+      const result = await api("/api/voice/refine", { method: "POST", body: JSON.stringify({ text: utterance, source }) });
+      incrementVoiceMetric("refine");
+      const engine = result.cleanup_model === "commander-1" ? "Commander-1" : "Voice Commander fallback";
+      const refined = refineCrmDictation(result.text || utterance);
+      setVoiceStatus(result.runtime === "voice-commander" ? `${engine} + CRM cleanup · ${result.latency_ms} ms` : "Local voice fallback used");
+      interpretVoice(refined, { reuseLive });
+    } catch (error) {
+      setVoiceStatus("Using the original words; refinement was unavailable.");
+      interpretVoice(utterance, { reuseLive });
+    }
+  }
+
+  function currentVoiceDetail() {
+    return state.activeDealDetail;
+  }
+
+  function voiceHelp() {
+    const text = "Try: brief me on this client; what needs follow-up today; set the next action to call tomorrow; move this deal to contacted; or update the budget to 700 thousand dollars.";
+    answerVoice(text);
+  }
+
+  function voiceBrief(detail = currentVoiceDetail()) {
+    if (!detail) {
+      answerVoice("Open a deal first, then ask me to brief you on that client.");
+      return;
+    }
+    const deal = detail.deal;
+    const person = detail.client?.person || {};
+    const areas = person.preferred_areas?.join(", ") || "no preferred areas recorded";
+    const price = person.target_price ? `a target price of ${person.target_price}` : "no target price recorded";
+    const action = deal.next_action || "no next action";
+    answerVoice(`${person.display_name || "This client"} is at ${deal.health?.stage || deal.stage_id} for ${deal.title}. The next action is ${action}. They have ${areas} and ${price}.`);
+    recordVoiceOutcome("understood");
+  }
+
+  function voiceToday() {
+    const deals = state.crmData?.deals || [];
+    const needsAction = deals.filter((deal) => !deal.next_action || ["overdue", "rotting", "stale"].includes(deal.health?.state));
+    if (!needsAction.length) {
+      answerVoice(`All ${deals.length} active ${deals.length === 1 ? "deal is" : "deals are"} on track.`);
+      recordVoiceOutcome("understood");
+      return;
+    }
+    const sample = needsAction.slice(0, 3).map((deal) => `${deal.title}: ${deal.health?.reason || "needs a next action"}`).join("; ");
+    answerVoice(`${needsAction.length} ${needsAction.length === 1 ? "deal needs" : "deals need"} attention. ${sample}`);
+    recordVoiceOutcome("understood");
+  }
+
+  function showVoiceProposal(proposal) {
+    voiceState.pending = proposal;
+    voiceState.proposalShownAt = Date.now();
+    const node = $("#voiceProposal");
+    node.hidden = false;
+    node.innerHTML = `<strong>Confirm CRM update</strong><small>${escapeHtml(proposal.summary)}</small><div><button type="button" id="voiceConfirmProposal">Confirm update</button><button type="button" id="voiceCancelProposal">Cancel</button></div>`;
+    $("#voiceConfirmProposal").addEventListener("pointerdown", () => { voiceState.confirmArmedAt = Date.now(); });
+    $("#voiceConfirmProposal").addEventListener("click", (event) => {
+      // The proposal is inserted above the command form. Embedded harnesses can
+      // release the form's original Send click over this newly inserted button.
+      // Pointer confirmation is valid only when pointer-down began here.
+      if (Date.now() - voiceState.proposalShownAt < 800) return;
+      if (event.detail > 0 && Date.now() - voiceState.confirmArmedAt > 1200) return;
+      voiceState.confirmArmedAt = 0;
+      executeVoiceProposal();
+    });
+    $("#voiceCancelProposal").addEventListener("click", cancelVoiceProposal);
+    answerVoice(`I’m ready to ${proposal.spoken}. Say confirm to apply it, or cancel.`);
+    recordVoiceOutcome("proposed");
+  }
+
+  function cancelVoiceProposal() {
+    voiceState.pending = null;
+    $("#voiceProposal").hidden = true;
+    $("#voiceProposal").innerHTML = "";
+    answerVoice("Cancelled. Nothing was changed.");
+    recordVoiceOutcome("cancelled");
+  }
+
+  function verifiedClientValue(detail, proposal) {
+    const person = detail.client?.person || {};
+    if (proposal.field === "phone") return (detail.client?.channels || []).find((channel) => channel.channel_type === "phone")?.value || "";
+    if (proposal.field === "preferred_areas") return (person.preferred_areas || []).join(", ");
+    return String(person[proposal.field] || "");
+  }
+
+  function comparableVoiceValue(value) {
+    return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  }
+
+  async function executeVoiceProposal() {
+    const proposal = voiceState.pending;
+    if (!proposal) {
+      answerVoice("There is no pending CRM update to confirm.");
+      return;
+    }
+    voiceState.pending = null;
+    $("#voiceProposal").hidden = true;
+    setVoiceStatus("Updating and verifying the CRM…");
+    try {
+      if (proposal.kind === "create-client") {
+        const created = await api("/api/clients/create", {
+          method: "POST",
+          body: JSON.stringify({ display_name: proposal.name, email: proposal.email, phone: proposal.phone }),
+        });
+        const person = created.client?.person || {};
+        const channels = created.client?.channels || [];
+        const savedEmail = channels.find((channel) => channel.channel_type === "email")?.value || "";
+        const savedPhone = channels.find((channel) => channel.channel_type === "phone")?.value || "";
+        if (person.display_name !== proposal.name || savedEmail.toLowerCase() !== proposal.email.toLowerCase() || comparableVoiceValue(savedPhone) !== comparableVoiceValue(proposal.phone)) {
+          throw new Error("The saved client did not match the confirmed proposal");
+        }
+        clientRoster = null;
+        await refreshCRM();
+        answerVoice(`Done. I created ${proposal.name} and verified the email and phone in the CRM.`);
+        setVoiceStatus("New client verified");
+        recordVoiceOutcome("confirmed");
+        return;
+      } else if (proposal.kind === "next-action") {
+        await api(`/api/deals/${encodeURIComponent(proposal.dealId)}/next-action`, { method: "POST", body: JSON.stringify({ action: proposal.value, due_at: proposal.dueAt || "", by: "Voice operator" }) });
+      } else if (proposal.kind === "stage") {
+        await api(`/api/deals/${encodeURIComponent(proposal.dealId)}/move`, { method: "POST", body: JSON.stringify({ stage_id: proposal.value, by: "Voice operator" }) });
+      } else if (proposal.kind === "client") {
+        await api(`/api/clients/${encodeURIComponent(proposal.personId)}/update`, { method: "POST", body: JSON.stringify({ [proposal.field]: proposal.value, by: "Voice operator" }) });
+      }
+      await refreshCRM();
+      const verified = await api(`/api/deals/${encodeURIComponent(proposal.dealId)}`);
+      state.activeDealDetail = verified;
+      if (proposal.kind === "next-action" && verified.deal.next_action !== proposal.value) throw new Error("The saved next action did not match the proposal");
+      if (proposal.kind === "stage" && verified.deal.stage_id !== proposal.value) throw new Error("The saved stage did not match the proposal");
+      if (proposal.kind === "client" && comparableVoiceValue(verifiedClientValue(verified, proposal)) !== comparableVoiceValue(proposal.value)) throw new Error("The saved client value did not match the proposal");
+      await openDealDrawer(proposal.dealId);
+      const completion = proposal.kind === "stage" ? `Done. I verified that the deal is now in ${verified.deal.health?.stage || proposal.stageName}.` : `Done. I verified the CRM update: ${proposal.summary}`;
+      answerVoice(completion);
+      setVoiceStatus("CRM update verified");
+      recordVoiceOutcome("confirmed");
+    } catch (error) {
+      answerVoice(`I could not verify that update. ${error.message}`);
+      setVoiceStatus("Update not completed");
+      recordVoiceOutcome("failed");
+    }
+  }
+
+  function stageFromVoice(detail, text) {
+    const normalized = text.toLowerCase().replaceAll("/", " ");
+    const aliases = { contacted: "stage-contacted", qualified: "stage-qualified", showing: "stage-showing", showings: "stage-showing", offer: "stage-offer", "under contract": "stage-under-contract", contracted: "stage-under-contract", closed: "stage-closed-won", won: "stage-closed-won", lost: "stage-closed-lost", "new lead": "stage-new-lead" };
+    const alias = Object.entries(aliases).find(([name]) => normalized.includes(name));
+    if (alias) return detail.stages.find((stage) => stage.stage_id === alias[1]);
+    return detail.stages.find((stage) => normalized.includes(stage.name.toLowerCase()));
+  }
+
+  function normalizeSpokenMoney(value) {
+    const clean = value.toLowerCase().replaceAll(",", "").replaceAll(" dollars", "").replace(/[.!?]+$/g, "").trim();
+    const match = clean.match(/^([\d.]+)\s*(thousand|k|million|m)?$/);
+    if (!match) return value.trim();
+    const multiplier = ["thousand", "k"].includes(match[2]) ? 1000 : ["million", "m"].includes(match[2]) ? 1000000 : 1;
+    return String(Math.round(Number(match[1]) * multiplier));
+  }
+
+  function refineCrmDictation(value) {
+    return String(value || "")
+      .replace(/\b([a-z0-9._%+-]+)\s+(?:at|@)\s+([a-z0-9-]+)\s*(?:dot|\.)\s*([a-z]{2,})\b/gi, "$1@$2.$3")
+      .replace(/\b(\d{3})[\s.-]?(\d{3})[\s.-]?(\d{4})\b/g, "($1) $2-$3")
+      .replace(/(\bnext action\b.*?)\b(?:toot|too|two)\b(?=\s+)/gi, "$1to")
+      .replace(/\s+([?.!,])/g, "$1")
+      .trim();
+  }
+
+  function newClientFromVoice(value) {
+    const match = value.match(/\b(?:create|add)\s+(?:a\s+)?(?:new\s+)?client(?:\s+(?:named|called))?\s+(.+)/i);
+    if (!match) return null;
+    const remainder = match[1].trim();
+    const emailMatch = remainder.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i);
+    const phoneMatch = remainder.match(/(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}/);
+    const boundaries = [emailMatch?.index, phoneMatch?.index].filter((item) => Number.isInteger(item));
+    const nameEnd = boundaries.length ? Math.min(...boundaries) : remainder.length;
+    const name = remainder.slice(0, nameEnd).replace(/\b(?:phone|email)(?:\s+is)?\s*$/i, "").trim().replace(/[,:;-]+$/g, "");
+    return {
+      name,
+      email: emailMatch?.[0]?.toLowerCase() || "",
+      phone: phoneMatch?.[0] || "",
+    };
+  }
+
+  function voiceEntityKey(value) {
+    return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  }
+
+  function voiceEditDistance(left, right) {
+    const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+    for (let row = 1; row <= left.length; row += 1) {
+      const current = [row];
+      for (let column = 1; column <= right.length; column += 1) {
+        current[column] = Math.min(
+          current[column - 1] + 1,
+          previous[column] + 1,
+          previous[column - 1] + (left[row - 1] === right[column - 1] ? 0 : 1),
+        );
+      }
+      previous.splice(0, previous.length, ...current);
+    }
+    return previous[right.length];
+  }
+
+  function voiceEntityMention(command, entity) {
+    if (!entity) return false;
+    if (` ${command} `.includes(` ${entity} `)) return true;
+    const entityWords = entity.split(" ");
+    if (entityWords.length < 2 || entity.length < 7) return false;
+    const words = command.split(" ");
+    const allowedEdits = Math.max(1, Math.floor(entity.length * 0.12));
+    for (let index = 0; index <= words.length - entityWords.length; index += 1) {
+      const candidate = words.slice(index, index + entityWords.length).join(" ");
+      if (voiceEditDistance(candidate, entity) <= allowedEdits) return true;
+    }
+    return false;
+  }
+
+  async function resolveVoiceDeal(value) {
+    const command = voiceEntityKey(value);
+    const deals = (state.crmData?.deals || []).filter((deal) => deal.status === "open");
+    const matches = deals.filter((deal) => {
+      const client = voiceEntityKey(deal.display_name);
+      const title = voiceEntityKey(deal.title);
+      return voiceEntityMention(command, client) || voiceEntityMention(command, title);
+    });
+    const unique = [...new Map(matches.map((deal) => [deal.deal_id, deal])).values()];
+    if (unique.length > 1) {
+      const client = unique[0].display_name || "That client";
+      answerVoice(`${client} has ${unique.length} active deals: ${unique.map((deal) => deal.title).join(", ")}. Tell me which property or deal you mean.`);
+      recordVoiceOutcome("unrecognized");
+      return { handled: true, detail: null };
+    }
+    const selected = unique[0] || (!state.activeDealDetail && deals.length === 1 ? deals[0] : null);
+    if (selected) {
+      const detail = await api(`/api/deals/${encodeURIComponent(selected.deal_id)}`);
+      state.activeDealDetail = detail;
+      return { handled: false, detail };
+    }
+    if (state.activeDealDetail) return { handled: false, detail: state.activeDealDetail };
+    return { handled: false, detail: null };
+  }
+
+  async function interpretVoice(text, { reuseLive = false } = {}) {
+    const utterance = text.trim();
+    if (!utterance) return;
+    if (!reuseLive || !commitVoiceLiveMessage(utterance)) voiceMessage("You", utterance);
+    const normalized = utterance.toLowerCase().replace(/[?.!]+$/g, "");
+    const commandText = utterance.replace(/[?.!]+$/g, "");
+    if (["confirm", "confirm it", "yes confirm", "apply it", "do it"].includes(normalized)) { executeVoiceProposal(); return; }
+    if (["cancel", "cancel it", "never mind", "do not do it"].includes(normalized)) { cancelVoiceProposal(); return; }
+    if (normalized.includes("what can i say") || normalized === "help") { voiceHelp(); return; }
+    if (normalized.includes("brief") || normalized.includes("tell me about this client") || normalized.includes("who is this client")) {
+      const resolution = await resolveVoiceDeal(commandText);
+      if (!resolution.handled) voiceBrief(resolution.detail);
+      return;
+    }
+    if (normalized.includes("follow-up today") || normalized.includes("follow up today") || normalized.includes("needs attention today") || normalized.includes("what should i do today")) { voiceToday(); return; }
+
+    const newClient = newClientFromVoice(commandText);
+    if (newClient) {
+      if (!newClient.name || !newClient.email || !newClient.phone) {
+        const missing = [!newClient.name && "name", !newClient.email && "email", !newClient.phone && "phone"].filter(Boolean).join(", ");
+        answerVoice(`I can create that client, but I still need the ${missing}. Say the full name, phone number, and email in one sentence.`);
+        recordVoiceOutcome("unrecognized");
+        return;
+      }
+      showVoiceProposal({
+        kind: "create-client", name: newClient.name, email: newClient.email, phone: newClient.phone,
+        summary: `Create client ${newClient.name} with email ${newClient.email} and phone ${newClient.phone}.`,
+        spoken: `create ${newClient.name} with email ${newClient.email} and phone ${newClient.phone}`,
+      });
+      return;
+    }
+
+    const resolution = await resolveVoiceDeal(commandText);
+    if (resolution.handled) return;
+    const detail = resolution.detail;
+    if (!detail) {
+      answerVoice("I could not match that name or property to an active CRM deal. Say the client name or deal title, or create a new client first.");
+      recordVoiceOutcome("unrecognized");
+      return;
+    }
+    const nextAction = commandText.match(/(?:set|update|change)\s+(?:the\s+)?next action(?:\s+(?:for|of)\s+.+?)?\s+(?:to|as)\s+(.+)/i)
+      || commandText.match(/(?:set|update|change)\s+.+?[’']s\s+next action\s+(?:to|as)\s+(.+)/i)
+      || commandText.match(/(?:set|update|change)\s+.+?\s+next action\s+(?:to|as)\s+(.+)/i);
+    if (nextAction) {
+      const value = nextAction[1].trim();
+      showVoiceProposal({ kind: "next-action", dealId: detail.deal.deal_id, value, dueAt: detail.deal.next_action_due_at || "", summary: `Set the next action for ${detail.deal.title} to “${value}”.`, spoken: `set the next action to ${value}` });
+      return;
+    }
+    if (/\b(move|advance|change|switch)\b/i.test(commandText) && /\b(stage|deal|client|to)\b/i.test(commandText)) {
+      const stage = stageFromVoice(detail, commandText);
+      if (stage) {
+        showVoiceProposal({ kind: "stage", dealId: detail.deal.deal_id, value: stage.stage_id, stageName: stage.name, summary: `Move ${detail.deal.title} from ${detail.deal.health?.stage || detail.deal.stage_id} to ${stage.name}.`, spoken: `move this deal to ${stage.name}` });
+        return;
+      }
+    }
+    const clientUpdate = commandText.match(/(?:set|update|change)\s+(?:the\s+)?(phone(?: number)?|budget|target price|preferred areas?|areas?|property type)\s+(?:to|as)\s+(.+)/i);
+    if (clientUpdate) {
+      const labels = { phone: "phone", "phone number": "phone", budget: "target_price", "target price": "target_price", area: "preferred_areas", areas: "preferred_areas", "preferred area": "preferred_areas", "preferred areas": "preferred_areas", "property type": "property_type" };
+      const spokenField = clientUpdate[1].toLowerCase();
+      const field = labels[spokenField];
+      const rawValue = clientUpdate[2].trim();
+      const value = field === "target_price" ? normalizeSpokenMoney(rawValue) : rawValue;
+      const clientName = detail.client?.person?.display_name || "this client";
+      showVoiceProposal({ kind: "client", dealId: detail.deal.deal_id, personId: detail.deal.person_id, field, value, summary: `Update ${clientName}’s ${spokenField} to “${value}”.`, spoken: `update ${clientName}’s ${spokenField} to ${value}` });
+      return;
+    }
+    answerVoice("I understood the words, but I’m not confident about the CRM action. Ask for a client brief, today’s follow-ups, a next-action change, a stage move, or a client profile update.");
+    recordVoiceOutcome("unrecognized");
+  }
+
+  function stopVoiceListening(discard = false) {
+    if (voiceState.recorder && voiceState.recorder.state === "recording") {
+      voiceState.discardRecording = discard;
+      stopParakeetPartialStream();
+      voiceState.recorder.stop();
+      return;
+    }
+    if (voiceState.recognition && voiceState.listening) voiceState.recognition.stop();
+    voiceState.listening = false;
+    $("#voiceListenButton").classList.remove("is-listening");
+    $("#voiceListenButton").setAttribute("aria-pressed", "false");
+    $("#voiceListenButton span").textContent = "Start listening";
+    if (discard) clearVoiceLiveMessage();
+  }
+
+  function stopLiveCaptions() {
+    const captions = voiceState.captionRecognition;
+    voiceState.captionRecognition = null;
+    if (!captions) return;
+    captions.onend = null;
+    captions.onerror = null;
+    try { captions.stop(); } catch (error) { /* Recognition may already be ending. */ }
+  }
+
+  function startLiveCaptions() {
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) { updateVoiceLiveMessage("Listening…"); return; }
+    const captions = new Recognition();
+    captions.continuous = true;
+    captions.interimResults = true;
+    captions.lang = navigator.language || "en-CA";
+    captions.onresult = (event) => {
+      let transcript = "";
+      for (let index = 0; index < event.results.length; index += 1) transcript += `${event.results[index][0].transcript} `;
+      if (transcript.trim()) updateVoiceLiveMessage(transcript);
+    };
+    captions.onerror = () => { voiceState.captionRecognition = null; };
+    captions.onend = () => {
+      if (voiceState.listening && voiceState.recorder?.state === "recording" && voiceState.captionRecognition === captions) {
+        try { captions.start(); } catch (error) { voiceState.captionRecognition = null; }
+      }
+    };
+    voiceState.captionRecognition = captions;
+    updateVoiceLiveMessage("Listening…");
+    try { captions.start(); } catch (error) { voiceState.captionRecognition = null; }
+  }
+
+  async function transcribeVoiceBlob(blob, { partial = false } = {}) {
+    if (!mutationToken) {
+      const session = await fetch("/api/session", { cache: "no-store" });
+      if (!session.ok) throw new Error("A secure voice session is unavailable");
+      mutationToken = (await session.json()).mutation_token || "";
+    }
+    const extension = /wav/i.test(blob.type) ? "wav" : "webm";
+    const response = await fetch(partial ? "/api/voice/transcribe/partial" : "/api/voice/transcribe", {
+      method: "POST", cache: "no-store", body: blob,
+      headers: { "Content-Type": blob.type || "audio/webm", "X-File-Extension": extension, "X-MailOps-Token": mutationToken },
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || `Voice transcription failed (${response.status})`);
+    return payload;
+  }
+
+  function stopParakeetPartialStream() {
+    voiceState.partialActive = false;
+    voiceState.partialGeneration += 1;
+    voiceState.partialQueued = false;
+    if (voiceState.partialTimer) clearInterval(voiceState.partialTimer);
+    voiceState.partialTimer = null;
+    if (voiceState.partialProcessor) voiceState.partialProcessor.onaudioprocess = null;
+    try { voiceState.partialProcessor?.disconnect(); } catch (error) { /* Already disconnected. */ }
+    try { voiceState.partialSource?.disconnect(); } catch (error) { /* Already disconnected. */ }
+    try { voiceState.partialGain?.disconnect(); } catch (error) { /* Already disconnected. */ }
+    voiceState.partialProcessor = null;
+    voiceState.partialSource = null;
+    voiceState.partialGain = null;
+    voiceState.partialAudioContext?.close().catch(() => {});
+    voiceState.partialAudioContext = null;
+    voiceState.partialPcmChunks = [];
+    voiceState.partialPcmSamples = 0;
+  }
+
+  function pcm16Blob(chunks) {
+    const sampleCount = chunks.reduce((total, chunk) => total + chunk.length, 0);
+    const buffer = new ArrayBuffer(sampleCount * 2);
+    const view = new DataView(buffer);
+    let offset = 0;
+    chunks.forEach((chunk) => chunk.forEach((sample) => {
+      const safe = Math.max(-1, Math.min(1, sample));
+      view.setInt16(offset, safe < 0 ? safe * 32768 : safe * 32767, true);
+      offset += 2;
+    }));
+    return new Blob([buffer], { type: "application/octet-stream" });
+  }
+
+  async function startParakeetPartialStream(stream) {
+    const AudioRuntime = window.AudioContext || window.webkitAudioContext;
+    if (!AudioRuntime) return false;
+    const context = new AudioRuntime();
+    const source = context.createMediaStreamSource(stream);
+    const processor = context.createScriptProcessor(4096, 1, 1);
+    const gain = context.createGain();
+    gain.gain.value = 0;
+    voiceState.partialAudioContext = context;
+    voiceState.partialSource = source;
+    voiceState.partialProcessor = processor;
+    voiceState.partialGain = gain;
+    voiceState.partialPcmChunks = [];
+    voiceState.partialPcmSamples = 0;
+    voiceState.partialSentChunks = 0;
+    voiceState.partialActive = true;
+    voiceState.partialGeneration += 1;
+    voiceState.partialInFlight = false;
+    voiceState.partialLastBytes = 0;
+    voiceState.partialQueued = false;
+    processor.onaudioprocess = (event) => {
+      if (!voiceState.partialActive) return;
+      const samples = new Float32Array(event.inputBuffer.getChannelData(0));
+      voiceState.partialPcmChunks.push(samples);
+      voiceState.partialPcmSamples += samples.length;
+    };
+    source.connect(processor);
+    processor.connect(gain);
+    gain.connect(context.destination);
+    await context.resume();
+    voiceState.partialTimer = setInterval(streamParakeetPartial, 900);
+    return true;
+  }
+
+  function streamParakeetPartial() {
+    if (!voiceState.partialActive || !voiceState.listening || !voiceState.streamSession || voiceState.partialSentChunks >= voiceState.partialPcmChunks.length) return;
+    if (voiceState.partialInFlight) { voiceState.partialQueued = true; return; }
+    const chunks = voiceState.partialPcmChunks.slice(voiceState.partialSentChunks);
+    voiceState.partialSentChunks = voiceState.partialPcmChunks.length;
+    const blob = pcm16Blob(chunks);
+    if (!blob.size) return;
+    const generation = voiceState.partialGeneration;
+    voiceState.partialInFlight = true;
+    fetch("/api/voice/stream/audio", {
+      method: "POST", cache: "no-store", body: blob,
+      headers: {
+        "Content-Type": "application/octet-stream", "X-MailOps-Token": mutationToken,
+        "X-Voice-Session": voiceState.streamSession,
+        "X-Voice-Sample-Rate": String(Math.round(voiceState.partialAudioContext?.sampleRate || 48000)),
+      },
+    }).then(async (response) => {
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Live Parakeet failed (${response.status})`);
+      return payload;
+    })
+      .then((result) => {
+        if (generation !== voiceState.partialGeneration || !voiceState.partialActive || !voiceState.listening) return;
+        const transcript = String(result.text || "").trim();
+        if (transcript) {
+          updateVoiceLiveMessage(transcript);
+          setVoiceStatus("Parakeet · live transcript", true);
+        }
+      })
+      // Short early chunks can legitimately contain no complete speech yet.
+      .catch(() => {})
+      .finally(() => {
+        if (generation !== voiceState.partialGeneration) return;
+        voiceState.partialInFlight = false;
+        if (voiceState.partialQueued) {
+          voiceState.partialQueued = false;
+          streamParakeetPartial();
+        }
+      });
+  }
+
+  async function startParakeetRecording() {
+    setVoiceStatus("Warming the live Parakeet stream…", true);
+    const streamStart = await api("/api/voice/stream/start", { method: "POST", body: "{}" });
+    voiceState.streamSession = streamStart.session;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const preferredType = MediaRecorder.isTypeSupported?.("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm";
+    const recorder = new MediaRecorder(stream, { mimeType: preferredType });
+    voiceState.stream = stream;
+    voiceState.recorder = recorder;
+    voiceState.chunks = [];
+    voiceState.discardRecording = false;
+    recorder.addEventListener("dataavailable", (event) => {
+      if (!event.data.size) return;
+      voiceState.chunks.push(event.data);
+    });
+    recorder.addEventListener("stop", async () => {
+      const discard = voiceState.discardRecording;
+      const chunks = voiceState.chunks;
+      const streamSession = voiceState.streamSession;
+      voiceState.streamSession = "";
+      stopParakeetPartialStream();
+      stream.getTracks().forEach((track) => track.stop());
+      voiceState.stream = null;
+      voiceState.recorder = null;
+      voiceState.listening = false;
+      $("#voiceListenButton").classList.remove("is-listening");
+      $("#voiceListenButton").setAttribute("aria-pressed", "false");
+      $("#voiceListenButton span").textContent = "Start listening";
+      if (discard || !chunks.length) {
+        if (streamSession) api("/api/voice/stream/cancel", { method: "POST", body: JSON.stringify({ session: streamSession }) }).catch(() => {});
+        clearVoiceLiveMessage(); setVoiceStatus("Ready to listen"); return;
+      }
+      setVoiceStatus("Parakeet is finalizing locally…");
+      try {
+        let result;
+        try {
+          result = await api("/api/voice/stream/finish", { method: "POST", body: JSON.stringify({ session: streamSession }) });
+          if (!result.text) throw new Error("The live stream returned no final words");
+        } catch (streamError) {
+          result = await transcribeVoiceBlob(new Blob(chunks, { type: preferredType }));
+        }
+        voiceState.lastSource = "parakeet";
+        setVoiceStatus("Refining the Parakeet transcript with Commander-1…");
+        await refineAndInterpretVoice(refineCrmDictation(result.text), "parakeet", { reuseLive: true });
+      } catch (error) {
+        setVoiceStatus(`Could not transcribe that recording. ${error.message}`);
+        recordVoiceOutcome("failed");
+      }
+    });
+    voiceState.listening = true;
+    await startParakeetPartialStream(stream);
+    recorder.start();
+    $("#voiceListenButton").classList.add("is-listening");
+    $("#voiceListenButton").setAttribute("aria-pressed", "true");
+    $("#voiceListenButton span").textContent = "Stop & transcribe";
+    setVoiceStatus("Parakeet is listening and transcribing live…", true);
+    updateVoiceLiveMessage("Listening…");
+  }
+
+  function startBrowserSpeechRecognition() {
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) {
+      setVoiceStatus("Voice recognition is unavailable here; type the command below.");
+      $("#voiceTextInput").focus();
+      return;
+    }
+    if (!voiceState.recognition) {
+      const recognition = new Recognition();
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.lang = navigator.language || "en-CA";
+      recognition.onresult = (event) => {
+        let interim = "";
+        let finalText = "";
+        for (let index = event.resultIndex; index < event.results.length; index += 1) {
+          const value = event.results[index][0].transcript;
+          if (event.results[index].isFinal) finalText += value; else interim += value;
+        }
+        setVoiceStatus(interim ? `Hearing: ${interim}` : "Processing…", true);
+        if (interim.trim() || finalText.trim()) updateVoiceLiveMessage(`${finalText} ${interim}`);
+        if (finalText.trim()) { stopVoiceListening(); setVoiceStatus("Thinking about the CRM context…"); refineAndInterpretVoice(finalText, "browser-speech", { reuseLive: true }); }
+      };
+      recognition.onerror = (event) => { stopVoiceListening(); setVoiceStatus(event.error === "not-allowed" ? "Microphone access was not allowed. You can still type commands." : `Could not hear that (${event.error}). Try again.`); };
+      recognition.onend = () => { if (voiceState.listening) stopVoiceListening(); };
+      voiceState.recognition = recognition;
+    }
+    window.speechSynthesis?.cancel();
+    voiceState.listening = true;
+    $("#voiceListenButton").classList.add("is-listening");
+    $("#voiceListenButton").setAttribute("aria-pressed", "true");
+    $("#voiceListenButton span").textContent = "Listening…";
+    setVoiceStatus("Listening…", true);
+    updateVoiceLiveMessage("Listening…");
+    try { voiceState.recognition.start(); } catch (error) { stopVoiceListening(); setVoiceStatus("The microphone is already in use."); }
+  }
+
+  async function startVoiceListening(event) {
+    // A pointer click is accepted only when its pointer-down began on this
+    // control. This blocks click-through from launchers and disappearing cards
+    // while preserving keyboard activation (detail === 0).
+    if (event?.detail > 0 && Date.now() - voiceState.listenArmedAt > 1200) return;
+    voiceState.listenArmedAt = 0;
+    // Some embedded-browser pointer implementations can deliver the launcher's
+    // release to the newly rendered control underneath it. A human cannot
+    // intentionally open the panel and press Record within this small window.
+    if (Date.now() - voiceState.openedAt < 600) return;
+    if (voiceState.listening) { stopVoiceListening(); return; }
+    const localReady = voiceState.runtime ? voiceState.runtime.connected && voiceState.runtime.parakeet_ready : await loadVoiceRuntime();
+    if (localReady && navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== "undefined") {
+      try { await startParakeetRecording(); return; }
+      catch (error) {
+        if (error?.name === "NotAllowedError") { setVoiceStatus("Microphone access was not allowed. You can still type commands."); return; }
+      }
+    }
+    startBrowserSpeechRecognition();
+  }
+
+  function openVoiceAssistant() {
+    voiceState.openedAt = Date.now();
+    $("#voiceAssistantPanel").hidden = false;
+    $("#voiceAssistantLauncher").setAttribute("aria-expanded", "true");
+    if (!voiceState.welcomed) {
+      voiceState.welcomed = true;
+      answerVoice("I’m ready. Open a deal for client-specific updates, or ask what needs attention today.", { speak: false });
+    }
+    // Keep opening and recording as two distinct user actions. Focusing the
+    // microphone button during the launcher's click sequence can activate it
+    // in keyboard/assistive browser modes.
+    $("#voiceTextInput").focus();
+    loadVoiceRuntime();
+  }
+
+  function closeVoiceAssistant() {
+    stopVoiceListening(true);
+    window.speechSynthesis?.cancel();
+    $("#voiceAssistantPanel").hidden = true;
+    $("#voiceAssistantLauncher").setAttribute("aria-expanded", "false");
+    $("#voiceAssistantLauncher").focus();
   }
 
   function isReplaySafe(path, method) {
@@ -119,10 +860,12 @@
     if (!quiet) { $("#loadingScreen").classList.remove("is-hidden"); $("#loadingScreen").setAttribute("aria-hidden", "false"); }
     $("#errorBanner").hidden = true;
     try {
-      [state.data, state.fieldData, state.documentData] = await Promise.all([api("/api/board"), api("/api/field-sales"), api("/api/documents")]);
+      [state.data, state.fieldData, state.documentData, state.crmData, state.fundingData] = await Promise.all([api("/api/board"), api("/api/field-sales"), api("/api/documents"), api("/api/crm"), api("/api/funding").catch(() => null)]);
+      state.obligationsData = await api("/api/obligations").catch(() => null);
       renderDocket();
       renderBoard();
       renderDocuments();
+      renderCRM();
       renderMobileView();
       if (state.selectedId) {
         const stillExists = state.data.cards.some((card) => card.id === state.selectedId);
@@ -733,18 +1476,414 @@
   }
 
   function switchDesktopView(view) {
-    state.desktopView = ["documents", "deals"].includes(view) ? view : "board";
+    state.desktopView = ["documents", "deals", "funding", "obligations"].includes(view) ? view : "board";
+    $("#obligationsWorkspace").hidden = state.desktopView !== "obligations";
     $("#documentWorkspace").hidden = state.desktopView !== "documents";
     $("#dealWorkspace").hidden = state.desktopView !== "deals";
+    $("#fundingWorkspace").hidden = state.desktopView !== "funding";
     $$(".desktop-surface").forEach((element) => { if (!element.classList.contains("workspace-header")) element.hidden = state.desktopView !== "board"; });
-    const crumb = { board: "Email operations", documents: "Documents & evidence", deals: "Deals & follow-ups" };
+    const crumb = { board: "Email operations", documents: "Documents & evidence", deals: "Client CRM", funding: "Funding & opportunity radar", obligations: "Obligations ledger" };
     $("#breadcrumbCompany").nextElementSibling.nextElementSibling.textContent = crumb[state.desktopView];
     $$(".rail-item").forEach((button) => button.classList.toggle("is-active", button.dataset.desktopView === state.desktopView));
     if (state.desktopView === "documents") renderDocuments();
-    if (state.desktopView === "deals") renderDeals();
+    if (state.desktopView === "deals") { renderDeals(); renderCRM(); }
+    if (state.desktopView === "funding") renderFunding();
+    if (state.desktopView === "obligations") renderObligations();
+  }
+
+  // ---- Obligations ledger ---------------------------------------------------------
+  const RISK_ORDER = ["breached", "critical", "high", "waiting_overdue", "watch", "later"];
+  const RISK_LABEL = { breached: "Breached", critical: "Due in 2 days", high: "Due this week", waiting_overdue: "Waiting past promise", watch: "Next 30 days", later: "Later / no date", closed: "Closed" };
+
+  function allObligations() {
+    const data = state.obligationsData;
+    if (!data) return [];
+    const open = RISK_ORDER.flatMap((level) => data.sections[level] || []);
+    return open.concat(data.closed || []);
+  }
+
+  function visibleObligations() {
+    const needle = state.obligationsSearch.trim().toLowerCase();
+    return allObligations().filter((item) => {
+      const closed = ["satisfied", "cancelled"].includes(item.status);
+      if (state.obligationsScope === "closed" && !closed) return false;
+      if (state.obligationsScope !== "closed" && closed) return false;
+      if (state.obligationsScope === "risk" && !["breached", "critical", "high", "waiting_overdue"].includes(item.risk)) return false;
+      if (state.obligationsScope === "week" && !["breached", "critical", "high"].includes(item.risk)) return false;
+      if (state.obligationsKind && item.kind !== state.obligationsKind) return false;
+      if (state.obligationsProperty && item.property_key !== state.obligationsProperty) return false;
+      if (needle && !`${item.title} ${item.counterparty} ${item.owner} ${item.notes}`.toLowerCase().includes(needle)) return false;
+      return true;
+    });
+  }
+
+  function obligationRow(item) {
+    const active = item.obligation_id === state.selectedObligationId;
+    const amount = item.amount ? `${Number(item.amount).toLocaleString("en-CA", { minimumFractionDigits: 2 })} ${item.currency}` : "";
+    return `<button class="funding-row obligation-row${active ? " is-active" : ""}" type="button" data-obligation-id="${escapeHtml(item.obligation_id)}">
+      <span class="obligation-risk is-${escapeHtml(item.risk)}">${escapeHtml(RISK_LABEL[item.risk] || item.risk)}</span>
+      <span class="funding-row-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.counterparty || "no counterparty")}${item.property_key ? " · " + escapeHtml(item.property_key) : ""} · ${escapeHtml(item.owner)}${item.waiting_on ? " · waiting on " + escapeHtml(item.waiting_on) : ""}</small></span>
+      <span class="funding-row-meta"><span class="funding-chip">${escapeHtml(item.kind.replace("_", " "))}</span>${item.due_at ? `<span>${escapeHtml(item.due_at.slice(0, 10))}</span>` : ""}${amount ? `<span>${escapeHtml(amount)}</span>` : ""}${item.missing_evidence ? `<span class="funding-chip is-urgent">no evidence</span>` : ""}</span>
+    </button>`;
+  }
+
+  function obligationForm() {
+    const data = state.obligationsData;
+    return `<form class="obligation-form" id="obligationForm">
+      <strong>New obligation</strong>
+      <label>Title<input name="title" required maxlength="300"></label>
+      <div class="obligation-form-row">
+        <label>Kind<select name="kind">${(data.kinds || []).map((kind) => `<option value="${escapeHtml(kind)}">${escapeHtml(kind.replace("_", " "))}</option>`).join("")}</select></label>
+        <label>Due date<input name="due_at" type="date"></label>
+      </div>
+      <div class="obligation-form-row">
+        <label>Counterparty<input name="counterparty"></label>
+        <label>Amount (CAD)<input name="amount" inputmode="decimal"></label>
+      </div>
+      <div class="obligation-form-row">
+        <label>Property<input name="property_key" placeholder="SDC Enticy"></label>
+        <label>Owner<input name="owner" placeholder="Arnaud Bellemare"></label>
+      </div>
+      <label>Consequence if missed<input name="consequence"></label>
+      <label>Notes<textarea name="notes" rows="2"></textarea></label>
+      <div class="obligation-form-actions"><button type="button" class="text-button" id="obligationFormCancel">Cancel</button><button type="submit">Save</button></div>
+    </form>`;
+  }
+
+  function obligationInspector(item) {
+    if (!item) return `<div class="document-inspector-empty"><strong>No obligation selected</strong><p>Pick a row, or add a new commitment.</p></div>`;
+    const statuses = state.obligationsData.statuses || [];
+    const amount = item.amount ? `${Number(item.amount).toLocaleString("en-CA", { minimumFractionDigits: 2 })} ${item.currency}` : "";
+    return `<div class="funding-detail">
+      <div><span class="obligation-risk is-${escapeHtml(item.risk)}">${escapeHtml(RISK_LABEL[item.risk] || item.risk)}</span> <span class="funding-chip">${escapeHtml(item.kind.replace("_", " "))}</span> <span class="funding-chip is-reviewed">${escapeHtml(item.status.replace("_", " "))}</span></div>
+      <h2>${escapeHtml(item.title)}</h2>
+      <dl>
+        <dt>Counterparty</dt><dd>${escapeHtml(item.counterparty || "—")}</dd>
+        <dt>Owner</dt><dd>${escapeHtml(item.owner || "—")}</dd>
+        ${item.property_key ? `<dt>Property</dt><dd>${escapeHtml(item.property_key)}</dd>` : ""}
+        <dt>Due</dt><dd>${item.due_at ? escapeHtml(item.due_at.slice(0, 10)) : "no date"} · ${escapeHtml(item.risk_reason || "")}</dd>
+        ${item.waiting_on ? `<dt>Waiting on</dt><dd>${escapeHtml(item.waiting_on)}${item.promised_at ? " · promised " + escapeHtml(item.promised_at.slice(0, 10)) : ""}</dd>` : ""}
+        ${amount ? `<dt>Amount</dt><dd>${escapeHtml(amount)}</dd>` : ""}
+        ${item.consequence ? `<dt>Consequence</dt><dd>${escapeHtml(item.consequence)}</dd>` : ""}
+        <dt>Source</dt><dd>${escapeHtml(item.source_type)}${item.source_id ? " · " + escapeHtml(item.source_id.slice(0, 40)) : ""}</dd>
+        ${item.satisfied_at ? `<dt>Satisfied</dt><dd>${escapeHtml(formatDate(item.satisfied_at, true))} · ${escapeHtml(item.satisfied_by)}</dd>` : ""}
+      </dl>
+      ${item.notes ? `<p>${escapeHtml(item.notes)}</p>` : ""}
+      <div><strong>Evidence (${item.evidence.length})</strong><ul>${item.evidence.length ? item.evidence.map((e) => `<li>${escapeHtml(e.type)} · ${escapeHtml(e.label || e.ref)}${e.ref && /^https?:/.test(e.ref) ? ` <a href="${escapeHtml(e.ref)}" target="_blank" rel="noopener noreferrer">open</a>` : ""}</li>`).join("") : "<li>None yet</li>"}</ul>
+        <div class="funding-actions"><button type="button" class="text-button" id="obligationEvidenceButton" data-obligation-id="${escapeHtml(item.obligation_id)}">Attach evidence…</button></div></div>
+      <div><strong>Status</strong><div class="funding-actions">${statuses.map((status) => `<button type="button" class="text-button obligation-status${item.status === status ? " is-active" : ""}" data-obligation-status="${escapeHtml(status)}" data-obligation-id="${escapeHtml(item.obligation_id)}">${escapeHtml(status.replace("_", " "))}</button>`).join("")}</div><small>Satisfied requires evidence. Recorded locally and audited; nothing is paid or sent from here.</small></div>
+    </div>`;
+  }
+
+  async function saveObligation(id, body) {
+    const path = id ? `/api/obligations/${encodeURIComponent(id)}/update` : "/api/obligations/create";
+    await api(path, { method: "POST", body: JSON.stringify({ ...body, by: "Dashboard operator" }) });
+    state.obligationsData = await api("/api/obligations");
+  }
+
+  function renderObligations() {
+    const data = state.obligationsData;
+    if (!data) { $("#obligationsResults").innerHTML = `<div class="empty-column">The obligations ledger is unavailable.</div>`; return; }
+    const counts = data.counts;
+    const attention = (counts.breached || 0) + (counts.critical || 0) + (counts.high || 0) + (counts.waiting_overdue || 0);
+    $("#obligationsRisk").textContent = attention;
+    $("#obligationsWeek").textContent = (counts.breached || 0) + (counts.critical || 0) + (counts.high || 0);
+    $("#obligationsOpen").textContent = data.open_total;
+    $("#obligationsClosed").textContent = (data.closed || []).length;
+    $("#obligationsAsOf").textContent = `As of ${formatDate(data.as_of, true)}`;
+    $("#obligationsPayments").textContent = data.payments_due_soon ? `Payments breached or due within 7 days: ${Number(data.payments_due_soon).toLocaleString("en-CA", { minimumFractionDigits: 2 })} CAD` : "No payment due within 7 days";
+    const kindSelect = $("#obligationsKind");
+    if (kindSelect.dataset.filled !== "1") { kindSelect.innerHTML = `<option value="">All kinds</option>${(data.kinds || []).map((kind) => `<option value="${escapeHtml(kind)}">${escapeHtml(kind.replace("_", " "))}</option>`).join("")}`; kindSelect.dataset.filled = "1"; }
+    kindSelect.value = state.obligationsKind;
+    const propertySelect = $("#obligationsProperty");
+    const properties = (data.properties || []).join("|");
+    if (propertySelect.dataset.filled !== properties) { propertySelect.innerHTML = `<option value="">All</option>${(data.properties || []).map((key) => `<option value="${escapeHtml(key)}">${escapeHtml(key)}</option>`).join("")}`; propertySelect.dataset.filled = properties; }
+    propertySelect.value = state.obligationsProperty;
+    const items = visibleObligations();
+    if (state.selectedObligationId && !items.some((item) => item.obligation_id === state.selectedObligationId)) state.selectedObligationId = null;
+    if (!state.selectedObligationId && items.length) state.selectedObligationId = items[0].obligation_id;
+    let html = "";
+    let group = "";
+    for (const item of items) {
+      const label = RISK_LABEL[item.risk] || item.risk;
+      if (label !== group) { group = label; html += `<div class="obligation-group">${escapeHtml(label)}</div>`; }
+      html += obligationRow(item);
+    }
+    $("#obligationsResults").innerHTML = html || `<div class="empty-column">Nothing here. Add a commitment, import a list, or sync from MailOps.</div>`;
+    const selected = allObligations().find((item) => item.obligation_id === state.selectedObligationId) || null;
+    const signals = data.signals || {};
+    const signalHtml = `<div class="obligation-signals"><strong>Signals from MailOps</strong><ul>${(signals.invoice_exceptions || []).map((row) => `<li>Invoice ${escapeHtml(row.invoice_number || "?")} · ${escapeHtml(row.customer || "?")} · ${escapeHtml(String(row.amount || "?"))} · ${escapeHtml(row.state)}</li>`).join("")}${(signals.waiting_cases || []).map((row) => `<li>Waiting: ${escapeHtml(row.title.slice(0, 70))} · on ${escapeHtml(row.waiting_for)}</li>`).join("")}${(signals.funding_closing_soon || []).map((row) => `<li>Funding closes ${escapeHtml(String(row.deadline_at).slice(0, 10))}: ${escapeHtml(row.title.slice(0, 70))}</li>`).join("") || ""}</ul></div>`;
+    $("#obligationsInspector").innerHTML = (state.obligationsFormOpen ? obligationForm() : "") + obligationInspector(selected) + signalHtml;
+    $$("[data-obligation-id].obligation-row").forEach((button) => button.addEventListener("click", () => { state.selectedObligationId = button.dataset.obligationId; renderObligations(); }));
+    $$(".obligation-status").forEach((button) => button.addEventListener("click", async () => {
+      const status = button.dataset.obligationStatus;
+      const body = { status };
+      if (status === "satisfied") {
+        const proof = window.prompt("Evidence that this obligation is satisfied (receipt number, message, document, photo)…");
+        if (!proof) return;
+        body.evidence = [proof];
+      }
+      if (status === "waiting") {
+        const on = window.prompt("Waiting on whom?");
+        if (on) body.waiting_on = on;
+      }
+      try { await saveObligation(button.dataset.obligationId, body); renderObligations(); } catch (error) { alert(error.message || "The change could not be recorded"); }
+    }));
+    const evidenceButton = $("#obligationEvidenceButton");
+    if (evidenceButton) evidenceButton.addEventListener("click", async () => {
+      const proof = window.prompt("Describe the evidence (receipt, message subject, document name, photo)…");
+      if (!proof) return;
+      try { await saveObligation(evidenceButton.dataset.obligationId, { evidence: [proof] }); renderObligations(); } catch (error) { alert(error.message || "Evidence not recorded"); }
+    });
+    const form = $("#obligationForm");
+    if (form) {
+      $("#obligationFormCancel").addEventListener("click", () => { state.obligationsFormOpen = false; renderObligations(); });
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const fields = Object.fromEntries(new FormData(form).entries());
+        Object.keys(fields).forEach((key) => { if (fields[key] === "") delete fields[key]; });
+        try { await saveObligation("", fields); state.obligationsFormOpen = false; state.obligationsScope = "open"; $$("[data-obligation-scope]").forEach((value) => value.classList.toggle("is-active", value.dataset.obligationScope === "open")); renderObligations(); } catch (error) { alert(error.message || "The obligation could not be saved"); }
+      });
+    }
+  }
+
+  // ---- Funding & opportunity radar -------------------------------------------
+  function visibleFunding() {
+    const data = state.fundingData;
+    if (!data) return [];
+    const needle = state.fundingSearch.trim().toLowerCase();
+    return data.opportunities.filter((item) => {
+      if (state.fundingScope === "new" && item.review_status !== "new") return false;
+      if (state.fundingScope === "closing" && !(item.days_to_deadline !== null && item.days_to_deadline >= 0 && item.days_to_deadline <= 14)) return false;
+      if (state.fundingScope === "interested" && !["interested", "applied"].includes(item.review_status)) return false;
+      if (state.fundingScope !== "interested" && ["dismissed", "not_eligible"].includes(item.review_status)) return false;
+      if (state.fundingCategory && item.category !== state.fundingCategory) return false;
+      if (state.fundingJurisdiction && item.jurisdiction !== state.fundingJurisdiction) return false;
+      if (needle && !`${item.title} ${item.provider} ${item.region} ${item.summary}`.toLowerCase().includes(needle)) return false;
+      return true;
+    });
+  }
+
+  function fundingDeadlineChip(item) {
+    if (item.days_to_deadline === null || item.days_to_deadline === undefined) return "";
+    const days = Math.round(item.days_to_deadline);
+    const label = days < 0 ? "closed" : days === 0 ? "closes today" : `${days} d left`;
+    return `<span class="funding-chip${days <= 7 ? " is-urgent" : ""}">${escapeHtml(label)}</span>`;
+  }
+
+  function fundingRow(item) {
+    const active = item.opportunity_id === state.selectedFundingId;
+    return `<button class="funding-row${active ? " is-active" : ""}" type="button" data-funding-id="${escapeHtml(item.opportunity_id)}">
+      <span class="funding-score">${Math.round(item.match_score)}<small>score</small></span>
+      <span class="funding-row-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.provider || "provider unknown")} · ${escapeHtml(item.jurisdiction)}${item.region ? " · " + escapeHtml(item.region) : ""}</small></span>
+      <span class="funding-row-meta"><span class="funding-chip">${escapeHtml(item.category.replace("_", " "))}</span>${fundingDeadlineChip(item)}${item.review_status !== "new" ? `<span class="funding-chip is-reviewed">${escapeHtml(item.review_status.replace("_", " "))}</span>` : ""}</span>
+    </button>`;
+  }
+
+  function fundingInspector(item) {
+    if (!item) return `<div class="document-inspector-empty"><strong>No opportunity selected</strong><p>Pick a row to see its evidence, reasons, and next steps.</p></div>`;
+    const data = state.fundingData;
+    const statuses = data.review_statuses || [];
+    return `<div class="funding-detail">
+      <div><span class="funding-chip">${escapeHtml(item.category.replace("_", " "))}</span> <span class="funding-chip">${escapeHtml(item.jurisdiction)}</span> ${fundingDeadlineChip(item)}</div>
+      <h2>${escapeHtml(item.title)}</h2>
+      <dl>
+        <dt>Provider</dt><dd>${escapeHtml(item.provider || "unknown")}</dd>
+        <dt>Source</dt><dd>${escapeHtml(item.source_id)} · seen ${escapeHtml(formatDate(item.last_seen_at, true))}</dd>
+        ${item.published_at ? `<dt>Published</dt><dd>${escapeHtml(formatDate(item.published_at))}</dd>` : ""}
+        ${item.deadline_at ? `<dt>Deadline</dt><dd>${escapeHtml(formatDate(item.deadline_at, true))}</dd>` : ""}
+        ${item.region ? `<dt>Region</dt><dd>${escapeHtml(item.region)}</dd>` : ""}
+        <dt>Score</dt><dd>${escapeHtml(String(item.match_score))} / 100</dd>
+        <dt>Link</dt><dd><a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.url)}</a></dd>
+        ${item.review_status !== "new" ? `<dt>Decision</dt><dd>${escapeHtml(item.review_status.replace("_", " "))} · ${escapeHtml(item.reviewed_by || "")} ${item.review_note ? "· " + escapeHtml(item.review_note) : ""}</dd>` : ""}
+      </dl>
+      ${item.summary ? `<p>${escapeHtml(item.summary)}</p>` : ""}
+      <div><strong>Why it matches</strong><ul>${(item.match_reasons || []).map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul></div>
+      <div><strong>Your decision</strong><div class="funding-actions">${statuses.map((status) => `<button type="button" class="text-button funding-review${item.review_status === status ? " is-active" : ""}" data-funding-status="${escapeHtml(status)}" data-funding-id="${escapeHtml(item.opportunity_id)}">${escapeHtml(status.replace("_", " "))}</button>`).join("")}</div><small>Recorded locally and audited. Applying happens on the source site, by a person.</small></div>
+    </div>`;
+  }
+
+  function renderFunding() {
+    const data = state.fundingData;
+    if (!data) { $("#fundingResults").innerHTML = `<div class="empty-column">The funding radar is unavailable. Run funding-scan from the CLI or check the dashboard log.</div>`; return; }
+    $("#fundingAll").textContent = data.counts.all;
+    $("#fundingNew").textContent = data.counts.new;
+    $("#fundingClosing").textContent = data.counts.closing_soon;
+    $("#fundingInterested").textContent = data.counts.interested + data.counts.applied;
+    $("#fundingLastScan").textContent = data.last_scan_at ? `Last scan ${formatDate(data.last_scan_at, true)}` : "Never scanned";
+    $("#fundingProfileGaps").textContent = data.profile_gaps.length ? `Profile gaps: ${data.profile_gaps.join(", ")}` : "Profile complete";
+    const select = $("#fundingCategory");
+    const options = (data.categories || []).map((category) => `<option value="${escapeHtml(category)}">${escapeHtml(category.replace("_", " "))}</option>`).join("");
+    if (select.dataset.filled !== "1") { select.innerHTML = `<option value="">All categories</option>${options}`; select.dataset.filled = "1"; }
+    select.value = state.fundingCategory;
+    $("#fundingJurisdiction").value = state.fundingJurisdiction;
+    const items = visibleFunding();
+    if (state.selectedFundingId && !items.some((item) => item.opportunity_id === state.selectedFundingId)) state.selectedFundingId = null;
+    if (!state.selectedFundingId && items.length) state.selectedFundingId = items[0].opportunity_id;
+    $("#fundingResults").innerHTML = items.length ? items.map(fundingRow).join("") : `<div class="empty-column">No opportunity matches this view. The daily scan runs at 07:30; press “Scan now” to refresh from the public sources.</div>`;
+    const selected = data.opportunities.find((item) => item.opportunity_id === state.selectedFundingId) || null;
+    const sources = (data.sources || []).filter((source) => source.automatic);
+    $("#fundingInspector").innerHTML = fundingInspector(selected) + `<div class="funding-sources"><strong>Sources</strong><ul>${sources.map((source) => `<li class="${source.last_status === "error" ? "is-error" : ""}">${escapeHtml(source.name)} — ${escapeHtml(source.last_status || "never")}${source.last_fetched_at ? " · " + escapeHtml(formatDate(source.last_fetched_at, true)) : ""}${source.last_error ? " · " + escapeHtml(source.last_error) : ""}</li>`).join("")}</ul></div>`;
+    $$("[data-funding-id].funding-row").forEach((button) => button.addEventListener("click", () => { state.selectedFundingId = button.dataset.fundingId; renderFunding(); }));
+    $$(".funding-review").forEach((button) => button.addEventListener("click", async () => {
+      try {
+        const updated = await api(`/api/funding/${encodeURIComponent(button.dataset.fundingId)}/review`, { method: "POST", body: JSON.stringify({ status: button.dataset.fundingStatus, by: "Dashboard operator" }) });
+        const index = data.opportunities.findIndex((item) => item.opportunity_id === updated.opportunity_id);
+        if (index >= 0) data.opportunities[index] = { ...data.opportunities[index], ...updated };
+        data.counts.new = data.opportunities.filter((item) => item.review_status === "new").length;
+        data.counts.interested = data.opportunities.filter((item) => item.review_status === "interested").length;
+        data.counts.applied = data.opportunities.filter((item) => item.review_status === "applied").length;
+        renderFunding();
+      } catch (error) { alert(error.message || "The decision could not be recorded"); }
+    }));
+  }
+
+  async function runFundingScan() {
+    if (state.fundingBusy) return;
+    state.fundingBusy = true;
+    const button = $("#fundingScanButton");
+    button.disabled = true;
+    button.textContent = "Scanning…";
+    try {
+      await api("/api/funding/scan", { method: "POST", body: JSON.stringify({}) });
+      state.fundingData = await api("/api/funding");
+      renderFunding();
+    } catch (error) {
+      alert(error.message || "The scan failed");
+    } finally {
+      state.fundingBusy = false;
+      button.disabled = false;
+      button.textContent = "Scan now";
+    }
+  }
+
+  function crmEmpty(title, detail) {
+    return `<div class="crm-empty"><strong>${escapeHtml(title)}</strong><p>${escapeHtml(detail)}</p></div>`;
+  }
+
+  function renderCRM() {
+    if (!state.crmData) return;
+    $$('[data-crm-tab]').forEach((button) => {
+      const active = button.dataset.crmTab === state.crmTab;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-selected", String(active));
+    });
+    $$('[data-crm-panel]').forEach((panel) => { panel.hidden = panel.dataset.crmPanel !== state.crmTab; });
+    $("#newDealButton").hidden = state.crmTab !== "pipeline";
+    $("#dealTally").hidden = state.crmTab !== "pipeline";
+    $("#crmLeadCount").textContent = state.crmData.leads.filter((lead) => ["open", "qualified"].includes(lead.status)).length + state.crmData.inquiries.length;
+    renderCRMLeads();
+    renderCRMClients();
+    renderCRMActivities();
+    renderCRMAutomations();
+    renderCRMSync();
+  }
+
+  function renderCRMLeads() {
+    const inbox = state.crmData.inquiries;
+    const leads = state.crmData.leads;
+    $("#crmLeads").innerHTML = `<div class="crm-section-head"><div><p class="eyebrow">Separate lead inbox</p><h2>New property inquiries</h2></div><span>${inbox.length} unreviewed · ${leads.length} captured</span></div>
+      <div class="crm-lead-grid">
+        ${inbox.map((item) => `<article class="crm-card crm-inquiry"><div class="crm-card-top"><span class="crm-badge">${escapeHtml(item.kind.replaceAll("_", " "))}</span><time>${formatDate(item.received_at, true)}</time></div><h3>${escapeHtml(item.subject)}</h3><p>${escapeHtml(item.sender)}</p>${item.availability_candidates?.length ? `<small>Availability: ${escapeHtml(item.availability_candidates.join(", "))}</small>` : ""}<button type="button" data-capture-inquiry="${escapeHtml(item.message_id)}">Add to leads</button></article>`).join("") || crmEmpty("Inbox is clear", "New Centris and showing requests will appear here automatically.")}
+        ${leads.map((lead) => `<article class="crm-card"><div class="crm-card-top"><span class="crm-badge is-ledger">${escapeHtml(lead.status)}</span><time>${formatDate(lead.updated_at, true)}</time></div><h3>${escapeHtml(lead.title)}</h3><p>${escapeHtml(lead.display_name || lead.source_name || "Unassigned lead")}</p><small>${escapeHtml(lead.next_action || "Next action not set")}</small>${lead.person_id ? `<button type="button" class="quiet-button" data-client-360="${escapeHtml(lead.person_id)}">Open client file</button>` : ""}</article>`).join("")}
+      </div>`;
+    $$('[data-capture-inquiry]').forEach((button) => button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await api("/api/leads/from-inquiry", { method: "POST", body: JSON.stringify({ message_id: button.dataset.captureInquiry }) });
+        await refreshCRM();
+        toast("Inquiry added to the lead inbox");
+      } catch (error) { button.disabled = false; toast(error.message); }
+    }));
+    bindClient360Buttons();
+  }
+
+  function renderCRMClients() {
+    const clients = state.crmData.clients;
+    $("#crmClients").innerHTML = `<div class="crm-client-list"><div class="crm-section-head"><div><p class="eyebrow">Unified Client 360</p><h2>Client roster</h2></div><span>${clients.length} clients</span></div>
+      <div class="crm-roster">${clients.map((client) => `<button type="button" data-client-360="${escapeHtml(client.person_id)}"><span class="client-option-avatar">${escapeHtml(String(client.display_name || "?").split(/\s+/).slice(0,2).map((part) => part[0]).join(""))}</span><span><strong>${escapeHtml(client.display_name)}</strong><small>${escapeHtml(client.email || formatPhone(client.phone) || "No contact channel")}</small></span><b>›</b></button>`).join("") || crmEmpty("No clients yet", "Capture a lead or open a new deal to create the first client file.")}</div></div>
+      <aside class="crm-client-preview"><p class="eyebrow">How it works</p><h2>One chronological file</h2><p>Inbox and Sent mail link by every known client email. Activities, showings, documents, cases, and deals join the same evidence rail without guessing which deal an email belongs to.</p><div class="crm-link-proof"><span>Inbox</span><span>Sent</span><span>Activities</span><span>Documents</span></div></aside>`;
+    bindClient360Buttons();
+  }
+
+  function renderCRMActivities() {
+    const activities = state.crmData.activities;
+    const open = activities.filter((item) => item.status === "open");
+    const complete = activities.filter((item) => item.status !== "open").slice(-20).reverse();
+    const clientOptions = state.crmData.clients.map((client) => `<option value="${escapeHtml(client.person_id)}">${escapeHtml(client.display_name)}</option>`).join("");
+    $("#crmActivities").innerHTML = `<div class="crm-section-head"><div><p class="eyebrow">Calendar & showings</p><h2>Activities</h2></div><button type="button" id="crmNewActivity">Schedule activity</button></div>
+      <form class="crm-activity-form" id="crmActivityForm" hidden><label>Type<select id="crmActivityType"><option>call</option><option>task</option><option>meeting</option><option>appointment</option><option>showing</option><option>site_visit</option></select></label><label>Client<select id="crmActivityClient"><option value="">No client</option>${clientOptions}</select></label><label>Subject<input id="crmActivitySubject" required placeholder="Showing at 1160 Mackay"></label><label>Starts<input id="crmActivityStarts" type="datetime-local"></label><label>Location<input id="crmActivityLocation" placeholder="Address or meeting link"></label><div><button type="button" class="quiet-button" id="crmActivityCancel">Cancel</button><button type="submit">Create activity</button></div></form>
+      <div class="crm-activity-columns"><section><h3>Upcoming <span>${open.length}</span></h3>${open.map(crmActivityCard).join("") || crmEmpty("Nothing scheduled", "Create the next call, meeting, or showing.")}</section><section><h3>Completed</h3>${complete.map(crmActivityCard).join("") || crmEmpty("No completed activities", "Completed work stays visible in the client timeline.")}</section></div>`;
+    $("#crmNewActivity").addEventListener("click", () => { $("#crmActivityForm").hidden = false; $("#crmActivitySubject").focus(); });
+    $("#crmActivityCancel").addEventListener("click", () => { $("#crmActivityForm").hidden = true; });
+    $("#crmActivityForm").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const starts = $("#crmActivityStarts").value;
+      try {
+        await api("/api/activities/create", { method: "POST", body: JSON.stringify({ activity_type: $("#crmActivityType").value, person_id: $("#crmActivityClient").value, subject: $("#crmActivitySubject").value, starts_at: starts ? new Date(starts).toISOString() : "", location: $("#crmActivityLocation").value }) });
+        await refreshCRM(); toast("Activity scheduled");
+      } catch (error) { toast(error.message); }
+    });
+    $$('[data-complete-activity]').forEach((button) => button.addEventListener("click", async () => {
+      await api(`/api/activities/${encodeURIComponent(button.dataset.completeActivity)}/complete`, { method: "POST", body: JSON.stringify({ outcome: "Completed", by: "Operator" }) });
+      await refreshCRM(); toast("Activity completed");
+    }));
+  }
+
+  function crmActivityCard(item) {
+    const when = item.starts_at || item.due_at;
+    const location = item.metadata?.location || item.location?.address || "";
+    return `<article class="crm-activity"><span class="crm-activity-icon">${["showing", "visit", "site_visit"].includes(item.activity_type) ? "⌂" : "◷"}</span><div><strong>${escapeHtml(item.subject)}</strong><small>${escapeHtml(item.display_name || item.deal_title || item.lead_title || item.activity_type)} · ${formatDate(when, true)}</small>${location ? `<small>${escapeHtml(location)}</small>` : ""}</div>${item.status === "open" ? `<button type="button" data-complete-activity="${escapeHtml(item.activity_id)}" aria-label="Mark complete">✓</button>` : `<span class="crm-done">Done</span>`}</article>`;
+  }
+
+  function renderCRMAutomations() {
+    $("#crmAutomations").innerHTML = `<div class="crm-section-head"><div><p class="eyebrow">Follow-up automations</p><h2>Safe, review-first reminders</h2></div><span>No automatic sending</span></div><div class="crm-automation-grid">${state.crmData.automations.map((rule) => `<article class="crm-automation"><div><span class="automation-status ${rule.enabled ? "is-on" : ""}"></span><strong>${escapeHtml(rule.name)}</strong></div><p>${escapeHtml(rule.description)}</p><dl><div><dt>Cadence</dt><dd>${escapeHtml(rule.cadence)}</dd></div><div><dt>Last run</dt><dd>${escapeHtml(relativeTime(rule.last_run_at))}</dd></div></dl><small>Creates an internal review alert. It never emails or calls a client on its own.</small></article>`).join("")}</div>`;
+  }
+
+  function renderCRMSync() {
+    const sync = state.crmData.sync;
+    const configured = sync.state !== "unconfigured";
+    $("#crmSync").innerHTML = `<div class="crm-section-head"><div><p class="eyebrow">Live Pipedrive synchronization</p><h2>${sync.state === "connected" ? "Pipedrive connected" : sync.state === "disabled" ? "Pipedrive configured but disabled" : "Connect Pipedrive"}</h2></div><span class="crm-sync-state is-${escapeHtml(sync.state)}">${escapeHtml(sync.state)}</span></div>
+      <div class="crm-sync-grid"><article class="crm-sync-card"><h3>Connection</h3><p>${configured ? "The connector uses a secret reference outside the browser. Enable it only after a read-only tenant smoke test." : "No live tenant is registered yet. Add the API token to macOS Keychain or an environment secret, then register the disabled connector manifest."}</p><div class="crm-sync-flow"><span>Outlook</span><b>↔</b><span>Client 360</span><b>↔</b><span>Pipedrive</span></div><small>Raw tokens are never stored in this page or returned by the API.</small></article>
+      <article class="crm-sync-card"><h3>Sync health</h3><dl><div><dt>Entity cursors</dt><dd>${sync.cursors.length}</dd></div><div><dt>Open conflicts</dt><dd>${sync.conflicts.length}</dd></div><div><dt>Writes</dt><dd>Approval-bound</dd></div></dl>${sync.conflicts.length ? `<p class="crm-warning">Resolve ${sync.conflicts.length} conflict${sync.conflicts.length === 1 ? "" : "s"} before advancing affected records.</p>` : `<p class="crm-good">No open synchronization conflicts.</p>`}</article></div>`;
+  }
+
+  async function refreshCRM() {
+    state.crmData = await api("/api/crm");
+    state.fieldData = await api("/api/field-sales");
+    renderCRM(); renderDeals();
+  }
+
+  function bindClient360Buttons() {
+    $$('[data-client-360]').forEach((button) => button.addEventListener("click", () => openClient360(button.getAttribute("data-client-360"))));
+  }
+
+  async function openClient360(personId) {
+    const drawer = $("#dealDrawer");
+    drawer.classList.add("is-open"); drawer.setAttribute("aria-hidden", "false"); drawer.removeAttribute("inert");
+    $("#dealDrawerKicker").textContent = "Unified Client 360";
+    $("#dealDrawerTitle").textContent = "Loading client…";
+    $("#dealDrawerBody").innerHTML = `<p class="drawer-loading">Linking Inbox, Sent, activities, and evidence…</p>`;
+    try {
+      const file = await api(`/api/clients/${encodeURIComponent(personId)}/360`);
+      renderClient360(file);
+    } catch (error) { $("#dealDrawerBody").innerHTML = `<p class="drawer-loading">${escapeHtml(error.message)}</p>`; }
+  }
+
+  function renderClient360(file) {
+    const person = file.person;
+    const phone = formatPhone(file.channels.find((channel) => channel.channel_type === "phone")?.value) || "Not set";
+    const email = file.channels.find((channel) => channel.channel_type === "email")?.value || "Not set";
+    $("#dealDrawerKicker").textContent = `${file.mail_linking.matched} automatically linked emails`;
+    $("#dealDrawerTitle").textContent = person.display_name;
+    $("#dealDrawerBody").innerHTML = `<section class="client360-identity"><div><span class="client360-avatar">${escapeHtml(person.display_name.split(/\s+/).slice(0,2).map((part) => part[0]).join(""))}</span><div><strong>${escapeHtml(email)}</strong><small>${escapeHtml(phone)}</small></div></div><span class="crm-badge is-ledger">Automatic mail linking</span></section>
+      <section class="client360-next"><p class="eyebrow">Next commitment</p>${file.next_commitment ? `<strong>${escapeHtml(file.next_commitment.next_action)}</strong><small>${formatDate(file.next_commitment.next_action_due_at, true)} · ${escapeHtml(file.next_commitment.title)}</small>` : `<strong>No next commitment</strong><small>Open a deal or schedule an activity to close the follow-up loop.</small>`}</section>
+      <div class="client360-facts"><div><small>Areas</small><strong>${escapeHtml(person.preferred_areas.join(", ") || "Not set")}</strong></div><div><small>Target</small><strong>${escapeHtml(person.target_price || "Not set")}</strong></div><div><small>Property</small><strong>${escapeHtml(person.property_type || "Not set")}</strong></div><div><small>Deals</small><strong>${file.deals.length}</strong></div></div>
+      <section class="client360-timeline"><div class="crm-section-head"><div><p class="eyebrow">Chronological evidence</p><h3>Timeline</h3></div><span>Inbox + Sent + CRM</span></div>${file.timeline.map((item) => `<article class="timeline-event is-${escapeHtml(item.kind)}"><span>${item.kind === "email" ? (item.direction === "outbound" ? "↗" : "↙") : item.kind === "activity" ? "◷" : "▤"}</span><div><div><strong>${escapeHtml(item.title)}</strong><time>${formatDate(item.occurred_at, true)}</time></div><small>${escapeHtml(item.direction)} · ${escapeHtml(item.subtype || item.kind)}</small><p>${escapeHtml(item.summary || "")}</p></div></article>`).join("") || crmEmpty("No timeline events", "Linked email and client work will appear here.")}</section>`;
   }
 
   const DEAL_STATE_LABELS = { on_track: "On track", stale: "Stale", overdue: "Overdue", rotting: "No next action" };
+  const PROPERTY_TYPES = ["", "Condo", "House", "Townhouse", "Duplex / multiplex", "Land", "Commercial", "Other"];
 
   async function openDealDrawer(dealId) {
     const drawer = $("#dealDrawer");
@@ -765,12 +1904,92 @@
     drawer.classList.remove("is-open");
     drawer.setAttribute("aria-hidden", "true");
     drawer.setAttribute("inert", "");
+    state.activeDealDetail = null;
+  }
+
+  function openDeleteDealDialog(detail) {
+    const deal = detail.deal;
+    const clientName = detail.client?.person?.display_name || "this client";
+    state.deleteDealTarget = { dealId: deal.deal_id, title: deal.title };
+    $("#deleteDealDescription").textContent = `“${deal.title}” for ${clientName} will disappear from the pipeline and active deal lists.`;
+    $("#deleteDealError").textContent = "";
+    $("#confirmDeleteDeal").disabled = false;
+    $("#deleteDealDialog").showModal();
+  }
+
+  async function confirmDeleteDeal() {
+    const target = state.deleteDealTarget;
+    if (!target) return;
+    const button = $("#confirmDeleteDeal");
+    button.disabled = true;
+    button.textContent = "Deleting…";
+    $("#deleteDealError").textContent = "";
+    try {
+      await api(`/api/deals/${encodeURIComponent(target.dealId)}/delete`, {
+        method: "POST",
+        body: JSON.stringify({ expected_title: target.title, by: "Operator" }),
+      });
+      $("#deleteDealDialog").close("deleted");
+      closeDealDrawer();
+      state.deleteDealTarget = null;
+      clientRoster = null;
+      await loadData({ quiet: true });
+      renderDeals();
+      toast(`Deleted deal: ${target.title}`);
+    } catch (error) {
+      $("#deleteDealError").textContent = error.message;
+      button.disabled = false;
+    } finally {
+      button.textContent = "Delete deal";
+    }
+  }
+
+  function renderStageRequirements(requirements) {
+    if (!requirements?.total) return "";
+    const rows = requirements.items.map((item) => `
+      <label class="deal-checklist-item">
+        ${item.automatic ? `<span class="deal-checklist-auto" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"></path></svg></span>` : `<input type="checkbox" data-deal-check="${escapeHtml(item.id)}" ${item.complete ? "checked" : ""}>`}
+        <span>${escapeHtml(item.label)}</span>
+        ${item.automatic ? "" : `<small>${item.complete ? "Confirmed" : "Needed"}</small>`}
+      </label>`).join("");
+    if (requirements.ready) {
+      return `<details class="deal-checklist deal-checklist-ready">
+        <summary>
+          <span class="deal-checklist-status" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"></path></svg>
+          </span>
+          <span class="deal-checklist-summary-copy">
+            <strong>Ready for next stage</strong>
+            <small>All ${requirements.total} requirements are complete</small>
+          </span>
+          <svg class="deal-checklist-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4"></path></svg>
+        </summary>
+        <div class="deal-checklist-items">${rows}</div>
+      </details>`;
+    }
+    const remaining = requirements.total - requirements.complete;
+    return `<section class="deal-checklist">
+      <header>
+        <span>
+          <span class="eyebrow">Stage requirements</span>
+          <strong>${remaining} ${remaining === 1 ? "item" : "items"} needed</strong>
+        </span>
+        <small>${requirements.complete} of ${requirements.total} complete</small>
+      </header>
+      <div class="deal-checklist-items">${rows}</div>
+    </section>`;
   }
 
   function renderDealDrawer(detail) {
+    state.activeDealDetail = detail;
     const deal = detail.deal;
     const health = deal.health || {};
     const client = detail.client;
+    const clientEmail = (client?.channels.find((channel) => channel.channel_type === "email") || {}).value || "";
+    const clientPhone = formatPhone((client?.channels.find((channel) => channel.channel_type === "phone") || {}).value) || "";
+    const clientAreas = client?.person.preferred_areas || [];
+    const clientTargetPrice = client?.person.target_price || "";
+    const clientPropertyType = client?.person.property_type || "";
     $("#dealDrawerKicker").textContent = `${health.stage || deal.stage_id} · ${DEAL_STATE_LABELS[health.state] || deal.status}`;
     $("#dealDrawerTitle").textContent = deal.title;
     const dueValue = deal.next_action_due_at ? new Date(deal.next_action_due_at).toISOString().slice(0, 16) : "";
@@ -794,18 +2013,43 @@
         </div>
         <p class="deal-drawer-hint" id="dealDrawerHint">${health.reason ? escapeHtml(health.reason) : ""}</p>
       </div>
-      ${client ? `<h3>Client</h3>
-      <div class="deal-edit-block client-edit-block">
+      ${renderStageRequirements(state.crmData?.deals.find((item) => item.deal_id === deal.deal_id)?.requirements)}
+      ${client ? `<div class="client-section-heading">
+        <h3>Client</h3>
+        <button class="client-edit-toggle" type="button" id="clientEditButton" aria-label="Edit client information" title="Edit client information">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path>
+            <path d="m15 5 4 4"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="client-information" id="clientInformation">
+        <dl>
+          <div><dt>Name</dt><dd>${escapeHtml(client.person.display_name || "Not set")}</dd></div>
+          <div><dt>Email</dt><dd>${escapeHtml(clientEmail || "Not set")}</dd></div>
+          <div><dt>Phone</dt><dd>${escapeHtml(clientPhone || "Not set")}</dd></div>
+          <div><dt>Areas they like</dt><dd>${escapeHtml(clientAreas.join(", ") || "Not set")}</dd></div>
+          <div><dt>Approx. target price</dt><dd>${escapeHtml(clientTargetPrice || "Not set")}</dd></div>
+          <div><dt>Property type</dt><dd>${escapeHtml(clientPropertyType || "Not set")}</dd></div>
+        </dl>
+      </div>
+      <div class="deal-edit-block client-edit-block" id="clientEditForm" hidden>
         <label class="drawer-field">Name <input id="clientNameInput" value="${escapeHtml(client.person.display_name)}"></label>
-        <label class="drawer-field">Email <input id="clientEmailInput" type="email" value="${escapeHtml((client.channels.find((channel) => channel.channel_type === "email") || {}).value || "")}"></label>
-        <label class="drawer-field">Phone <input id="clientPhoneInput" type="tel" value="${escapeHtml((client.channels.find((channel) => channel.channel_type === "phone") || {}).value || "")}" placeholder="e.g. 514 555 1234"></label>
-        <label class="drawer-field">Areas they like <input id="clientAreasInput" value="${escapeHtml((client.person.preferred_areas || []).join(", "))}" placeholder="e.g. Rosemont, Villeray, Plateau"></label>
-        <div class="deal-edit-actions"><button type="button" id="clientSaveButton">Save client</button></div>
-        <p class="deal-drawer-hint" id="clientEditHint"></p>
+        <label class="drawer-field">Email <input id="clientEmailInput" type="email" value="${escapeHtml(clientEmail)}"></label>
+        <label class="drawer-field">Phone <input id="clientPhoneInput" type="tel" value="${escapeHtml(clientPhone)}" placeholder="e.g. 514 555 1234"></label>
+        <label class="drawer-field">Areas they like <input id="clientAreasInput" value="${escapeHtml(clientAreas.join(", "))}" placeholder="e.g. Rosemont, Villeray, Plateau"></label>
+        <label class="drawer-field">Approx. target price <input id="clientTargetPriceInput" inputmode="decimal" value="${escapeHtml(clientTargetPrice)}" placeholder="e.g. 650,000"></label>
+        <label class="drawer-field">Property type <select id="clientPropertyTypeInput">${PROPERTY_TYPES.map((propertyType) => `<option value="${escapeHtml(propertyType)}" ${propertyType === clientPropertyType ? "selected" : ""}>${escapeHtml(propertyType || "Not decided yet")}</option>`).join("")}</select></label>
+        <div class="client-edit-actions"><button class="quiet-button" type="button" id="clientCancelButton">Cancel</button><button type="button" id="clientSaveButton">Save client</button></div>
+        <p class="deal-drawer-hint" id="clientEditHint" role="status"></p>
       </div>
       ${client.visits.length ? `<h3>Visits</h3>${client.visits.slice(0, 5).map((visit) => `<p class="deal-list-line">${escapeHtml(visit.subject)} — ${escapeHtml(visit.outcome || visit.status)}</p>`).join("")}` : ""}
       ${client.documents.length ? `<h3>Documents</h3>${client.documents.slice(0, 6).map((doc) => `<p class="deal-list-line">${escapeHtml(doc.title)}</p>`).join("")}` : ""}
       ${client.cases.length ? `<h3>Email cases</h3>${client.cases.slice(0, 5).map((item) => `<p class="deal-list-line">${escapeHtml(item.title)}</p>`).join("")}` : ""}` : ""}
+      <section class="deal-danger-zone">
+        <div><strong>Delete deal</strong><p>Remove this deal from the CRM without deleting the client or their emails.</p></div>
+        <button type="button" id="dealDeleteButton">Delete deal</button>
+      </section>
     `;
     $("#dealStageSelect").addEventListener("change", async (event) => {
       const stageId = event.target.value;
@@ -844,9 +2088,30 @@
     };
     $("#dealSaveAction").addEventListener("click", () => saveAction($("#dealActionInput").value.trim()));
     $("#dealUseSuggestion")?.addEventListener("click", () => saveAction(health.suggested_action));
+    $("#dealDeleteButton").addEventListener("click", () => openDeleteDealDialog(detail));
+    $$('[data-deal-check]').forEach((input) => input.addEventListener("change", async () => {
+      try {
+        await api(`/api/deals/${encodeURIComponent(deal.deal_id)}/checklist`, { method: "POST", body: JSON.stringify({ item_id: input.dataset.dealCheck, complete: input.checked, by: "Operator" }) });
+        await refreshCRM(); await openDealDrawer(deal.deal_id);
+      } catch (error) { input.checked = !input.checked; toast(error.message); }
+    }));
+    $("#clientEditButton")?.addEventListener("click", () => {
+      $("#clientInformation").hidden = true;
+      $("#clientEditForm").hidden = false;
+      $("#clientEditButton").hidden = true;
+      $("#clientNameInput").focus();
+    });
+    $("#clientCancelButton")?.addEventListener("click", () => {
+      $("#clientInformation").hidden = false;
+      $("#clientEditForm").hidden = true;
+      $("#clientEditButton").hidden = false;
+      $("#clientEditButton").focus();
+    });
     $("#clientSaveButton")?.addEventListener("click", async () => {
       const hint = $("#clientEditHint");
+      const saveButton = $("#clientSaveButton");
       hint.textContent = "";
+      saveButton.disabled = true;
       try {
         const result = await api(`/api/clients/${encodeURIComponent(deal.person_id)}/update`, {
           method: "POST",
@@ -855,25 +2120,230 @@
             email: $("#clientEmailInput").value,
             phone: $("#clientPhoneInput").value,
             preferred_areas: $("#clientAreasInput").value,
+            target_price: $("#clientTargetPriceInput").value,
+            property_type: $("#clientPropertyTypeInput").value,
             by: "Operator",
           }),
         });
         clientRoster = null; // names or emails may have changed; picker refetches
-        hint.style.color = "var(--ledger)";
-        hint.textContent = result.unchanged ? "Nothing changed." : "Saved.";
         await loadData({ quiet: true });
         renderDeals();
+        await openDealDrawer(deal.deal_id);
+        toast(result.unchanged ? "Client information unchanged" : "Client information saved");
       } catch (error) {
         hint.style.color = "";
         hint.textContent = error.message;
+        saveButton.disabled = false;
       }
     });
   }
 
   let clientRoster = null;
+  let activeClientOption = -1;
+  let dealComposerStep = "client";
+
+  function updateComposerPropertyRemoveButtons() {
+    const buttons = $$("#composerProperties .composer-property-remove");
+    buttons.forEach((button) => {
+      button.disabled = buttons.length === 1;
+      button.setAttribute("aria-hidden", String(button.disabled));
+    });
+  }
+
+  function addComposerProperty() {
+    const row = document.createElement("div");
+    row.className = "composer-property-row";
+    row.innerHTML = `<label>Address or listing link <input class="composer-property-reference" type="text" placeholder="Address or https://listing…"></label>
+      <label>Showing date & time <input class="composer-property-showing-at" type="datetime-local"></label>
+      <button class="composer-property-remove" type="button" aria-label="Remove interested property">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 10h10"/></svg>
+      </button>`;
+    $("#composerProperties").append(row);
+    updateComposerPropertyRemoveButtons();
+    return row;
+  }
+
+  function resetComposerProperties() {
+    $("#composerProperties").replaceChildren();
+    addComposerProperty();
+  }
+
+  function composerInterestedProperties() {
+    return $$("#composerProperties .composer-property-row").map((row) => {
+      const reference = row.querySelector(".composer-property-reference").value.trim();
+      const localShowingAt = row.querySelector(".composer-property-showing-at").value;
+      return {
+        reference,
+        showing_at: localShowingAt ? new Date(localShowingAt).toISOString() : "",
+      };
+    }).filter((property) => property.reference || property.showing_at);
+  }
+
+  function setDealComposerStep(step) {
+    dealComposerStep = step === "opportunity" ? "opportunity" : "client";
+    $$('[data-composer-step]').forEach((panel) => {
+      panel.hidden = panel.dataset.composerStep !== dealComposerStep;
+    });
+    $$('[data-composer-step-marker]').forEach((marker) => {
+      const active = marker.dataset.composerStepMarker === dealComposerStep;
+      marker.classList.toggle("is-active", active);
+      marker.classList.toggle(
+        "is-complete",
+        dealComposerStep === "opportunity" && marker.dataset.composerStepMarker === "client",
+      );
+    });
+    $("#composerStepTitle").textContent = dealComposerStep === "client"
+      ? "Client brief"
+      : "Property & deal";
+    $("#composerBack").hidden = dealComposerStep === "client";
+    $("#composerNext").hidden = dealComposerStep !== "client";
+    $("#composerSubmit").hidden = dealComposerStep !== "opportunity";
+    $("#composerError").textContent = "";
+  }
+
+  function advanceDealComposer() {
+    const error = $("#composerError");
+    const isNewClient = $('[data-composer-client-mode="new"]').getAttribute("aria-pressed") === "true";
+    if (isNewClient) {
+      if (!$("#composerClientName").reportValidity() || !$("#composerClientEmail").reportValidity()) return;
+    } else {
+      const selectedId = $("#composerClient").dataset.personId;
+      const selected = clientRoster?.find((client) => client.person_id === selectedId);
+      if (!selected) {
+        error.textContent = "Choose an existing client from the suggestions, or switch to New client.";
+        $("#composerClient").focus();
+        return;
+      }
+    }
+    setDealComposerStep("opportunity");
+    $("#composerTitle").focus();
+  }
+
+  function populateComposerClientRequirements(client = null) {
+    $("#composerClientPhone").value = client?.phone || "";
+    $("#composerClientAreas").value = Array.isArray(client?.preferred_areas) ? client.preferred_areas.join(", ") : (client?.preferred_areas || "");
+    $("#composerClientTargetPrice").value = client?.target_price || "";
+    $("#composerClientPropertyType").value = client?.property_type || "";
+  }
+
+  function matchingComposerClients(query = "") {
+    const needle = query.trim().toLowerCase();
+    const roster = (clientRoster || []).filter((client) => client.email);
+    if (!needle) return roster.slice(0, 8);
+    return roster
+      .filter((client) => `${client.display_name || ""} ${client.email || ""}`.toLowerCase().includes(needle))
+      .sort((left, right) => {
+        const leftName = String(left.display_name || "").toLowerCase();
+        const rightName = String(right.display_name || "").toLowerCase();
+        const leftStarts = leftName.startsWith(needle) || String(left.email || "").toLowerCase().startsWith(needle);
+        const rightStarts = rightName.startsWith(needle) || String(right.email || "").toLowerCase().startsWith(needle);
+        return Number(rightStarts) - Number(leftStarts) || leftName.localeCompare(rightName);
+      })
+      .slice(0, 8);
+  }
+
+  function setActiveClientOption(index) {
+    const options = $$("#clientOptions [role='option']");
+    if (!options.length) {
+      activeClientOption = -1;
+      $("#composerClient").removeAttribute("aria-activedescendant");
+      return;
+    }
+    activeClientOption = Math.max(0, Math.min(index, options.length - 1));
+    options.forEach((option, optionIndex) => option.classList.toggle("is-active", optionIndex === activeClientOption));
+    const active = options[activeClientOption];
+    $("#composerClient").setAttribute("aria-activedescendant", active.id);
+    active.scrollIntoView({ block: "nearest" });
+  }
+
+  function closeClientOptions() {
+    $("#clientOptions").hidden = true;
+    $("#composerClient").setAttribute("aria-expanded", "false");
+    $("#composerClientToggle").setAttribute("aria-expanded", "false");
+    $("#composerClientToggle").setAttribute("aria-label", "Show clients");
+    $("#composerClient").removeAttribute("aria-activedescendant");
+    activeClientOption = -1;
+  }
+
+  function selectComposerClient(client) {
+    const input = $("#composerClient");
+    input.value = client.email || "";
+    input.dataset.personId = client.person_id || "";
+    populateComposerClientRequirements(client);
+    closeClientOptions();
+    input.focus();
+  }
+
+  function renderClientOptions(query = "") {
+    const menu = $("#clientOptions");
+    if (!clientRoster) {
+      menu.innerHTML = `<div class="client-options-empty">Loading clients…</div>`;
+      return;
+    }
+    const matches = matchingComposerClients(query);
+    if (!matches.length) {
+      menu.innerHTML = `<div class="client-options-empty">No matching client. Try another name or use New client.</div>`;
+      activeClientOption = -1;
+      return;
+    }
+    const selectedEmail = $("#composerClient").value.trim().toLowerCase();
+    menu.innerHTML = `${matches.map((client, index) => {
+      const selected = String(client.email || "").toLowerCase() === selectedEmail;
+      const initial = String(client.display_name || client.email || "?").trim().slice(0, 1).toUpperCase();
+      return `<button class="client-combobox-option" type="button" role="option" id="client-option-${index}" data-client-person-id="${escapeHtml(client.person_id)}" aria-selected="${selected}">
+        <span class="client-option-avatar" aria-hidden="true">${escapeHtml(initial)}</span>
+        <span class="client-option-copy"><strong>${escapeHtml(client.display_name || client.email)}</strong><small>${escapeHtml(client.email)}</small></span>
+        <svg class="client-option-check" viewBox="0 0 20 20" aria-hidden="true"><path d="m5 10 3 3 7-7"/></svg>
+      </button>`;
+    }).join("")}<div class="client-options-foot">${matches.length} client${matches.length === 1 ? "" : "s"} shown</div>`;
+    $$("#clientOptions [data-client-person-id]").forEach((option) => option.addEventListener("click", () => {
+      const client = clientRoster.find((item) => item.person_id === option.dataset.clientPersonId);
+      if (client) selectComposerClient(client);
+    }));
+    activeClientOption = -1;
+  }
+
+  function openClientOptions() {
+    if ($("#composerClient").disabled) return;
+    renderClientOptions($("#composerClient").value);
+    $("#clientOptions").hidden = false;
+    $("#composerClient").setAttribute("aria-expanded", "true");
+    $("#composerClientToggle").setAttribute("aria-expanded", "true");
+    $("#composerClientToggle").setAttribute("aria-label", "Hide clients");
+  }
+
+  function setDealComposerClientMode(mode) {
+    const isNew = mode === "new";
+    $$('[data-composer-client-mode]').forEach((button) => {
+      const active = button.dataset.composerClientMode === mode;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
+    });
+    $("#composerExistingClientField").hidden = isNew;
+    $("#composerNewClientFields").hidden = !isNew;
+    $("#composerClient").disabled = isNew;
+    $("#composerClient").required = !isNew;
+    $("#composerClientName").disabled = !isNew;
+    $("#composerClientName").required = isNew;
+    $("#composerClientEmail").disabled = !isNew;
+    $("#composerClientEmail").required = isNew;
+    closeClientOptions();
+    if (isNew) {
+      $("#composerClient").value = "";
+      $("#composerClient").dataset.personId = "";
+      populateComposerClientRequirements();
+    } else {
+      const selected = clientRoster?.find((client) => client.person_id === $("#composerClient").dataset.personId);
+      populateComposerClientRequirements(selected || null);
+    }
+    if (!$("#dealComposer").hidden) (isNew ? $("#composerClientName") : $("#composerClient")).focus();
+  }
+
   async function openDealComposer() {
     const composer = $("#dealComposer");
     composer.hidden = false;
+    setDealComposerStep("client");
+    setDealComposerClientMode("existing");
     const error = $("#composerError");
     error.textContent = "";
     try {
@@ -881,10 +2351,7 @@
       // clients have no business in the boot path of the mail board.
       if (!clientRoster) {
         clientRoster = (await api("/api/clients")).clients;
-        $("#clientOptions").innerHTML = clientRoster
-          .filter((client) => client.email)
-          .map((client) => `<option value="${escapeHtml(client.email)}">${escapeHtml(client.display_name)}</option>`)
-          .join("");
+        if (document.activeElement === $("#composerClient")) openClientOptions();
       }
       const stageSelect = $("#composerStage");
       if (!stageSelect.options.length) {
@@ -895,7 +2362,6 @@
         stages.filter((stage) => stage.terminal_outcome === "none")
           .forEach((stage) => stageSelect.add(new Option(stage.name, stage.stage_id)));
       }
-      $("#composerClient").focus();
     } catch (failure) {
       // A failed open must say so — a silently empty form is a trap.
       clientRoster = null;
@@ -905,31 +2371,52 @@
 
   async function submitDealComposer(event) {
     event.preventDefault();
+    if (dealComposerStep !== "opportunity") {
+      advanceDealComposer();
+      return;
+    }
     const error = $("#composerError");
     error.textContent = "";
     const submit = $("#composerSubmit");
     submit.disabled = true;
     try {
+      const isNewClient = $('[data-composer-client-mode="new"]').getAttribute("aria-pressed") === "true";
       const client = $("#composerClient").value.trim();
-      const known = clientRoster?.find((item) =>
+      const known = isNewClient ? null : clientRoster?.find((item) =>
+        item.person_id === $("#composerClient").dataset.personId ||
         (item.email || "").toLowerCase() === client.toLowerCase());
-      await api("/api/deals/create", {
+      if (!isNewClient && !known) {
+        throw new Error("Choose an existing client from the suggestions, or switch to New client.");
+      }
+      const result = await api("/api/deals/create", {
         method: "POST",
         body: JSON.stringify({
           title: $("#composerTitle").value,
           stage_id: $("#composerStage").value,
           person_id: known ? known.person_id : "",
-          client_email: known ? "" : client,
-          client_name: $("#composerClientName").value,
+          client_email: isNewClient ? $("#composerClientEmail").value.trim() : "",
+          client_name: isNewClient ? $("#composerClientName").value.trim() : "",
+          client_phone: $("#composerClientPhone").value.trim(),
+          preferred_areas: $("#composerClientAreas").value.trim(),
+          target_price: $("#composerClientTargetPrice").value.trim(),
+          property_type: $("#composerClientPropertyType").value,
           value: $("#composerValue").value.trim(),
           next_action: $("#composerAction").value,
+          interested_properties: composerInterestedProperties(),
         }),
       });
       clientRoster = null; // a new client may exist now; refetch next open
       $("#dealComposer").hidden = true;
       $("#dealComposer").reset();
+      resetComposerProperties();
+      $("#composerClient").dataset.personId = "";
+      closeClientOptions();
+      setDealComposerClientMode("existing");
+      setDealComposerStep("client");
       await loadData({ quiet: true });
       renderDeals();
+      const showingCount = (result.showing_ids || []).length;
+      toast(showingCount ? `Deal opened and ${showingCount} showing${showingCount === 1 ? "" : "s"} scheduled` : "Deal opened");
     } catch (failure) {
       error.textContent = failure.message;
     } finally {
@@ -1443,12 +2930,98 @@
   $$(".docket-cell[data-filter-column]").forEach((button) => button.addEventListener("click", () => { clearFilters(); state.forcedColumn = button.dataset.filterColumn; renderBoard(); }));
   $$(".docket-cell[data-special-filter]").forEach((button) => button.addEventListener("click", () => { clearFilters(); state.signals.add(button.dataset.specialFilter); renderBoard(); }));
   $$(".rail-item[data-desktop-view]").forEach((button) => button.addEventListener("click", () => switchDesktopView(button.dataset.desktopView)));
+  $$('[data-crm-tab]').forEach((button) => button.addEventListener("click", () => {
+    state.crmTab = button.dataset.crmTab;
+    if (state.crmTab !== "pipeline") $("#dealComposer").hidden = true;
+    renderCRM();
+  }));
   $("#newDealButton").addEventListener("click", openDealComposer);
   $("#closeDealDrawer").addEventListener("click", closeDealDrawer);
-  $("#composerCancel").addEventListener("click", () => { $("#dealComposer").hidden = true; });
+  $("#confirmDeleteDeal").addEventListener("click", confirmDeleteDeal);
+  $("#deleteDealDialog").addEventListener("close", () => { state.deleteDealTarget = null; $("#deleteDealError").textContent = ""; });
+  $$('[data-composer-client-mode]').forEach((button) => button.addEventListener("click", () => setDealComposerClientMode(button.dataset.composerClientMode)));
+  $("#composerClient").addEventListener("focus", openClientOptions);
+  $("#composerClient").addEventListener("click", openClientOptions);
+  $("#composerClient").addEventListener("input", (event) => {
+    event.currentTarget.dataset.personId = "";
+    const exact = clientRoster?.find((client) => String(client.email || "").toLowerCase() === event.currentTarget.value.trim().toLowerCase());
+    populateComposerClientRequirements(exact || null);
+    if (exact) event.currentTarget.dataset.personId = exact.person_id;
+    openClientOptions();
+  });
+  $("#composerClient").addEventListener("keydown", (event) => {
+    const menu = $("#clientOptions");
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (menu.hidden) openClientOptions();
+      const options = $$("#clientOptions [role='option']");
+      if (options.length) setActiveClientOption(event.key === "ArrowDown" ? activeClientOption + 1 : (activeClientOption < 0 ? options.length - 1 : activeClientOption - 1));
+    } else if (event.key === "Enter" && !menu.hidden && activeClientOption >= 0) {
+      event.preventDefault();
+      const option = $$("#clientOptions [role='option']")[activeClientOption];
+      const client = option && clientRoster?.find((item) => item.person_id === option.dataset.clientPersonId);
+      if (client) selectComposerClient(client);
+    } else if (event.key === "Escape" && !menu.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeClientOptions();
+    }
+  });
+  $("#composerClientToggle").addEventListener("click", () => {
+    if ($("#clientOptions").hidden) {
+      $("#composerClient").focus();
+      openClientOptions();
+    } else {
+      // Keep focus on the arrow. Refocusing the search input here fires its
+      // focus handler and immediately reopens the menu we just closed.
+      closeClientOptions();
+    }
+  });
+  $("#composerCancel").addEventListener("click", () => {
+    $("#dealComposer").hidden = true;
+    $("#dealComposer").reset();
+    resetComposerProperties();
+    $("#composerClient").dataset.personId = "";
+    closeClientOptions();
+    setDealComposerClientMode("existing");
+    setDealComposerStep("client");
+  });
+  $("#composerNext").addEventListener("click", advanceDealComposer);
+  $("#composerBack").addEventListener("click", () => {
+    setDealComposerStep("client");
+    const isNewClient = $('[data-composer-client-mode="new"]').getAttribute("aria-pressed") === "true";
+    (isNewClient ? $("#composerClientName") : $("#composerClient")).focus();
+  });
+  $("#composerAddProperty").addEventListener("click", () => {
+    addComposerProperty().querySelector(".composer-property-reference").focus();
+  });
+  $("#composerProperties").addEventListener("click", (event) => {
+    const button = event.target instanceof Element ? event.target.closest(".composer-property-remove") : null;
+    if (!button || button.disabled) return;
+    button.closest(".composer-property-row").remove();
+    updateComposerPropertyRemoveButtons();
+  });
+  $("#composerProperties").addEventListener("focusout", (event) => {
+    const input = event.target instanceof Element ? event.target.closest(".composer-property-reference") : null;
+    if (input && !$("#composerTitle").value.trim() && input.value.trim()) {
+      $("#composerTitle").value = input.value.trim();
+    }
+  });
+  resetComposerProperties();
   $("#dealComposer").addEventListener("submit", submitDealComposer);
   $$(".rail-item[data-view]").forEach((button) => button.addEventListener("click", () => { switchDesktopView("board"); clearFilters(); if (button.dataset.view === "invoices") state.signals.add("invoice"); if (button.dataset.view === "review") state.signals.add("review"); if (button.dataset.view === "autopilots") state.signals.add("alerts"); renderBoard(); }));
   $$("[data-document-scope]").forEach((button) => button.addEventListener("click", () => { state.documentScope = button.dataset.documentScope; $$("[data-document-scope]").forEach((value) => value.classList.toggle("is-active", value === button)); renderDocuments(); }));
+  $$("[data-funding-scope]").forEach((button) => button.addEventListener("click", () => { state.fundingScope = button.dataset.fundingScope; $$("[data-funding-scope]").forEach((value) => value.classList.toggle("is-active", value === button)); renderFunding(); }));
+  $("#fundingSearch").addEventListener("input", (event) => { state.fundingSearch = event.target.value; renderFunding(); });
+  $("#fundingCategory").addEventListener("change", (event) => { state.fundingCategory = event.target.value; renderFunding(); });
+  $("#fundingJurisdiction").addEventListener("change", (event) => { state.fundingJurisdiction = event.target.value; renderFunding(); });
+  $("#fundingScanButton").addEventListener("click", runFundingScan);
+  $$("[data-obligation-scope]").forEach((button) => button.addEventListener("click", () => { state.obligationsScope = button.dataset.obligationScope; $$("[data-obligation-scope]").forEach((value) => value.classList.toggle("is-active", value === button)); renderObligations(); }));
+  $("#obligationsSearch").addEventListener("input", (event) => { state.obligationsSearch = event.target.value; renderObligations(); });
+  $("#obligationsKind").addEventListener("change", (event) => { state.obligationsKind = event.target.value; renderObligations(); });
+  $("#obligationsProperty").addEventListener("change", (event) => { state.obligationsProperty = event.target.value; renderObligations(); });
+  $("#obligationsNewButton").addEventListener("click", () => { state.obligationsFormOpen = true; renderObligations(); });
+  $("#obligationsSyncButton").addEventListener("click", async () => { try { await api("/api/obligations/sync", { method: "POST", body: JSON.stringify({}) }); state.obligationsData = await api("/api/obligations"); renderObligations(); } catch (error) { alert(error.message || "Sync failed"); } });
   $("#documentSearch").addEventListener("input", (event) => { state.documentSearch = event.target.value; renderDocuments(); });
   $("#documentType").addEventListener("change", (event) => { state.documentType = event.target.value; renderDocuments(); });
   $("#documentGrid").addEventListener("click", () => { state.documentView = "grid"; $("#documentGrid").classList.add("is-active"); $("#documentList").classList.remove("is-active"); renderDocuments(); });
@@ -1464,10 +3037,26 @@
   $$(".drawer-tabs button").forEach((button) => button.addEventListener("click", () => { state.activeTab = button.dataset.tab; renderDrawer(); }));
   $$(".mobile-tabbar button").forEach((button) => button.addEventListener("click", () => { state.mobileView = button.dataset.mobileView; renderMobileView(); $("#mobileFieldSales").scrollTop = 0; }));
   $("#mobileRefresh").addEventListener("click", () => loadData());
+  $("#voiceAssistantLauncher").addEventListener("click", () => $("#voiceAssistantPanel").hidden ? openVoiceAssistant() : closeVoiceAssistant());
+  $("#voiceAssistantClose").addEventListener("click", closeVoiceAssistant);
+  $("#voiceListenButton").addEventListener("pointerdown", () => { voiceState.listenArmedAt = Date.now(); });
+  $("#voiceListenButton").addEventListener("click", startVoiceListening);
+  $("#voiceHelpButton").addEventListener("click", voiceHelp);
+  $("#voiceInputForm").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const input = $("#voiceTextInput");
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    refineAndInterpretVoice(text, "typed");
+  });
   window.addEventListener("online", () => { updateConnectionState(); loadData({ quiet: true }); });
   window.addEventListener("offline", updateConnectionState);
-  document.addEventListener("keydown", (event) => { if (event.key === "Escape") { if (!$("#documentReviewOverlay").hidden) closeDocumentReview(); else if ($("#dealDrawer").classList.contains("is-open")) closeDealDrawer(); else if ($("#editDrawer").classList.contains("is-open")) closeEditor(); else closeDrawer(); } });
-  document.addEventListener("click", (event) => { if (!$("#filterPopover").hidden && !$("#filterPopover").contains(event.target) && !(event.target instanceof Element && event.target.closest("#filterButton"))) { $("#filterPopover").hidden = true; $("#filterButton").setAttribute("aria-expanded", "false"); } });
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") { if ($("#deleteDealDialog").open) return; if (!$("#voiceAssistantPanel").hidden) closeVoiceAssistant(); else if (!$("#documentReviewOverlay").hidden) closeDocumentReview(); else if ($("#dealDrawer").classList.contains("is-open")) closeDealDrawer(); else if ($("#editDrawer").classList.contains("is-open")) closeEditor(); else closeDrawer(); } });
+  document.addEventListener("click", (event) => {
+    if (!$("#filterPopover").hidden && !$("#filterPopover").contains(event.target) && !(event.target instanceof Element && event.target.closest("#filterButton"))) { $("#filterPopover").hidden = true; $("#filterButton").setAttribute("aria-expanded", "false"); }
+    if (!$("#clientOptions").hidden && !(event.target instanceof Element && event.target.closest("#composerClientCombobox"))) closeClientOptions();
+  });
   // Delegated, and bound once on the container rather than per tile: the first
   // click of the pair re-renders the grid, so the two clicks land on different
   // nodes and the browser dispatches dblclick to their common ancestor. A
@@ -1481,6 +3070,10 @@
   });
 
   loadData();
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/service-worker.js").catch(() => {});
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/service-worker.js", { updateViaCache: "none" })
+      .then((registration) => registration.update())
+      .catch(() => {});
+  }
   setInterval(() => { if (document.visibilityState === "visible" && !$("#editDrawer").classList.contains("is-open") && $("#documentReviewOverlay").hidden) loadData({ quiet: true, auto: true }); }, 60000);
 })();

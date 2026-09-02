@@ -66,6 +66,9 @@ class CanonicalSalesModelTests(unittest.TestCase):
             (6, "approval-first-call-operations"),
             (7, "operator-semantic-tag-overrides"),
             (8, "sender-display-names"),
+            (9, "funding-opportunity-radar"),
+            (10, "obligations-ledger"),
+            (11, "monthly-verification-packs"),
         ])
         names = {
             item["name"] for item in self.state.rows(
@@ -81,6 +84,14 @@ class CanonicalSalesModelTests(unittest.TestCase):
             "sales_sync_cursors", "sales_sync_operations", "sales_sync_conflicts",
             "sales_sync_tombstones",
         }.issubset(names))
+
+    def test_phone_channel_keeps_its_crm_display_value(self):
+        person = self.sales.create_person(SalesPersonInput("Phone Client"))
+        channel = self.sales.add_person_channel(
+            person["person_id"], "phone", "514 555 1234", primary=True,
+        )
+        self.assertEqual(channel["value"], "514 555 1234")
+        self.assertEqual(channel["normalized_value"], "5145551234")
 
     def test_round_trip_relationship_pipeline_deal_activity_and_provider_ref(self):
         person, channel, organization = self.seed_relationship()

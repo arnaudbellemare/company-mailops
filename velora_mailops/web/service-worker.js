@@ -1,4 +1,4 @@
-const SHELL_CACHE = "mailops-field-shell-v3";
+const SHELL_CACHE = "mailops-field-shell-v18";
 const SHELL_ASSETS = ["/", "/app.js", "/styles.css", "/manifest.webmanifest", "/app-icon.svg"];
 
 self.addEventListener("install", (event) => {

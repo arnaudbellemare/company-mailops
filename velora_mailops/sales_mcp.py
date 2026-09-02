@@ -14,6 +14,9 @@ from .callops import CallOpsService
 from .crm import CRMConnector
 from .crm_mcp import CRMIntegrationRegistry, DEFAULT_MANIFEST
 from .database import StateStore, now_iso
+from .obligations import KINDS as OBLIGATION_KINDS, STATUSES as OBLIGATION_STATUSES, ObligationsLedger
+from .verification import CATEGORIES as VERIFICATION_CATEGORIES, VerificationPackService
+from .funding import CATEGORIES as FUNDING_CATEGORIES, JURISDICTIONS as FUNDING_JURISDICTIONS, REVIEW_STATUSES as FUNDING_REVIEW_STATUSES, FundingRadar
 from .sales import (
     ENTITY_TABLES,
     SalesActivityInput,
@@ -87,6 +90,9 @@ class SalesMCPServer:
         self.crm = CRMConnector(state, company_id, crm_manifest)
         self.sync = SalesSyncService(state, company_id, crm_manifest)
         self.callops = CallOpsService(state, company_id, task_store, recording_root)
+        self.funding = FundingRadar(state, company_id)
+        self.obligations = ObligationsLedger(state, company_id)
+        self.verification = VerificationPackService(state, company_id)
 
     def handle(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(request, dict):
@@ -317,6 +323,79 @@ class SalesMCPServer:
                 "call_outcome_approved_execute", "Commit one approved unchanged call outcome to canonical CRM activities and Beads exactly once.",
                 {"approval_id": self._string()}, ["approval_id"], read=False, idempotent=True,
             ),
+            self._tool(
+                "funding_ask",
+                "Answer 'what public funding, tenders, programs, tax credits, or events can the company apply for right now?' from the daily Québec/Canada/Montréal radar: scored, evidence-linked opportunities with deadlines, reasons, source freshness, manual-check sources, and profile gaps. Read-only.",
+                {
+                    "question": self._string(), "category": self._string_enum(FUNDING_CATEGORIES),
+                    "jurisdiction": self._string_enum(FUNDING_JURISDICTIONS),
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}, "min_score": {"type": "number"},
+                    "include_reviewed": {"type": "boolean"},
+                }, [], read=True,
+            ),
+            self._tool(
+                "funding_sources_get",
+                "List every public source the funding radar knows (SEAO, CanadaBuys, Québec.ca, Investissement Québec, PME MTL, Ville de Montréal, Canada news, watch and reference pages) with freshness and errors, plus the company funding profile and its gaps.",
+                {}, [], read=True,
+            ),
+            self._tool(
+                "funding_scan_run",
+                "Run the read-only funding radar scan now (HTTP GET of public sources only; nothing is submitted). Optionally restrict to source ids. Can take a minute for SEAO/CanadaBuys files.",
+                {"source_ids": {"type": "array", "items": self._string()}}, [], read=False, idempotent=True, open_world=True,
+            ),
+            self._tool(
+                "funding_review_set",
+                "Record the operator's decision on one funding opportunity (interested, applied, dismissed, not_eligible, new). Audited local annotation; it never applies or submits anything.",
+                {"opportunity_id": self._string(), "status": self._string_enum(FUNDING_REVIEW_STATUSES), "note": self._string(), "by": self._string()},
+                ["opportunity_id", "status", "by"], read=False, idempotent=True,
+            ),
+            self._tool(
+                "obligations_brief",
+                "Daily at-risk brief from the obligations ledger: breached, due in 2 days, due this week, waiting on a third party past its promise, next 30 days, payments due, missing evidence, plus live signals (invoice exceptions, waiting cases, funding deadlines). Read-only.",
+                {"soon_days": {"type": "integer", "minimum": 1, "maximum": 60}, "watch_days": {"type": "integer", "minimum": 1, "maximum": 365}}, [], read=True,
+            ),
+            self._tool(
+                "obligations_list",
+                "List ledger obligations (payments, instalments, documents owed, renewals, expiries, decisions, applications, statutory dates) with owner, due date, counterparty, evidence, and risk. Open by default.",
+                {"status": self._string_enum(OBLIGATION_STATUSES), "kind": self._string_enum(OBLIGATION_KINDS), "property_key": self._string(),
+                 "include_closed": {"type": "boolean"}, "limit": {"type": "integer", "minimum": 1, "maximum": 1000}}, [], read=True,
+            ),
+            self._tool(
+                "obligations_upsert",
+                "Create or update one obligation the operator states (title, kind, due_at, counterparty, amount, owner, property_key, waiting_on, promised_at, consequence, notes, evidence, recurrence, external_ref, status). Closing as satisfied requires evidence. Audited; never pays or sends.",
+                {"obligation_id": self._string(), "fields": {"type": "object", "additionalProperties": True}, "by": self._string()},
+                ["fields", "by"], read=False, idempotent=True,
+            ),
+            self._tool(
+                "obligations_sync",
+                "Derive obligations from invoices, funding decisions, structured cases, contracts, and approved document facts; mark breached ones. Local, idempotent, audited.",
+                {}, [], read=False, idempotent=True,
+            ),
+            self._tool(
+                "verification_pack_preview",
+                "Preview the monthly board verification model, including source coverage and unresolved exceptions. Missing accounting sources are reported, never treated as zero.",
+                {"period": self._string(), "property_key": self._string()}, ["period", "property_key"], read=True,
+            ),
+            self._tool(
+                "verification_input_upsert",
+                "Record one reviewed monthly reconciliation control for deposits, condo fees, UpperBee, insurance/claims, maintenance, or budget variance. Reconciled entries require evidence.",
+                {"fields": {"type": "object", "additionalProperties": True}, "by": self._string()}, ["fields", "by"], read=False, idempotent=True,
+            ),
+            self._tool(
+                "verification_pack_generate",
+                "Generate and receipt an evidence-linked monthly board PDF in the managed verification-pack directory. Does not pay, approve, promise, or notify.",
+                {"period": self._string(), "property_key": self._string(), "by": self._string()}, ["period", "property_key", "by"], read=False, idempotent=True,
+            ),
+            self._tool(
+                "verification_aga_generate",
+                "Generate an annual AGA PDF roll-up from the twelve immutable monthly verification pack receipts; missing months remain exceptions.",
+                {"year": {"type": "integer", "minimum": 2000, "maximum": 2200}, "property_key": self._string(), "by": self._string()}, ["year", "property_key", "by"], read=False, idempotent=True,
+            ),
+            self._tool(
+                "funding_profile_update",
+                "Merge facts into the company funding profile (ownership, size, founded_year, interests, keywords) so eligibility matching improves. Audited.",
+                {"changes": {"type": "object", "additionalProperties": True}, "by": self._string()}, ["changes", "by"], read=False, idempotent=True,
+            ),
         ]
 
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -424,6 +503,77 @@ class SalesMCPServer:
             return json_content(self.callops.propose_outcome(arguments))
         if name == "call_outcome_approved_execute":
             return json_content(self.callops.execute_outcome(self._required(arguments, "approval_id")))
+        if name == "funding_ask":
+            return json_content(self.funding.ask(
+                question=str(arguments.get("question") or ""), category=str(arguments.get("category") or ""),
+                jurisdiction=str(arguments.get("jurisdiction") or ""), limit=int(arguments.get("limit") or 25),
+                min_score=float(arguments.get("min_score") or 0.0), include_reviewed=bool(arguments.get("include_reviewed", False)),
+            ))
+        if name == "funding_sources_get":
+            profile = self.funding.profile()
+            return json_content({"company_id": self.company_id, "sources": self.funding.sources(),
+                                 "profile": profile, "profile_gaps": self.funding.profile_gaps(profile)})
+        if name == "funding_scan_run":
+            source_ids = arguments.get("source_ids")
+            if source_ids is not None and (not isinstance(source_ids, list) or not all(isinstance(item, str) for item in source_ids)):
+                raise MCPProtocolError(-32602, "source_ids must be a string array")
+            return json_content(self.funding.scan(source_ids or None))
+        if name == "funding_review_set":
+            return json_content(self.funding.review(
+                self._required(arguments, "opportunity_id"), self._required(arguments, "status"),
+                str(arguments.get("note") or ""), self._required(arguments, "by"),
+            ))
+        if name == "obligations_brief":
+            return json_content(self.obligations.brief(
+                soon_days=int(arguments.get("soon_days") or 7), watch_days=int(arguments.get("watch_days") or 30),
+            ))
+        if name == "obligations_list":
+            return json_content({"company_id": self.company_id, "obligations": self.obligations.list(
+                status=str(arguments.get("status") or ""), kind=str(arguments.get("kind") or ""),
+                property_key=str(arguments.get("property_key") or ""), include_closed=bool(arguments.get("include_closed", False)),
+                limit=int(arguments.get("limit") or 500),
+            )})
+        if name == "obligations_upsert":
+            fields = arguments.get("fields")
+            if not isinstance(fields, dict):
+                raise MCPProtocolError(-32602, "fields must be an object")
+            by = self._required(arguments, "by")
+            identifier = str(arguments.get("obligation_id") or "").strip()
+            try:
+                if identifier:
+                    return json_content(self.obligations.update(identifier, fields, by))
+                return json_content(self.obligations.add(fields, by))
+            except ValueError as exc:
+                raise MCPProtocolError(-32602, str(exc)) from exc
+        if name == "obligations_sync":
+            return json_content(self.obligations.sync())
+        if name == "verification_pack_preview":
+            return json_content(self.verification.monthly(
+                self._required(arguments, "period"), self._required(arguments, "property_key"),
+            ))
+        if name == "verification_input_upsert":
+            fields = arguments.get("fields")
+            if not isinstance(fields, dict):
+                raise MCPProtocolError(-32602, "fields must be an object")
+            try:
+                return json_content(self.verification.upsert_input(fields, self._required(arguments, "by")))
+            except ValueError as exc:
+                raise MCPProtocolError(-32602, str(exc)) from exc
+        if name == "verification_pack_generate":
+            return json_content(self.verification.generate_monthly(
+                self._required(arguments, "period"), self._required(arguments, "property_key"),
+                os.environ.get("MAILOPS_VERIFICATION_ROOT", "var/verification-packs"), self._required(arguments, "by"),
+            ))
+        if name == "verification_aga_generate":
+            return json_content(self.verification.generate_annual(
+                int(arguments.get("year") or 0), self._required(arguments, "property_key"),
+                os.environ.get("MAILOPS_VERIFICATION_ROOT", "var/verification-packs"), self._required(arguments, "by"),
+            ))
+        if name == "funding_profile_update":
+            changes = arguments.get("changes")
+            if not isinstance(changes, dict):
+                raise MCPProtocolError(-32602, "changes must be an object")
+            return json_content(self.funding.update_profile(changes, self._required(arguments, "by")))
         raise MCPProtocolError(-32601, "Unknown MailOps sales tool")
 
     def resources(self) -> List[Dict[str, Any]]:
@@ -436,6 +586,9 @@ class SalesMCPServer:
             {"uri": "mailops://sales/conflicts", "name": "Open CRM synchronization conflicts", "mimeType": "application/json"},
             {"uri": "mailops://calls/configuration", "name": "CallOps voices, playbooks and policy", "mimeType": "application/json"},
             {"uri": "mailops://calls/recent", "name": "Recent CallOps sessions", "mimeType": "application/json"},
+            {"uri": "mailops://funding/latest", "name": "Latest funding, tender, program, and event matches", "mimeType": "application/json"},
+            {"uri": "mailops://obligations/brief", "name": "Obligations at-risk brief", "mimeType": "application/json"},
+            {"uri": "mailops://verification/packs", "name": "Generated monthly and AGA verification pack receipts", "mimeType": "application/json"},
         ]
 
     def resource_templates(self) -> List[Dict[str, Any]]:
@@ -447,6 +600,10 @@ class SalesMCPServer:
             {
                 "uriTemplate": "mailops://calls/{call_id}",
                 "name": "Call session with transcript and business outcomes", "mimeType": "application/json",
+            },
+            {
+                "uriTemplate": "mailops://verification/{property_key}/{period}",
+                "name": "Monthly verification pack preview", "mimeType": "application/json",
             },
         ]
 
@@ -484,6 +641,17 @@ class SalesMCPServer:
             value = self.callops.configuration()
         elif uri == "mailops://calls/recent":
             value = self.callops.sessions()
+        elif uri == "mailops://funding/latest":
+            value = self.funding.ask(limit=30)
+        elif uri == "mailops://obligations/brief":
+            value = self.obligations.brief()
+        elif uri == "mailops://verification/packs":
+            value = {"company_id": self.company_id, "packs": self.verification.list_packs()}
+        elif uri.startswith("mailops://verification/"):
+            parts = uri[len("mailops://verification/"):].rsplit("/", 1)
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise MCPProtocolError(-32602, "Invalid verification resource URI")
+            value = self.verification.monthly(parts[1], parts[0])
         elif uri.startswith("mailops://calls/"):
             call_id = uri[len("mailops://calls/"):]
             if not call_id:

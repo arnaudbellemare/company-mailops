@@ -7,7 +7,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>/bin/zsh</string>
-    <string>/Users/cno/Library/Application Support/GestionVeloraMailOps/scripts/run_mailops.sh</string>
+    <string>__MAILOPS_RUNTIME__/scripts/run_mailops.sh</string>
     <string>autopilots</string>
   </array>
   <key>RunAtLoad</key>
@@ -15,8 +15,8 @@
   <key>StartInterval</key>
   <integer>3600</integer>
   <key>StandardOutPath</key>
-  <string>/Users/cno/Library/Application Support/GestionVeloraMailOps/var/log/autopilots.log</string>
+  <string>__MAILOPS_RUNTIME__/var/log/autopilots.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/cno/Library/Application Support/GestionVeloraMailOps/var/log/autopilots-error.log</string>
+  <string>__MAILOPS_RUNTIME__/var/log/autopilots-error.log</string>
 </dict>
 </plist>

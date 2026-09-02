@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import socket
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -10,6 +13,162 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from .database import StateStore, now_iso
+
+
+class VoiceStreamingClient:
+    """Persistent NDJSON bridge to Voice Commander's native Core ML stream."""
+
+    def __init__(self, executable: str = "", model_directory: str = "") -> None:
+        support = os.path.expanduser("~/Library/Application Support")
+        self.executable = executable or os.environ.get("VOICE_COMMANDER_STREAM_CLI") or os.path.join(
+            support, "VoiceCommander", "Build", "Voice Commander.app", "Contents", "MacOS", "VoiceCommanderASRCLI",
+        )
+        self.model_directory = model_directory or os.environ.get("VOICE_COMMANDER_PARAKEET_MODEL_DIR") or os.path.join(
+            support, "FluidAudio", "Models", "parakeet-tdt-0.6b-v3-coreml",
+        )
+        self._lock = threading.RLock()
+        self._process: Optional[subprocess.Popen] = None
+
+    def _stop(self) -> None:
+        process, self._process = self._process, None
+        if process and process.poll() is None:
+            process.terminate()
+
+    def _ensure(self) -> subprocess.Popen:
+        if self._process and self._process.poll() is None:
+            return self._process
+        if not os.path.isfile(self.executable) or not os.access(self.executable, os.X_OK):
+            raise RuntimeError("Voice Commander streaming CLI is not installed")
+        if not os.path.isdir(self.model_directory):
+            raise RuntimeError("Voice Commander Parakeet model is not installed")
+        process = subprocess.Popen(
+            [self.executable, "--model-dir", self.model_directory, "--serve"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, bufsize=1,
+        )
+        self._process = process
+        line = process.stdout.readline() if process.stdout else ""
+        try:
+            ready = json.loads(line)
+        except json.JSONDecodeError as exc:
+            self._stop()
+            raise RuntimeError("Voice Commander streaming CLI did not start") from exc
+        if ready.get("ready") is not True:
+            self._stop()
+            raise RuntimeError(str(ready.get("error") or "Voice Commander streaming CLI is not ready"))
+        return process
+
+    def _request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            process = self._ensure()
+            if not process.stdin or not process.stdout:
+                self._stop()
+                raise RuntimeError("Voice Commander streaming pipe is unavailable")
+            try:
+                process.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+                process.stdin.flush()
+                line = process.stdout.readline()
+                result = json.loads(line)
+            except (BrokenPipeError, OSError, json.JSONDecodeError) as exc:
+                self._stop()
+                raise RuntimeError("Voice Commander streaming request failed") from exc
+            if result.get("error"):
+                raise RuntimeError(str(result["error"]))
+            return result
+
+    def start(self, session: str) -> Dict[str, Any]:
+        return self._request({"op": "start", "session": session})
+
+    def audio(self, session: str, pcm: bytes, sample_rate: int) -> Dict[str, Any]:
+        import base64
+        return self._request({
+            "op": "audio", "session": session, "sampleRate": sample_rate,
+            "pcmBase64": base64.b64encode(pcm).decode("ascii"),
+        })
+
+    def finish(self, session: str) -> Dict[str, Any]:
+        return self._request({"op": "finish", "session": session})
+
+    def cancel(self, session: str) -> Dict[str, Any]:
+        return self._request({"op": "cancel", "session": session})
+
+
+class VoiceRuntimeClient:
+    """Small loopback-only adapter for Voice Commander.
+
+    Voice Commander owns Parakeet audio transcription and Commander-1 wording
+    cleanup. MailOps receives only the resulting transcript and never gives the
+    voice runtime authority to plan or execute a CRM mutation.
+    """
+
+    def __init__(self, endpoint: str = "") -> None:
+        self.endpoint = (endpoint or os.environ.get("VOICE_COMMANDER_URL") or "http://127.0.0.1:4873").rstrip("/")
+        parts = urllib.parse.urlsplit(self.endpoint)
+        if parts.scheme != "http" or parts.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("Voice Commander endpoint must be loopback")
+
+    def _json(self, path: str, data: Optional[bytes] = None,
+              headers: Optional[Dict[str, str]] = None, timeout: float = 8.0) -> Dict[str, Any]:
+        request = urllib.request.Request(
+            self.endpoint + path,
+            data=data,
+            headers=headers or {},
+            method="POST" if data is not None else "GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, socket.timeout, TimeoutError, json.JSONDecodeError) as exc:
+            raise RuntimeError("Voice Commander is unavailable: {}".format(exc)) from exc
+        if not isinstance(result, dict):
+            raise RuntimeError("Voice Commander returned an invalid response")
+        return result
+
+    def status(self) -> Dict[str, Any]:
+        result = self._json("/api/status", timeout=2.0)
+        state = result.get("state") if isinstance(result.get("state"), dict) else {}
+        settings = state.get("settings") if isinstance(state.get("settings"), dict) else {}
+        capabilities = result.get("capabilities") if isinstance(result.get("capabilities"), dict) else {}
+        model = result.get("activeModel") if isinstance(result.get("activeModel"), dict) else {}
+        return {
+            "connected": True,
+            "runtime": "voice-commander",
+            "transcription_engine": state.get("engine") or model.get("runtime") or "unknown",
+            "transcription_model": model.get("shortName") or model.get("displayName") or "Parakeet",
+            "cleanup_model": "Commander-1",
+            "parakeet_ready": bool(capabilities.get("parakeetConfigured") or capabilities.get("parakeetRuntimeConfigured")),
+            "commander_ready": bool(capabilities.get("commander1Configured")),
+            "local_only": bool(model.get("localOnly", True)),
+            "training_signals": bool(settings.get("trainingSignalCollectionEnabled")),
+            "training_redaction": settings.get("trainingSignalRedactionEnabled") is not False,
+        }
+
+    def refine(self, text: str) -> Dict[str, Any]:
+        result = self._json(
+            "/api/command/preview",
+            json.dumps({"text": text}).encode("utf-8"),
+            {"Content-Type": "application/json"},
+            timeout=12.0,
+        )
+        cleanup = result.get("cleanup") if isinstance(result.get("cleanup"), dict) else {}
+        cleaned = str(cleanup.get("cleanedText") or text).strip()
+        engine = str(cleanup.get("engineUsed") or "commander-1")
+        return {
+            "text": cleaned,
+            "changed": cleaned != text.strip(),
+            "applied": cleanup.get("applied") if isinstance(cleanup.get("applied"), list) else [],
+            "runtime": "voice-commander",
+            "cleanup_model": "commander-1" if engine not in {"heuristic", "builtin"} else "voice-commander-heuristic",
+            "engine_used": engine,
+        }
+
+    def transcribe(self, audio: bytes, content_type: str, extension: str) -> Dict[str, Any]:
+        return self._json(
+            "/api/transcribe",
+            audio,
+            {"Content-Type": content_type, "X-File-Extension": extension},
+            timeout=60.0,
+        )
 
 
 VOICE_INTENTS: Dict[str, Dict[str, str]] = {

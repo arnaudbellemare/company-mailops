@@ -10,7 +10,7 @@
   <title>Company MailOps Board</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles.css?v=15">
   <!-- Text-layer positioning for the vendored PDF engine (Apache-2.0). -->
   <link rel="stylesheet" href="/vendor/pdfjs/text-layer.css">
 </head>
@@ -24,7 +24,9 @@
       <nav>
         <button class="rail-item is-active" type="button" data-desktop-view="board"><span class="rail-icon">▦</span><span>Board</span></button>
         <button class="rail-item" type="button" data-desktop-view="documents"><span class="rail-icon">▤</span><span>Documents</span></button>
-        <button class="rail-item" type="button" data-desktop-view="deals"><span class="rail-icon">◆</span><span>Deals</span></button>
+        <button class="rail-item" type="button" data-desktop-view="deals"><span class="rail-icon">◆</span><span>CRM</span></button>
+        <button class="rail-item" type="button" data-desktop-view="funding"><span class="rail-icon">◈</span><span>Funding</span></button>
+        <button class="rail-item" type="button" data-desktop-view="obligations"><span class="rail-icon">◷</span><span>Obligations</span></button>
         <button class="rail-item" type="button" data-view="cases"><span class="rail-icon">⌁</span><span>Cases</span></button>
         <button class="rail-item" type="button" data-view="invoices"><span class="rail-icon">◫</span><span>Invoices</span></button>
         <button class="rail-item" type="button" data-view="review"><span class="rail-icon">◇</span><span>Needs review</span></button>
@@ -87,23 +89,127 @@
         <div class="kanban-board" id="kanbanBoard" aria-live="polite"></div>
       </section>
 
+      <section class="document-workspace funding-workspace desktop-funding" id="fundingWorkspace" aria-labelledby="fundingTitle" hidden>
+        <header class="document-heading">
+          <div><p class="eyebrow">Québec · Canada · Montréal public sources</p><h1 id="fundingTitle">Funding &amp; opportunity radar</h1><p>Grants, loans, tax credits, public tenders (SEAO, AchatsCanada), programs and events scored against the company profile. Read-only: nothing is submitted from here.</p></div>
+          <div class="deal-header-actions"><span class="safe-mode" id="fundingLastScan">Never scanned</span><button type="button" id="fundingScanButton">Scan now</button></div>
+        </header>
+        <div class="document-docket" aria-label="Funding filters">
+          <button class="is-active" type="button" data-funding-scope="all"><strong id="fundingAll">—</strong><span>Open matches</span></button>
+          <button type="button" data-funding-scope="new"><strong id="fundingNew">—</strong><span>Not reviewed</span></button>
+          <button type="button" data-funding-scope="closing"><strong id="fundingClosing">—</strong><span>Closing in 14 days</span></button>
+          <button type="button" data-funding-scope="interested"><strong id="fundingInterested">—</strong><span>Interested / applied</span></button>
+        </div>
+        <div class="document-toolbar">
+          <label class="search-control document-search"><span aria-hidden="true">⌕</span><input id="fundingSearch" type="search" placeholder="Search title, provider, region…" autocomplete="off"></label>
+          <label class="document-type-filter"><span>Category</span><select id="fundingCategory"><option value="">All categories</option></select></label>
+          <label class="document-type-filter"><span>Jurisdiction</span><select id="fundingJurisdiction"><option value="">All</option><option value="quebec">Québec</option><option value="canada">Canada</option><option value="montreal">Montréal</option><option value="private">Private</option></select></label>
+          <span class="safe-mode" id="fundingProfileGaps"></span>
+        </div>
+        <div class="document-browser">
+          <div class="document-results is-list funding-results" id="fundingResults" aria-live="polite"></div>
+          <aside class="document-inspector" id="fundingInspector" aria-label="Selected opportunity"></aside>
+        </div>
+      </section>
+
+      <section class="document-workspace obligations-workspace desktop-obligations" id="obligationsWorkspace" aria-labelledby="obligationsTitle" hidden>
+        <header class="document-heading">
+          <div><p class="eyebrow">Commitments · evidence · consequences</p><h1 id="obligationsTitle">Obligations ledger</h1><p>Every dated commitment with its owner, counterparty, evidence and consequence. The daily brief ranks what is breached, due, or waiting on someone. Closing needs proof.</p></div>
+          <div class="deal-header-actions"><span class="safe-mode" id="obligationsAsOf"></span><button type="button" id="obligationsSyncButton">Sync from MailOps</button><button type="button" id="obligationsNewButton">New obligation</button></div>
+        </header>
+        <div class="document-docket" aria-label="Obligation filters">
+          <button class="is-active" type="button" data-obligation-scope="risk"><strong id="obligationsRisk">—</strong><span>Needs attention</span></button>
+          <button type="button" data-obligation-scope="week"><strong id="obligationsWeek">—</strong><span>Due in 7 days</span></button>
+          <button type="button" data-obligation-scope="open"><strong id="obligationsOpen">—</strong><span>All open</span></button>
+          <button type="button" data-obligation-scope="closed"><strong id="obligationsClosed">—</strong><span>Satisfied / cancelled</span></button>
+        </div>
+        <div class="document-toolbar">
+          <label class="search-control document-search"><span aria-hidden="true">⌕</span><input id="obligationsSearch" type="search" placeholder="Search title, counterparty, owner…" autocomplete="off"></label>
+          <label class="document-type-filter"><span>Kind</span><select id="obligationsKind"><option value="">All kinds</option></select></label>
+          <label class="document-type-filter"><span>Property</span><select id="obligationsProperty"><option value="">All</option></select></label>
+          <span class="safe-mode" id="obligationsPayments"></span>
+        </div>
+        <div class="document-browser">
+          <div class="document-results is-list funding-results" id="obligationsResults" aria-live="polite"></div>
+          <aside class="document-inspector" id="obligationsInspector" aria-label="Selected obligation"></aside>
+        </div>
+      </section>
+
       <section class="deal-workspace desktop-deals" id="dealWorkspace" aria-labelledby="dealsTitle" hidden>
         <header class="document-heading">
-          <div><p class="eyebrow">Client pipeline</p><h1 id="dealsTitle">Deals</h1><p>Every open deal, its stage, and whether its follow-up loop is armed. A deal with no scheduled next action is rotting and says so.</p></div>
+          <div><p class="eyebrow">Real estate CRM</p><h1 id="dealsTitle">Clients & deals</h1><p>One client file from first inquiry through showing, offer, closing, and every linked conversation.</p></div>
           <div class="deal-header-actions"><div class="deal-tally" id="dealTally" aria-label="Deal health"></div><button type="button" id="newDealButton">New deal</button></div>
         </header>
+        <nav class="crm-tabs" aria-label="CRM sections">
+          <button type="button" data-crm-tab="leads">Lead inbox <span id="crmLeadCount">0</span></button>
+          <button class="is-active" type="button" data-crm-tab="pipeline">Pipeline</button>
+          <button type="button" data-crm-tab="clients">Clients</button>
+          <button type="button" data-crm-tab="activities">Activities</button>
+          <button type="button" data-crm-tab="automations">Automations</button>
+          <button type="button" data-crm-tab="sync">Pipedrive sync</button>
+        </nav>
+        <section class="crm-panel" id="crmLeads" data-crm-panel="leads" hidden></section>
+        <section class="crm-panel crm-clients-layout" id="crmClients" data-crm-panel="clients" hidden></section>
+        <section class="crm-panel" id="crmActivities" data-crm-panel="activities" hidden></section>
+        <section class="crm-panel" id="crmAutomations" data-crm-panel="automations" hidden></section>
+        <section class="crm-panel" id="crmSync" data-crm-panel="sync" hidden></section>
+        <div data-crm-panel="pipeline">
         <form class="deal-composer" id="dealComposer" hidden aria-label="New deal">
-          <div class="deal-composer-grid">
-            <label>Client <input id="composerClient" list="clientOptions" placeholder="Type a name or email…" autocomplete="off"><datalist id="clientOptions"></datalist></label>
-            <label>New client's name <input id="composerClientName" placeholder="Only if the client is new"></label>
-            <label>Deal title <input id="composerTitle" placeholder="e.g. Condo 1160 Mackay #303 — buyer" required></label>
+          <header class="deal-composer-progress">
+            <div><p class="eyebrow">New opportunity</p><h2 id="composerStepTitle">Client brief</h2></div>
+            <ol aria-label="Deal creation progress">
+              <li class="is-active" data-composer-step-marker="client"><span>1</span>Client</li>
+              <li data-composer-step-marker="opportunity"><span>2</span>Property & deal</li>
+            </ol>
+          </header>
+          <section class="deal-composer-grid deal-composer-step" data-composer-step="client" aria-labelledby="composerStepTitle">
+            <div class="deal-client-selection">
+              <div class="deal-client-mode" role="group" aria-label="Client type">
+                <button class="is-active" type="button" data-composer-client-mode="existing" aria-pressed="true">Existing client</button>
+                <button type="button" data-composer-client-mode="new" aria-pressed="false">New client</button>
+              </div>
+              <div class="deal-client-field" id="composerExistingClientField">
+                <span class="deal-field-label">Existing client</span>
+                <div class="client-combobox" id="composerClientCombobox">
+                  <input id="composerClient" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="clientOptions" placeholder="Search by name or email…" autocomplete="off" required>
+                  <button class="client-combobox-toggle" id="composerClientToggle" type="button" aria-label="Show clients" aria-controls="clientOptions" aria-expanded="false">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
+                  </button>
+                  <div class="client-combobox-menu" id="clientOptions" role="listbox" aria-label="Existing clients" hidden></div>
+                </div>
+              </div>
+              <div class="deal-new-client-fields" id="composerNewClientFields" hidden>
+                <label>Client name <input id="composerClientName" placeholder="e.g. Marie Tremblay" autocomplete="name" disabled></label>
+                <label>Email address <input id="composerClientEmail" type="email" placeholder="marie@example.com" autocomplete="email" disabled></label>
+              </div>
+            </div>
+            <fieldset class="deal-client-requirements">
+              <legend>Client requirements</legend>
+              <label>Phone number <input id="composerClientPhone" type="tel" placeholder="(514) 555-0123" autocomplete="tel"></label>
+              <label>Preferred areas <input id="composerClientAreas" placeholder="e.g. Griffintown, Westmount"></label>
+              <label>Approx. target price <input id="composerClientTargetPrice" inputmode="decimal" placeholder="e.g. 650,000"></label>
+              <label>Property type <select id="composerClientPropertyType"><option value="">Not decided yet</option><option value="Condo">Condo</option><option value="House">House</option><option value="Townhouse">Townhouse</option><option value="Duplex / multiplex">Duplex / multiplex</option><option value="Land">Land</option><option value="Commercial">Commercial</option><option value="Other">Other</option></select></label>
+            </fieldset>
+          </section>
+          <section class="deal-composer-grid deal-composer-step" data-composer-step="opportunity" aria-labelledby="composerStepTitle" hidden>
+            <div class="deal-opportunity-intro"><p class="eyebrow">Property or opportunity</p><p>Add the deal now. If the client already found a place to visit, schedule the showing at the same time.</p></div>
+            <label>Property / deal title <input id="composerTitle" placeholder="e.g. Condo 1160 Mackay #303" required></label>
             <label>Stage <select id="composerStage"></select></label>
             <label>Value (CAD) <input id="composerValue" inputmode="decimal" placeholder="Optional"></label>
             <label>First next action <input id="composerAction" placeholder="Optional — otherwise the stage suggests one"></label>
-          </div>
-          <div class="deal-composer-actions"><span id="composerError" role="alert"></span><button type="button" id="composerCancel">Cancel</button><button type="submit" id="composerSubmit">Open the deal</button></div>
+            <fieldset class="deal-showing-fields">
+              <legend>Interested properties <span>Optional</span></legend>
+              <div class="composer-properties" id="composerProperties" aria-live="polite"></div>
+              <button class="composer-add-property" id="composerAddProperty" type="button">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>
+                Add property
+              </button>
+            </fieldset>
+          </section>
+          <div class="deal-composer-actions"><span id="composerError" role="alert"></span><button type="button" id="composerCancel">Cancel</button><button type="button" id="composerBack" hidden>Back</button><button type="button" id="composerNext">Next: property & deal</button><button type="submit" id="composerSubmit" hidden>Open deal</button></div>
         </form>
         <div class="deal-board" id="dealBoard" aria-label="Deals by stage"></div>
+        </div>
       </section>
       <section class="document-workspace desktop-documents" id="documentWorkspace" aria-labelledby="documentsTitle" hidden>
         <header class="document-heading">
@@ -172,6 +278,22 @@
     </div>
     <div class="drawer-body" id="dealDrawerBody"></div>
   </aside>
+  <dialog class="delete-deal-dialog" id="deleteDealDialog" aria-labelledby="deleteDealTitle" aria-describedby="deleteDealDescription">
+    <form method="dialog" class="delete-deal-card">
+      <div class="delete-deal-icon" aria-hidden="true">!</div>
+      <div>
+        <p class="eyebrow">Delete deal</p>
+        <h2 id="deleteDealTitle">Remove this deal?</h2>
+        <p id="deleteDealDescription"></p>
+      </div>
+      <p class="delete-deal-note">The client, linked emails, and audit history will stay in the CRM.</p>
+      <p class="delete-deal-error" id="deleteDealError" role="status"></p>
+      <div class="delete-deal-actions">
+        <button class="quiet-button" type="submit" value="cancel">Keep deal</button>
+        <button class="danger-button" id="confirmDeleteDeal" type="button">Delete deal</button>
+      </div>
+    </form>
+  </dialog>
   <aside class="detail-drawer" id="detailDrawer" aria-label="Task details" aria-hidden="true" inert>
     <div class="drawer-head">
       <div><p id="drawerId" class="eyebrow"></p><h2 id="drawerTitle"></h2><p id="drawerSubtitle"></p></div>
@@ -197,6 +319,35 @@
   </aside>
 
   <div class="toast-region" id="toastRegion" aria-live="polite"></div>
-  <script src="/app.js" defer></script>
+  <button class="voice-assistant-launcher" id="voiceAssistantLauncher" type="button" aria-expanded="false" aria-controls="voiceAssistantPanel">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6"></path></svg>
+    <span>Talk to CRM</span>
+  </button>
+  <section class="voice-assistant-panel" id="voiceAssistantPanel" role="dialog" aria-labelledby="voiceAssistantTitle" hidden>
+    <header>
+      <div><p class="eyebrow">Voice workspace</p><h2 id="voiceAssistantTitle">CRM assistant</h2></div>
+      <button class="icon-button" id="voiceAssistantClose" type="button" aria-label="Close voice assistant">×</button>
+    </header>
+    <div class="voice-runtime" id="voiceRuntime" aria-live="polite">
+      <span class="voice-runtime-dot" aria-hidden="true"></span>
+      <strong id="voiceRuntimeLabel">Checking local voice…</strong>
+      <small id="voicePrivacyLabel">Commands stay local</small>
+    </div>
+    <div class="voice-conversation" id="voiceConversation" aria-live="polite"></div>
+    <div class="voice-proposal" id="voiceProposal" hidden></div>
+    <p class="voice-status" id="voiceStatus" role="status">Ready to listen</p>
+    <form class="voice-input" id="voiceInputForm">
+      <label for="voiceTextInput">Say it or type it</label>
+      <div><input id="voiceTextInput" autocomplete="off" placeholder="Brief me on this client…"><button type="submit">Send</button></div>
+    </form>
+    <div class="voice-controls">
+      <button class="voice-listen" id="voiceListenButton" type="button" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6"></path></svg>
+        <span>Start listening</span>
+      </button>
+      <button class="quiet-button" id="voiceHelpButton" type="button">What can I say?</button>
+    </div>
+  </section>
+  <script src="/app.js?v=18" defer></script>
 </body>
 </html>

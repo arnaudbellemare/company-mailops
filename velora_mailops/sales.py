@@ -177,6 +177,16 @@ class SalesRecordService:
             raise ValueError("Unsupported person channel")
         self.get("person", person_id)
         normalized = normalize_channel(channel_type, value)
+        # Contact channels are canonical CRM data, not free-form evidence. The
+        # generic redactor treats an uninterrupted 10-digit phone number like a
+        # bank account, which previously stored "[REDACTED_ACCOUNT]" as the
+        # display value even though the normalized phone remained available.
+        # Financial redaction still applies everywhere else, including audits.
+        stored_value = (
+            value.strip()
+            if channel_type in {"email", "phone", "whatsapp"}
+            else redact(value)
+        )
         channel_id = stable_id("channel", channel_id)
         timestamp = now_iso()
         with self.state.connect() as connection:
@@ -192,7 +202,7 @@ class SalesRecordService:
                 is_primary,consent_status,provenance_json,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    self.company_id, channel_id, person_id, channel_type, redact(value),
+                    self.company_id, channel_id, person_id, channel_type, stored_value,
                     normalized, redact(label), int(primary), consent_status,
                     canonical_json(provenance or {}), timestamp, timestamp,
                 ),

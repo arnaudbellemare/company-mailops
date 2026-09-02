@@ -22,6 +22,9 @@ change. Do not silently choose the most convenient value.
   access is necessary and authorized.
 - Inspect CallOps: `call_capabilities_get`, `call_configuration_get`, and
   `call_context_get`; phone endpoints and recording storage keys remain hidden.
+- Verify portable providers: `connector_health_get`. Use `live: false` for a
+  configuration-only diagnostic and `live: true` for bounded provider probes.
+- Read the configured calendar: `calendar_events_list` with a maximum of 100.
 - Plan provider operation: `sales_crm_operation_plan`; a false `supported` value is a
   planning result, not a tool failure.
 
@@ -47,7 +50,9 @@ Resources provide the same starting points:
 - “Move the deal forward” → read the pipeline and required facts, show the proposed
   stage and missing evidence, then check provider capability before any CRM write.
 - “Book Tuesday at two” → resolve timezone, duration, attendees, location, and deal;
-  prepare the exact event and request approval before calendar creation.
+  prepare the exact provider event, call `connector_action_propose` with
+  `calendar.event.create`, approve the unchanged arguments with
+  `sales_approval_decide`, then call `connector_approved_execute`.
 - “Draft and send the follow-up” → retrieve facts and style separately, create a draft,
   then treat sending as a separate exact approval.
 - “They have not answered” → confirm last outbound contact and promised interval,
@@ -55,6 +60,9 @@ Resources provide the same starting points:
 - “Have the French sales agent call Jean” → resolve Jean and consent evidence, select
   an approved voice/playbook, then use `call_session_propose`; never execute before
   exact approval of direction, endpoints, recording choice and purpose.
+- “Call this number” or “Text the client” → propose `phone.call.create` or
+  `phone.sms.send` with exact destination and content/provider URL. Approval is
+  required before `connector_approved_execute` contacts Twilio.
 - “Turn that call into CRM follow-up work” → read the final transcript and identity
   matches, then use `call_outcome_propose`; only the approved executor may create the
   canonical CRM activity and deduplicated Beads work.
@@ -66,6 +74,12 @@ Current canonical MCP operations:
 - `person.create`
 - `deal.create`
 - `activity.create`
+
+Portable connector operations are separate and always protected:
+
+- `calendar.event.create`
+- `phone.call.create`
+- `phone.sms.send`
 
 Provide a durable `operation_id` that represents one logical event, not one retry.
 The MCP materializes a deterministic local record ID before approval. Reusing an

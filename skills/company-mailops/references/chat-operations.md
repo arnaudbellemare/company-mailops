@@ -1,6 +1,9 @@
 # Chat operations
 
-Run commands from the MailOps runtime with `PYTHONPATH=.` and the company database. The installed Gestion Velora database is `~/Library/Application Support/GestionVeloraMailOps/var/mailops.db`; other companies must supply their own configured database and `--company` value.
+Portable installations resolve the active tenant from `company-mailops` configuration.
+Use `company-mailops health` for connectors and the shared `company-mailops-sales`
+MCP for conversational work. Developer/source checkouts may still run the lower-level
+CLI with an explicit database and company.
 
 ## Read operations
 
@@ -46,6 +49,7 @@ Supported board columns are `triage`, `today`, `in_progress`, `waiting`, and `do
 ## Natural-language mappings
 
 - “What needs me today?” → executive dashboard, board summary, open alerts.
+- “What funding / appel d'offres / program can we apply for?” → `funding-ask` (or the `funding_ask` MCP tool) via `company-funding-radar`; show deadlines, evidence URLs, stale sources, and manual checks.
 - “Find the email about the elevator” → Outlook search plus MailOps memory search; show linked case/task.
 - “Put this on my list for today” → deduplicate case, then move its Beads task to `today`.
 - “We’re waiting for the contractor” → set the case task to `waiting` and preserve whom/what is awaited.

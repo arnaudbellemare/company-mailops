@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import mimetypes
 import os
@@ -10,6 +11,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import uuid
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +22,8 @@ from .dashboard import ExecutiveDashboard
 from .database import StateStore
 from .agents import AgentSupervisor
 from .playbooks import PlaybookSupervisor
+from .funding import FundingRadar
+from .obligations import ObligationsLedger
 from .intelligence import SQUADS
 from .privacy import redact
 from .documents import (
@@ -27,6 +31,7 @@ from .documents import (
     DocumentThumbnailService,
 )
 from .outlook import GraphOutlookClient, OutlookClient
+from .voice import VoiceRuntimeClient, VoiceStreamingClient
 
 
 COLUMNS = ("triage", "today", "in_progress", "waiting", "done")
@@ -130,9 +135,13 @@ class KanbanService:
         outlook: Optional[OutlookClient] = None,
     ) -> None:
         self.state = StateStore(db_path)
+        self.workspace = Path(workspace).resolve()
+        self.runtime_root = Path(db_path).resolve().parent.parent
         self.company_id = company_id
         self.supervisor = AgentSupervisor(self.state, company_id)
         self.playbooks = PlaybookSupervisor(self.state, company_id)
+        self.funding = FundingRadar(self.state, company_id)
+        self.obligations = ObligationsLedger(self.state, company_id)
         for squad in SQUADS:
             self.state.seed_squad(squad)
         routing = {
@@ -160,6 +169,8 @@ class KanbanService:
             )
         self.beads = BeadsClient(workspace)
         self.outlook = outlook
+        self.voice_runtime = VoiceRuntimeClient()
+        self.voice_stream = VoiceStreamingClient()
         self.document_repository = DocumentRepository(self.state, company_id)
         self.document_preview = DocumentPreviewService(self.state, outlook, company_id) if outlook else None
         self.document_extraction = DocumentExtractionService(self.state, outlook, company_id) if outlook else None
@@ -170,6 +181,152 @@ class KanbanService:
         ) if self.document_preview else None
         self._preview_tickets: Dict[str, Dict[str, Any]] = {}
         self._preview_ticket_lock = threading.Lock()
+
+    def voice_status(self) -> Dict[str, Any]:
+        try:
+            status = self.voice_runtime.status()
+        except RuntimeError:
+            status = {
+                "connected": False, "runtime": "browser-fallback",
+                "transcription_engine": "browser", "transcription_model": "Browser speech",
+                "cleanup_model": "pass-through", "parakeet_ready": False,
+                "commander_ready": False, "local_only": True,
+                "training_signals": False, "training_redaction": True,
+            }
+        rows = self.state.rows(
+            """SELECT action,COUNT(*) AS count FROM audit_events
+            WHERE company_id=? AND action LIKE 'voice.crm.%'
+              AND created_at>=datetime('now','-7 days') GROUP BY action""",
+            (self.company_id,),
+        )
+        status["telemetry"] = {
+            "window_days": 7,
+            "content_stored": False,
+            "events": {row["action"].replace("voice.crm.", ""): int(row["count"]) for row in rows},
+        }
+        return status
+
+    def refine_voice_command(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        text = str(body.get("text") or "").strip()
+        if not text or len(text) > 20000:
+            raise ValueError("Voice command must contain between 1 and 20000 characters")
+        source = str(body.get("source") or "typed")
+        if source not in {"typed", "browser-speech", "parakeet"}:
+            raise ValueError("Unknown voice command source")
+        started = time.monotonic()
+        try:
+            result = self.voice_runtime.refine(text)
+        except RuntimeError:
+            result = {"text": text, "changed": False, "applied": [], "runtime": "browser-fallback", "cleanup_model": "pass-through"}
+        latency = round((time.monotonic() - started) * 1000)
+        self.state.record_audit(
+            "voice.crm.refine", "voice_command", "voice-{}".format(uuid.uuid4().hex), {},
+            {
+                "source": source, "characters": len(text), "changed": bool(result["changed"]),
+                "cleanup_steps": len(result["applied"]), "latency_ms": latency,
+                "runtime": result["runtime"], "cleanup_model": result["cleanup_model"],
+                "content_stored": False,
+            }, actor="voice-commander", company_id=self.company_id,
+        )
+        return {**result, "latency_ms": latency, "content_stored": False}
+
+    def transcribe_voice_command(self, audio: bytes, content_type: str, extension: str) -> Dict[str, Any]:
+        if not audio or len(audio) > 12 * 1024 * 1024:
+            raise ValueError("Voice recording must contain between 1 byte and 12 MB")
+        if content_type not in {"audio/webm", "audio/wav", "audio/x-wav", "audio/mp4", "audio/ogg"}:
+            raise ValueError("Unsupported voice recording format")
+        started = time.monotonic()
+        result = self.voice_runtime.transcribe(audio, content_type, extension)
+        transcription = result.get("transcription") if isinstance(result.get("transcription"), dict) else {}
+        cleanup = result.get("cleanup") if isinstance(result.get("cleanup"), dict) else {}
+        text = str(cleanup.get("cleanedText") or transcription.get("text") or "").strip()
+        if not text:
+            raise ValueError("No speech was detected")
+        latency = round((time.monotonic() - started) * 1000)
+        self.state.record_audit(
+            "voice.crm.transcribe", "voice_command", "voice-{}".format(uuid.uuid4().hex), {},
+            {
+                "source": "parakeet", "audio_bytes": len(audio), "characters": len(text),
+                "latency_ms": latency, "transcription_engine": "parakeet",
+                "cleanup_model": "commander-1", "content_stored": False,
+            }, actor="voice-commander", company_id=self.company_id,
+        )
+        return {
+            "text": text, "raw_text": str(transcription.get("text") or "").strip(),
+            "applied": cleanup.get("applied") if isinstance(cleanup.get("applied"), list) else [],
+            "runtime": "voice-commander", "transcription_engine": "parakeet",
+            "cleanup_model": "commander-1", "latency_ms": latency, "content_stored": False,
+        }
+
+    def transcribe_voice_partial(self, audio: bytes, content_type: str, extension: str) -> Dict[str, Any]:
+        """Return Parakeet's current words without storing or auditing command text.
+
+        The browser sends a growing recording while the operator is speaking.
+        Commander-1 cleanup remains reserved for the final utterance so its
+        revisions do not make the live caption jump between interpretations.
+        """
+        if not audio or len(audio) > 12 * 1024 * 1024:
+            raise ValueError("Voice recording must contain between 1 byte and 12 MB")
+        if content_type not in {"audio/webm", "audio/wav", "audio/x-wav", "audio/mp4", "audio/ogg"}:
+            raise ValueError("Unsupported voice recording format")
+        started = time.monotonic()
+        result = self.voice_runtime.transcribe(audio, content_type, extension)
+        transcription = result.get("transcription") if isinstance(result.get("transcription"), dict) else {}
+        text = str(transcription.get("text") or "").strip()
+        if not text:
+            raise ValueError("No speech was detected")
+        return {
+            "text": text, "runtime": "voice-commander", "transcription_engine": "parakeet",
+            "latency_ms": round((time.monotonic() - started) * 1000), "content_stored": False,
+        }
+
+    def start_voice_stream(self) -> Dict[str, Any]:
+        session = "stream-{}".format(uuid.uuid4().hex)
+        result = self.voice_stream.start(session)
+        return {"session": str(result.get("session") or session), "engine": "parakeet-coreml", "content_stored": False}
+
+    def push_voice_stream(self, session: str, pcm: bytes, sample_rate: int) -> Dict[str, Any]:
+        if not session.startswith("stream-") or len(session) > 80:
+            raise ValueError("Voice stream session is invalid")
+        if not pcm or len(pcm) > 2 * 1024 * 1024 or len(pcm) % 2:
+            raise ValueError("Voice stream PCM chunk is invalid")
+        if sample_rate < 8000 or sample_rate > 96000:
+            raise ValueError("Voice stream sample rate is invalid")
+        result = self.voice_stream.audio(session, pcm, sample_rate)
+        return {"text": str(result.get("text") or ""), "engine": "parakeet-coreml", "content_stored": False}
+
+    def finish_voice_stream(self, session: str, cancel: bool = False) -> Dict[str, Any]:
+        if not session.startswith("stream-") or len(session) > 80:
+            raise ValueError("Voice stream session is invalid")
+        result = self.voice_stream.cancel(session) if cancel else self.voice_stream.finish(session)
+        return {"text": str(result.get("text") or ""), "engine": "parakeet-coreml", "content_stored": False}
+
+    def record_voice_outcome(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        outcome = str(body.get("outcome") or "")
+        if outcome not in {"understood", "proposed", "confirmed", "cancelled", "unrecognized", "failed"}:
+            raise ValueError("Unknown voice outcome")
+        source = str(body.get("source") or "unknown")[:32]
+        self.state.record_audit(
+            "voice.crm.{}".format(outcome), "voice_command", "voice-{}".format(uuid.uuid4().hex), {},
+            {"source": source, "content_stored": False}, actor="voice-commander", company_id=self.company_id,
+        )
+        return {"recorded": True, "content_stored": False}
+
+    @staticmethod
+    def _json_object(value: Any) -> Dict[str, Any]:
+        try:
+            parsed = json.loads(str(value or "{}"))
+        except (TypeError, ValueError):
+            parsed = {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    @staticmethod
+    def _json_list(value: Any) -> List[Any]:
+        try:
+            parsed = json.loads(str(value or "[]"))
+        except (TypeError, ValueError):
+            parsed = []
+        return parsed if isinstance(parsed, list) else []
 
     def _context_maps(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
         links = {row["bead_id"]: row for row in self.state.rows("SELECT * FROM task_links")}
@@ -834,7 +991,16 @@ class KanbanService:
     def clients(self) -> Dict[str, Any]:
         """The client roster, for the deal composer's picker."""
         rows = self.state.rows(
-            """SELECT p.person_id, p.display_name, c.value AS email
+            """SELECT p.person_id, p.display_name, p.custom_fields_json,
+                      c.value AS email,
+                      (SELECT CASE
+                           WHEN pc.value IN ('[REDACTED_ACCOUNT]','[REDACTED_PHONE]')
+                             THEN pc.normalized_value
+                           ELSE pc.value END
+                       FROM sales_person_channels pc
+                       WHERE pc.company_id=p.company_id AND pc.person_id=p.person_id
+                         AND pc.channel_type='phone'
+                       ORDER BY pc.is_primary DESC, pc.created_at DESC LIMIT 1) AS phone
                FROM sales_people p
                LEFT JOIN sales_person_channels c
                  ON c.company_id=p.company_id AND c.person_id=p.person_id
@@ -843,7 +1009,276 @@ class KanbanService:
                ORDER BY p.display_name""",
             (self.supervisor.company_id,),
         )
-        return {"clients": [dict(row) for row in rows]}
+        clients = []
+        for row in rows:
+            client = dict(row)
+            custom = json.loads(str(client.pop("custom_fields_json") or "{}"))
+            client["preferred_areas"] = custom.get("preferred_areas") or []
+            client["target_price"] = custom.get("target_price") or ""
+            client["property_type"] = custom.get("property_type") or ""
+            clients.append(client)
+        return {"clients": clients}
+
+    def _stage_checklist(self, deal: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve stage gates from canonical facts plus explicit operator checks."""
+        requirements = {
+            "stage-new-lead": (("identity", "Client identity"), ("source", "Lead source"), ("next_action", "Next action")),
+            "stage-contacted": (("contact", "Phone or email"), ("discovery", "Discovery activity")),
+            "stage-qualified": (("financing", "Financing status"), ("target_price", "Target price"), ("property_type", "Property type"), ("areas", "Preferred areas")),
+            "stage-showing": (("showing", "Showing scheduled or completed"), ("feedback", "Feedback or next action")),
+            "stage-offer": (("offer_price", "Offer price"), ("conditions", "Conditions"), ("deadline", "Offer deadline")),
+            "stage-under-contract": (("financing", "Financing confirmed"), ("inspection", "Inspection"), ("notary", "Notary"), ("closing_date", "Closing date")),
+        }
+        person_id = str(deal.get("person_id") or "")
+        person = self.state.rows(
+            "SELECT custom_fields_json FROM sales_people WHERE company_id=? AND person_id=?",
+            (self.supervisor.company_id, person_id),
+        ) if person_id else []
+        person_custom = self._json_object(person[0]["custom_fields_json"]) if person else {}
+        custom = self._json_object(deal.get("custom_fields_json"))
+        manual = custom.get("crm_checklist") if isinstance(custom.get("crm_checklist"), dict) else {}
+        channels = self.state.rows(
+            "SELECT channel_type FROM sales_person_channels WHERE company_id=? AND person_id=?",
+            (self.supervisor.company_id, person_id),
+        ) if person_id else []
+        channel_types = {str(row["channel_type"]) for row in channels}
+        activities = self.state.rows(
+            "SELECT activity_type,status,outcome FROM sales_activities WHERE company_id=? AND deal_id=? AND deleted_at IS NULL",
+            (self.supervisor.company_id, deal["deal_id"]),
+        )
+        activity_types = {str(row["activity_type"]).lower() for row in activities}
+        derived = {
+            "identity": bool(person_id),
+            "source": bool(deal.get("source_case_key") or self._json_object(deal.get("provenance_json"))),
+            "next_action": bool(deal.get("next_action")),
+            "contact": bool(channel_types & {"email", "phone"}),
+            "discovery": bool(activities),
+            "target_price": bool(person_custom.get("target_price") or deal.get("value_minor")),
+            "property_type": bool(person_custom.get("property_type")),
+            "areas": bool(person_custom.get("preferred_areas")),
+            "showing": bool(activity_types & {"showing", "visit", "site_visit", "appointment"}),
+            "feedback": bool(deal.get("next_action") or any(row["outcome"] for row in activities)),
+            "offer_price": bool(custom.get("offer_price") or deal.get("value_minor")),
+            "conditions": bool(custom.get("conditions")),
+            "deadline": bool(custom.get("offer_deadline") or deal.get("next_action_due_at")),
+            "financing": bool(custom.get("financing_status")),
+            "inspection": bool(custom.get("inspection")),
+            "notary": bool(custom.get("notary")),
+            "closing_date": bool(custom.get("closing_date") or deal.get("expected_close_at")),
+        }
+        items = []
+        for key, label in requirements.get(str(deal.get("stage_id") or ""), ()):
+            automatic = bool(derived.get(key, False))
+            items.append({
+                "id": key,
+                "label": label,
+                # Canonical CRM facts cannot be made false by unchecking a
+                # manual confirmation. Manual checks fill evidence gaps only.
+                "complete": automatic or bool(manual.get(key, False)),
+                "manual": bool(manual.get(key, False)),
+                "automatic": automatic,
+            })
+        return {"items": items, "complete": sum(bool(item["complete"]) for item in items), "total": len(items), "ready": all(item["complete"] for item in items)}
+
+    def crm_workspace(self) -> Dict[str, Any]:
+        """One CRM model: leads, clients, work, guardrails, automations and sync."""
+        company_id = self.supervisor.company_id
+        from .autopilots import AutopilotService
+        from .realestate import list_inquiries
+
+        leads = []
+        for row in self.state.rows(
+            """SELECT l.*,p.display_name,p.preferred_language FROM sales_leads l
+               LEFT JOIN sales_people p ON p.company_id=l.company_id AND p.person_id=l.person_id
+               WHERE l.company_id=? AND l.deleted_at IS NULL ORDER BY
+               CASE l.status WHEN 'open' THEN 0 WHEN 'qualified' THEN 1 ELSE 2 END,l.updated_at DESC""",
+            (company_id,),
+        ):
+            item = dict(row)
+            item["custom_fields"] = self._json_object(item.pop("custom_fields_json"))
+            item["provenance"] = self._json_object(item.pop("provenance_json"))
+            leads.append(item)
+        inquiry_payload = list_inquiries(self.state, company_id, "", limit=250)
+        claimed_messages = {
+            str(item.get("provenance", {}).get("message_id") or "") for item in leads
+        }
+        inquiries = [item for item in inquiry_payload["inquiries"] if item["message_id"] not in claimed_messages]
+
+        activities = []
+        for row in self.state.rows(
+            """SELECT a.*,p.display_name,d.title AS deal_title,l.title AS lead_title
+               FROM sales_activities a
+               LEFT JOIN sales_people p ON p.company_id=a.company_id AND p.person_id=a.person_id
+               LEFT JOIN sales_deals d ON d.company_id=a.company_id AND d.deal_id=a.deal_id
+               LEFT JOIN sales_leads l ON l.company_id=a.company_id AND l.lead_id=a.lead_id
+               WHERE a.company_id=? AND a.deleted_at IS NULL
+               ORDER BY CASE a.status WHEN 'open' THEN 0 ELSE 1 END,COALESCE(a.starts_at,a.due_at,a.created_at)""",
+            (company_id,),
+        ):
+            item = dict(row)
+            item["location"] = self._json_object(item.pop("location_json"))
+            item["metadata"] = self._json_object(item.pop("metadata_json"))
+            item.pop("provenance_json", None)
+            activities.append(item)
+
+        deals = []
+        for row in self.state.rows(
+            """SELECT d.*,p.display_name,s.name AS stage_name,s.position AS stage_position
+               FROM sales_deals d LEFT JOIN sales_people p ON p.company_id=d.company_id AND p.person_id=d.person_id
+               LEFT JOIN sales_stages s ON s.company_id=d.company_id AND s.pipeline_id=d.pipeline_id AND s.stage_id=d.stage_id
+               WHERE d.company_id=? AND d.deleted_at IS NULL ORDER BY s.position,d.updated_at DESC""",
+            (company_id,),
+        ):
+            item = dict(row)
+            item["requirements"] = self._stage_checklist(item)
+            item.pop("custom_fields_json", None)
+            item.pop("provenance_json", None)
+            deals.append(item)
+
+        definitions = []
+        for row in AutopilotService(self.state, company_id).definitions():
+            item = dict(row)
+            if str(item.get("autopilot_id")) in {"deal-rotting", "client-followup-reminders"}:
+                definitions.append(item)
+
+        # The deployed launchd process may not have macOS privacy access to the
+        # source checkout under Documents. Runtime configuration is copied next
+        # to var/mailops.db, so prefer that self-contained installation.
+        manifest_path = self.runtime_root / "config" / "crm-integrations.json"
+        if not manifest_path.exists():
+            manifest_path = self.workspace / "config" / "crm-integrations.json"
+        if not manifest_path.exists() and (self.workspace.parent / "config" / "crm-integrations.json").exists():
+            manifest_path = self.workspace.parent / "config" / "crm-integrations.json"
+        from .crm_mcp import CRMIntegrationRegistry
+        integrations = CRMIntegrationRegistry(str(manifest_path)).list()
+        pipedrive = next((item for item in integrations if "pipedrive" in str(item.get("id", "")).lower() or str(item.get("provider", "")).lower() == "pipedrive"), None)
+        conflicts = [dict(row) for row in self.state.rows(
+            "SELECT conflict_id,provider_id,entity_type,local_id,external_id,detected_at,status FROM sales_sync_conflicts WHERE company_id=? AND status='open' ORDER BY detected_at DESC",
+            (company_id,),
+        )]
+        sync_rows = [dict(row) for row in self.state.rows(
+            "SELECT provider_id,entity_type,status,cursor,watermark_at,last_completed_at,last_error FROM sales_sync_cursors WHERE company_id=? ORDER BY provider_id,entity_type",
+            (company_id,),
+        )]
+        clients = self.clients()["clients"]
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(), "leads": leads,
+            "inquiries": inquiries, "clients": clients, "deals": deals,
+            "activities": activities, "automations": definitions,
+            "sync": {"provider": "pipedrive", "state": "connected" if pipedrive and pipedrive.get("enabled") else "disabled" if pipedrive else "unconfigured", "integration": pipedrive, "cursors": sync_rows, "conflicts": conflicts},
+        }
+
+    def client_360(self, person_id: str) -> Dict[str, Any]:
+        """Client file plus a deterministic Inbox/Sent, activity and evidence rail."""
+        from .realestate import client_file
+        result = client_file(self.state, self.supervisor.company_id, person_id)
+        emails = {str(row["value"]).strip().lower() for row in result["channels"] if row["channel_type"] == "email"}
+        timeline: List[Dict[str, Any]] = []
+        if emails:
+            placeholders = ",".join("?" for _ in emails)
+            rows = self.state.rows(
+                """SELECT id,conversation_id,received_at,sender,sender_name,subject,body_preview,
+                          source_folder,recipients_json,web_link,has_attachments
+                   FROM messages m WHERE lower(sender) IN ({0}) OR EXISTS (
+                     SELECT 1 FROM json_each(m.recipients_json) j WHERE lower(j.value) IN ({0}))
+                   ORDER BY received_at DESC LIMIT 300""".format(placeholders),
+                tuple(emails) + tuple(emails),
+            )
+            for row in rows:
+                item = dict(row)
+                sent = str(item["source_folder"]).lower() in {"sent", "sentitems", "sent items"}
+                timeline.append({"id": "mail:" + str(item["id"]), "kind": "email", "direction": "outbound" if sent else "inbound", "title": item["subject"] or "Email", "summary": item["body_preview"], "occurred_at": item["received_at"], "web_link": item["web_link"], "has_attachments": bool(item["has_attachments"])})
+        for row in self.state.rows(
+            "SELECT communication_id,direction,subject,body_summary,occurred_at,channel FROM sales_communications WHERE company_id=? AND person_id=? ORDER BY occurred_at DESC",
+            (self.supervisor.company_id, person_id),
+        ):
+            timeline.append({"id": "communication:" + str(row["communication_id"]), "kind": str(row["channel"]), "direction": str(row["direction"]), "title": str(row["subject"] or row["channel"]).title(), "summary": str(row["body_summary"]), "occurred_at": str(row["occurred_at"])})
+        activities = [dict(row) for row in self.state.rows(
+            "SELECT activity_id,activity_type,subject,status,outcome,starts_at,due_at,completed_at,created_at FROM sales_activities WHERE company_id=? AND person_id=? AND deleted_at IS NULL",
+            (self.supervisor.company_id, person_id),
+        )]
+        for item in activities:
+            timeline.append({"id": "activity:" + str(item["activity_id"]), "kind": "activity", "subtype": item["activity_type"], "direction": "internal", "title": item["subject"], "summary": item["outcome"] or item["status"], "occurred_at": item["starts_at"] or item["due_at"] or item["completed_at"] or item["created_at"]})
+        for doc in result["documents"]:
+            timeline.append({"id": "document:" + str(doc["document_id"]), "kind": "document", "direction": "internal", "title": doc["title"], "summary": doc["status"], "occurred_at": doc["created_at"]})
+        timeline.sort(key=lambda item: str(item.get("occurred_at") or ""), reverse=True)
+        result["timeline"] = timeline
+        result["email_addresses"] = sorted(emails)
+        result["mail_linking"] = {"mode": "automatic", "matched": sum(item["kind"] == "email" for item in timeline), "rule": "known client email address"}
+        result["next_commitment"] = next((deal for deal in result["deals"] if deal.get("next_action")), None)
+        return result
+
+    def create_lead_from_inquiry(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        message_id = str(body.get("message_id") or "").strip()
+        rows = self.state.rows("SELECT id,sender,sender_name,subject,body_preview,received_at FROM messages WHERE id=?", (message_id,))
+        if not rows:
+            raise ValueError("Unknown inquiry message")
+        message = rows[0]
+        from .realestate import find_person_by_email
+        from .sales import SalesPersonInput, SalesRecordService
+        records = SalesRecordService(self.state, self.supervisor.company_id)
+        email = str(message["sender"] or "").strip().lower()
+        person_id = find_person_by_email(self.state, self.supervisor.company_id, email)
+        if not person_id:
+            display_name = str(message["sender_name"] or "").strip() or email.split("@", 1)[0].replace(".", " ").title()
+            person = records.create_person(SalesPersonInput(display_name=display_name, provenance={"source": "outlook", "message_id": message_id}))
+            person_id = str(person["person_id"])
+            records.add_person_channel(person_id, "email", email, primary=True)
+        deterministic = "lead-inquiry-" + hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:20]
+        existing = self.state.rows("SELECT lead_id FROM sales_leads WHERE company_id=? AND lead_id=?", (self.supervisor.company_id, deterministic))
+        if existing:
+            return {"lead": records.get("lead", deterministic), "created": False}
+        lead = records.create_lead(
+            title=str(message["subject"] or "New property inquiry"), lead_id=deterministic,
+            person_id=person_id, source_name="Outlook inquiry",
+            custom_fields={"received_at": str(message["received_at"]), "preview": str(message["body_preview"] or "")[:500]},
+            provenance={"source": "outlook", "message_id": message_id},
+        )
+        return {"lead": lead, "created": True}
+
+    def create_crm_activity(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        from .sales import SalesActivityInput, SalesRecordService
+        activity_type = str(body.get("activity_type") or "task").lower()
+        if activity_type not in {"call", "task", "meeting", "appointment", "showing", "site_visit", "visit", "email"}:
+            raise ValueError("Unsupported activity type")
+        metadata = {"notes": str(body.get("notes") or "")[:1000]}
+        location = str(body.get("location") or "").strip()
+        if location:
+            metadata["location"] = location
+        return SalesRecordService(self.state, self.supervisor.company_id).create_activity(SalesActivityInput(
+            activity_type=activity_type, subject=str(body.get("subject") or "").strip(),
+            person_id=body.get("person_id") or None, lead_id=body.get("lead_id") or None,
+            deal_id=body.get("deal_id") or None, due_at=body.get("due_at") or None,
+            starts_at=body.get("starts_at") or None, ends_at=body.get("ends_at") or None,
+            metadata=metadata, provenance={"source": "operator", "surface": "crm"},
+        ))
+
+    def complete_crm_activity(self, activity_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        rows = self.state.rows("SELECT * FROM sales_activities WHERE company_id=? AND activity_id=? AND deleted_at IS NULL", (self.supervisor.company_id, activity_id))
+        if not rows:
+            raise ValueError("Unknown activity")
+        timestamp = datetime.now(timezone.utc).isoformat()
+        outcome = str(body.get("outcome") or "Completed")[:500]
+        with self.state.connect() as connection:
+            connection.execute("UPDATE sales_activities SET status='done',outcome=?,completed_at=?,updated_at=? WHERE company_id=? AND activity_id=?", (outcome, timestamp, timestamp, self.supervisor.company_id, activity_id))
+        self.state.record_audit("sales.activity.complete", "activity", activity_id, {"status": rows[0]["status"]}, {"status": "done", "outcome": outcome}, actor=str(body.get("by") or "Operator"), company_id=self.supervisor.company_id)
+        return {"activity_id": activity_id, "status": "done", "outcome": outcome}
+
+    def toggle_deal_checklist(self, deal_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        rows = self.state.rows("SELECT * FROM sales_deals WHERE company_id=? AND deal_id=? AND deleted_at IS NULL", (self.supervisor.company_id, deal_id))
+        if not rows:
+            raise ValueError("Unknown deal")
+        deal = dict(rows[0])
+        custom = self._json_object(deal.get("custom_fields_json"))
+        checklist = custom.get("crm_checklist") if isinstance(custom.get("crm_checklist"), dict) else {}
+        item_id = str(body.get("item_id") or "").strip()
+        if not item_id:
+            raise ValueError("Checklist item is required")
+        checklist[item_id] = bool(body.get("complete"))
+        custom["crm_checklist"] = checklist
+        with self.state.connect() as connection:
+            connection.execute("UPDATE sales_deals SET custom_fields_json=?,updated_at=? WHERE company_id=? AND deal_id=?", (json.dumps(custom, sort_keys=True), datetime.now(timezone.utc).isoformat(), self.supervisor.company_id, deal_id))
+        return self._stage_checklist({**deal, "custom_fields_json": json.dumps(custom)})
 
     def create_deal_from_board(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """Open a deal from the operator's own board, creating the client if new.
@@ -857,7 +1292,9 @@ class KanbanService:
             REAL_ESTATE_PIPELINE_ID, display_name_for, find_person_by_email,
             set_next_action,
         )
-        from .sales import SalesDealInput, SalesPersonInput, SalesRecordService
+        from .sales import (
+            SalesActivityInput, SalesDealInput, SalesPersonInput, SalesRecordService,
+        )
 
         company_id = self.supervisor.company_id
         title = str(body.get("title") or "").strip()
@@ -873,6 +1310,40 @@ class KanbanService:
         }
         if stage_id not in stages:
             raise ValueError("Stage must be one of the pipeline's working stages")
+        interested_properties_value = body.get("interested_properties", [])
+        if interested_properties_value is None:
+            interested_properties_value = []
+        if not isinstance(interested_properties_value, list):
+            raise ValueError("Interested properties must be a list")
+        if len(interested_properties_value) > 20:
+            raise ValueError("Add no more than 20 interested properties")
+        interested_properties = []
+        for item in interested_properties_value:
+            if not isinstance(item, dict):
+                raise ValueError("Each interested property must include a reference and optional showing time")
+            reference = str(item.get("reference") or "").strip()
+            showing_at = str(item.get("showing_at") or "").strip()
+            if not reference and not showing_at:
+                continue
+            if showing_at and not reference:
+                raise ValueError("Add an address or listing link for every showing time")
+            if showing_at and not parse_time(showing_at):
+                raise ValueError("Showing date and time is invalid")
+            interested_properties.append({"reference": reference, "showing_at": showing_at})
+
+        # Older clients sent one address/time pair. Keep that wire format valid
+        # while the board moves to repeatable interested-property rows.
+        legacy_location = str(body.get("showing_location") or "").strip()
+        legacy_showing_at = str(body.get("showing_at") or "").strip()
+        if bool(legacy_location) != bool(legacy_showing_at):
+            raise ValueError("Add both the showing address and its date and time")
+        if legacy_showing_at and not parse_time(legacy_showing_at):
+            raise ValueError("Showing date and time is invalid")
+        if legacy_location and legacy_showing_at:
+            interested_properties.append({
+                "reference": legacy_location,
+                "showing_at": legacy_showing_at,
+            })
         records = SalesRecordService(self.state, company_id)
 
         person_id = str(body.get("person_id") or "").strip()
@@ -896,6 +1367,25 @@ class KanbanService:
         if not person_id:
             raise ValueError("Pick an existing client or provide an email for a new one")
 
+        # Requirements belong to the client, not only to this one deal. Capture
+        # them at intake for a new person and allow the operator to complete an
+        # existing person's profile while opening the deal.
+        from .realestate import update_client
+        profile = {
+            "phone": str(body.get("client_phone") or "").strip(),
+            "preferred_areas": str(body.get("preferred_areas") or "").strip(),
+            "target_price": str(body.get("target_price") or "").strip(),
+            "property_type": str(body.get("property_type") or "").strip(),
+        }
+        if any(profile.values()):
+            update_client(
+                self.state, company_id, person_id, "Operator",
+                phone=profile["phone"] or None,
+                preferred_areas=profile["preferred_areas"] or None,
+                target_price=profile["target_price"] or None,
+                property_type=profile["property_type"] or None,
+            )
+
         value_dollars = body.get("value")
         value_minor = None
         if value_dollars not in (None, ""):
@@ -909,6 +1399,7 @@ class KanbanService:
         deal = records.create_deal(SalesDealInput(
             title=title, pipeline_id=REAL_ESTATE_PIPELINE_ID, stage_id=stage_id,
             person_id=person_id, value_minor=value_minor,
+            custom_fields={"interested_properties": interested_properties},
             provenance={"source": "operator", "surface": "deal-board"},
         ))
         next_action = str(body.get("next_action") or "").strip()
@@ -917,9 +1408,64 @@ class KanbanService:
                 self.state, company_id, str(deal["deal_id"]), next_action,
                 str(body.get("next_action_due_at") or ""), "Operator",
             )
+        showing_ids = []
+        for property_item in interested_properties:
+            reference = property_item["reference"]
+            showing_at = property_item["showing_at"]
+            if not showing_at:
+                continue
+            is_listing_link = reference.lower().startswith(("http://", "https://"))
+            showing = records.create_activity(SalesActivityInput(
+                activity_type="showing",
+                subject="Showing: {}".format(reference),
+                person_id=person_id,
+                deal_id=str(deal["deal_id"]),
+                starts_at=showing_at,
+                metadata={
+                    "property_reference": reference,
+                    "listing_url" if is_listing_link else "location": reference,
+                },
+                provenance={"source": "operator", "surface": "deal-composer"},
+            ))
+            showing_ids.append(str(showing["activity_id"]))
         return {
             "deal_id": str(deal["deal_id"]), "person_id": person_id,
             "created_client": created_client, "stage_id": stage_id,
+            "showing_id": showing_ids[0] if showing_ids else "",
+            "showing_ids": showing_ids,
+        }
+
+    def create_client_from_voice(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a standalone CRM client from an explicitly confirmed voice card."""
+        from .realestate import client_file, find_person_by_email, update_client
+        from .sales import SalesPersonInput, SalesRecordService
+
+        company_id = self.supervisor.company_id
+        name = str(body.get("display_name") or "").strip()
+        email = str(body.get("email") or "").strip().lower()
+        phone = str(body.get("phone") or "").strip()
+        if not name:
+            raise ValueError("Client name is required")
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+            raise ValueError("Client email is not a valid address")
+        existing = find_person_by_email(self.state, company_id, email)
+        if existing:
+            raise ValueError("A client with this email already exists")
+        records = SalesRecordService(self.state, company_id)
+        person = records.create_person(SalesPersonInput(
+            display_name=name,
+            provenance={"source": "voice-operator", "surface": "crm-assistant"},
+        ))
+        person_id = str(person["person_id"])
+        records.add_person_channel(
+            person_id, "email", email, primary=True,
+            provenance={"source": "voice-operator", "surface": "crm-assistant"},
+        )
+        if phone:
+            update_client(self.state, company_id, person_id, "Voice operator", phone=phone)
+        return {
+            "created": True, "person_id": person_id,
+            "client": client_file(self.state, company_id, person_id),
         }
 
     def deal_detail(self, deal_id: str) -> Dict[str, Any]:
@@ -966,6 +1512,8 @@ class KanbanService:
             email=body.get("email"),
             phone=body.get("phone"),
             preferred_areas=body.get("preferred_areas"),
+            target_price=body.get("target_price"),
+            property_type=body.get("property_type"),
             language=body.get("language"),
         )
 
@@ -983,6 +1531,13 @@ class KanbanService:
             self.state, self.supervisor.company_id, deal_id,
             str(body.get("action") or ""), str(body.get("due_at") or ""),
             str(body.get("by") or "Operator"),
+        )
+
+    def delete_deal(self, deal_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        from .realestate import delete_deal
+        return delete_deal(
+            self.state, self.supervisor.company_id, deal_id,
+            str(body.get("expected_title") or ""), str(body.get("by") or "Operator"),
         )
 
     def extract_document(self, document_id: str) -> Dict[str, Any]:
@@ -1066,6 +1621,33 @@ class KanbanService:
             bool(changes.get("approved")), [str(item) for item in watchers],
         )
         return {"case_key": case_key, "approved": bool(changes.get("approved"))}
+
+    def funding_workspace(self) -> Dict[str, Any]:
+        return self.funding.workspace()
+
+    def funding_review(self, opportunity_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        return self.funding.review(
+            opportunity_id, str(body.get("status") or ""), str(body.get("note") or ""), str(body.get("by") or "Dashboard operator"),
+        )
+
+    def funding_scan(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        sources = body.get("source_ids")
+        if sources is not None and (not isinstance(sources, list) or not all(isinstance(item, str) for item in sources)):
+            raise ValueError("source_ids must be a list of source ids")
+        return self.funding.scan(sources or None)
+
+    def obligations_workspace(self) -> Dict[str, Any]:
+        return self.obligations.workspace()
+
+    def obligation_upsert(self, obligation_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        fields = body.get("fields") if isinstance(body.get("fields"), dict) else {k: v for k, v in body.items() if k != "by"}
+        by = str(body.get("by") or "Dashboard operator")
+        if obligation_id:
+            return self.obligations.update(obligation_id, fields, by)
+        return self.obligations.add(fields, by)
+
+    def obligations_sync(self) -> Dict[str, Any]:
+        return self.obligations.sync()
 
     def alert_status(self, alert_id: int, status: str) -> Dict[str, Any]:
         if status not in ALERT_STATUSES:
@@ -1265,16 +1847,26 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "service": "Company MailOps Kanban", "company": company["display_name"]})
             elif path == "/api/session":
                 self._json({"mutation_token": self.mutation_token})
+            elif path == "/api/voice/status":
+                self._json(self.service.voice_status())
             elif path == "/api/board":
                 self._json(self.service.board())
             elif path == "/api/field-sales":
                 self._json(self.service.field_sales())
+            elif path == "/api/crm":
+                self._json(self.service.crm_workspace())
             elif path == "/api/documents":
                 self._json(self.service.documents())
+            elif path == "/api/funding":
+                self._json(self.service.funding_workspace())
+            elif path == "/api/obligations":
+                self._json(self.service.obligations_workspace())
             elif len(parts) == 3 and parts[:2] == ["api", "deals"]:
                 self._json(self.service.deal_detail(parts[2]))
             elif path == "/api/clients":
                 self._json(self.service.clients())
+            elif len(parts) == 4 and parts[:2] == ["api", "clients"] and parts[3] == "360":
+                self._json(self.service.client_360(parts[2]))
             elif path == "/api/agents":
                 self._json(self.service.supervisor.overview())
             elif path == "/api/playbooks":
@@ -1315,15 +1907,58 @@ class KanbanHandler(BaseHTTPRequestHandler):
             raise ValueError("Expected a JSON object")
         return value
 
+    def _audio_body(self) -> bytes:
+        if not secrets.compare_digest(
+            str(self.headers.get("X-MailOps-Token") or ""), str(self.mutation_token)
+        ):
+            raise PermissionError("Invalid mutation token")
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > 12 * 1024 * 1024:
+            raise ValueError("Invalid voice recording size")
+        return self.rfile.read(length)
+
     def do_POST(self) -> None:
         if not self._guard():
             return
         path = urllib.parse.urlparse(self.path).path
         parts = [urllib.parse.unquote(value) for value in path.split("/") if value]
         try:
+            if parts == ["api", "voice", "stream", "audio"]:
+                audio = self._audio_body()
+                session = str(self.headers.get("X-Voice-Session") or "")
+                sample_rate = int(self.headers.get("X-Voice-Sample-Rate") or "0")
+                self._json(self.service.push_voice_stream(session, audio, sample_rate))
+                return
+            if parts in (["api", "voice", "transcribe"], ["api", "voice", "transcribe", "partial"]):
+                audio = self._audio_body()
+                content_type = str(self.headers.get("Content-Type") or "").split(";", 1)[0].lower()
+                extension = str(self.headers.get("X-File-Extension") or "webm").lower()[:8]
+                if parts[-1] == "partial":
+                    self._json(self.service.transcribe_voice_partial(audio, content_type, extension))
+                else:
+                    self._json(self.service.transcribe_voice_command(audio, content_type, extension))
+                return
             body = self._body()
-            if len(parts) == 4 and parts[:2] == ["api", "clients"] and parts[3] == "update":
+            if parts == ["api", "voice", "stream", "start"]:
+                self._json(self.service.start_voice_stream())
+            elif parts == ["api", "voice", "stream", "finish"]:
+                self._json(self.service.finish_voice_stream(str(body.get("session") or "")))
+            elif parts == ["api", "voice", "stream", "cancel"]:
+                self._json(self.service.finish_voice_stream(str(body.get("session") or ""), cancel=True))
+            elif parts == ["api", "voice", "refine"]:
+                self._json(self.service.refine_voice_command(body))
+            elif parts == ["api", "voice", "telemetry"]:
+                self._json(self.service.record_voice_outcome(body))
+            elif parts == ["api", "clients", "create"]:
+                self._json(self.service.create_client_from_voice(body))
+            elif len(parts) == 4 and parts[:2] == ["api", "clients"] and parts[3] == "update":
                 self._json(self.service.update_client_info(parts[2], body))
+            elif parts == ["api", "leads", "from-inquiry"]:
+                self._json(self.service.create_lead_from_inquiry(body))
+            elif parts == ["api", "activities", "create"]:
+                self._json(self.service.create_crm_activity(body))
+            elif len(parts) == 4 and parts[:2] == ["api", "activities"] and parts[3] == "complete":
+                self._json(self.service.complete_crm_activity(parts[2], body))
             elif len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "move":
                 self._json(self.service.move(parts[2], str(body.get("column") or "")))
             elif len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "update":
@@ -1336,6 +1971,20 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self._json(self.service.move_deal(parts[2], body))
             elif len(parts) == 4 and parts[:2] == ["api", "deals"] and parts[3] == "next-action":
                 self._json(self.service.set_deal_next_action(parts[2], body))
+            elif len(parts) == 4 and parts[:2] == ["api", "deals"] and parts[3] == "delete":
+                self._json(self.service.delete_deal(parts[2], body))
+            elif len(parts) == 4 and parts[:2] == ["api", "deals"] and parts[3] == "checklist":
+                self._json(self.service.toggle_deal_checklist(parts[2], body))
+            elif parts == ["api", "obligations", "sync"]:
+                self._json(self.service.obligations_sync())
+            elif parts == ["api", "obligations", "create"]:
+                self._json(self.service.obligation_upsert("", body))
+            elif len(parts) == 4 and parts[:2] == ["api", "obligations"] and parts[3] == "update":
+                self._json(self.service.obligation_upsert(parts[2], body))
+            elif parts == ["api", "funding", "scan"]:
+                self._json(self.service.funding_scan(body))
+            elif len(parts) == 4 and parts[:2] == ["api", "funding"] and parts[3] == "review":
+                self._json(self.service.funding_review(parts[2], body))
             elif len(parts) == 4 and parts[:2] == ["api", "alerts"] and parts[3] == "status":
                 self._json(self.service.alert_status(int(parts[2]), str(body.get("status") or "")))
             elif len(parts) == 4 and parts[:2] == ["api", "documents"] and parts[3] == "preview-ticket":
@@ -1356,6 +2005,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Company MailOps Kanban")
+    result.add_argument("--config", default=os.environ.get("MAILOPS_CONFIG", ""))
     result.add_argument("--db", default="var/mailops.db")
     result.add_argument("--workspace", default=".")
     result.add_argument("--host", default="127.0.0.1")
@@ -1424,11 +2074,25 @@ def _build_service_with_retry(args: argparse.Namespace, outlook: Optional[Outloo
 
 def main() -> int:
     args = parser().parse_args()
-    graph_configured = bool(
-        os.environ.get("MS_GRAPH_TOKEN")
-        or (os.environ.get("MS_GRAPH_TENANT_ID") and os.environ.get("MS_GRAPH_CLIENT_ID"))
-    )
-    outlook = GraphOutlookClient(mailbox=args.mailbox) if graph_configured else None
+    if args.config:
+        from .portable import AppPaths, load_config
+        from .provider_factory import email_client
+        config_path = Path(args.config)
+        portable_paths = AppPaths.discover(config_path.parent)
+        portable_config = load_config(config_path)
+        args.db = str(portable_paths.database)
+        args.workspace = portable_config.workspace or str(portable_paths.root)
+        args.company = portable_config.company_id
+        args.mailbox = portable_config.mailbox or "me"
+        args.host = portable_config.host
+        args.port = portable_config.port
+        outlook = email_client(portable_config, portable_paths)
+    else:
+        graph_configured = bool(
+            os.environ.get("MS_GRAPH_TOKEN")
+            or (os.environ.get("MS_GRAPH_TENANT_ID") and os.environ.get("MS_GRAPH_CLIENT_ID"))
+        )
+        outlook = GraphOutlookClient(mailbox=args.mailbox) if graph_configured else None
     service = _build_service_with_retry(args, outlook)
     handler = type("ConfiguredKanbanHandler", (KanbanHandler,), {
         "service": service,
@@ -1436,7 +2100,7 @@ def main() -> int:
         "allowed_hosts": allowed_hosts(args.host, args.port),
     })
     server = ThreadingHTTPServer((args.host, args.port), handler)
-    print("Gestion Velora MailOps Kanban: http://{}:{}".format(args.host, args.port), flush=True)
+    print("Company MailOps: http://{}:{}".format(args.host, args.port), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

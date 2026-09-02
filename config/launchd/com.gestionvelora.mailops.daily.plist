@@ -4,10 +4,10 @@
   <key>Label</key><string>com.gestionvelora.mailops.daily</string>
   <key>ProgramArguments</key><array>
     <string>/bin/zsh</string>
-    <string>/Users/cno/Library/Application Support/GestionVeloraMailOps/scripts/run_mailops.sh</string>
+    <string>__MAILOPS_RUNTIME__/scripts/run_mailops.sh</string>
     <string>daily</string>
   </array>
   <key>StartCalendarInterval</key><dict><key>Hour</key><integer>8</integer><key>Minute</key><integer>0</integer></dict>
-  <key>StandardOutPath</key><string>/Users/cno/Library/Application Support/GestionVeloraMailOps/var/log/daily.log</string>
-  <key>StandardErrorPath</key><string>/Users/cno/Library/Application Support/GestionVeloraMailOps/var/log/daily.error.log</string>
+  <key>StandardOutPath</key><string>__MAILOPS_RUNTIME__/var/log/daily.log</string>
+  <key>StandardErrorPath</key><string>__MAILOPS_RUNTIME__/var/log/daily.error.log</string>
 </dict></plist>

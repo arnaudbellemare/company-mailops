@@ -32,7 +32,10 @@ commitments always require human approval.
 - `docs/ai-field-sales-roadmap.md` — Pipedrive-class sales capabilities redesigned for mobile, voice, Codex, Claude, approval-bound automation, and Beads delivery.
 - `docs/sales-data-model.md` — canonical tenant-scoped people, organizations, pipelines, leads, deals, activities, communications, products, documents, projects, provider identities, migrations, and rollback.
 - `docs/document-evidence-workspace.md` — Outlook/CRM document identity, secure previews, local cited extraction, exact review, and Extend UI adaptation.
-- `skills/` — reusable Operations Manager, Finance Controller, and Maintenance Dispatcher agent contracts.
+- `docs/funding-radar.md` — daily read-only radar over Québec/Canada/Montréal public funding, tenders (SEAO, CanadaBuys), programs, tax credits, and events, scored against the company profile; `funding-ask` answers "what can we apply for today?".
+- `docs/obligations-ledger.md` — the obligations ledger (payments, documents owed, renewals, decisions, applications, statutory dates) with owner, evidence, and consequence, and the daily at-risk brief that drives what the operator chases.
+- `docs/verification-pack.md` — monthly board verification pack (deposits, condo fees, UpperBee, insurance/claims, maintenance, budget) with a numbered evidence index, receipts, and the AGA annual roll-up.
+- `skills/` — reusable Operations Manager, Finance Controller, Maintenance Dispatcher, Field Sales, Funding Radar, and Obligations Ledger agent contracts.
 - `templates/reply-playbook.md` — reusable French and English response patterns.
 - `.beads/` — executable implementation and operations backlog managed with `br`.
 
@@ -64,6 +67,13 @@ PYTHONPATH=. python3 -m velora_mailops --db var/mailops.db shadow-rules
 ```
 
 See `docs/operator-runbook.md` for staged production activation.
+
+For a new company, use the cross-platform one-command installer and onboarding
+workflow in [`docs/portable-installation.md`](docs/portable-installation.md). It
+creates a per-tenant runtime, registers the same MCP server and skills in Codex and
+Claude, supports Gmail/Google Calendar and Outlook/Outlook Calendar delegated OAuth,
+connects Twilio behind exact approvals, and includes health, backup, upgrade, and safe
+uninstall commands.
 
 The local Kanban dashboard for email Beads tasks is available at
 `http://127.0.0.1:8765` when `com.gestionvelora.mailops.kanban` is running.

@@ -49,6 +49,8 @@ ROUTINE_OWNERS = {
     "insurance-expiry": "operations-manager",
     "client-followup-reminders": "operations-manager",
     "deal-rotting": "operations-manager",
+    "funding-radar": "operations-manager",
+    "obligations-at-risk": "finance-controller",
 }
 
 ALWAYS_APPROVAL_ACTIONS = {
@@ -57,6 +59,7 @@ ALWAYS_APPROVAL_ACTIONS = {
     "crm.tool.call",
     "sales.record.write",
     "call.session.start", "call.recording.enable", "call.outcome.commit",
+    "connector.action",
 }
 
 
@@ -125,7 +128,7 @@ class AgentSupervisor:
                     (self.company_id, role["id"], next_daily_reset(), timestamp),
                 )
             for routine_id, role_id in ROUTINE_OWNERS.items():
-                cadence = "weekly" if routine_id == "monday-board-summary" else "daily" if routine_id in ("overdue-invoices", "insurance-expiry") else "hourly"
+                cadence = "weekly" if routine_id == "monday-board-summary" else "daily" if routine_id in ("overdue-invoices", "insurance-expiry", "funding-radar", "obligations-at-risk") else "hourly"
                 connection.execute(
                     """INSERT INTO routine_assignments(
                     company_id,routine_id,role_id,cadence,review_mode,enabled,config_json,updated_at)

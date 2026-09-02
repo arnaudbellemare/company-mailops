@@ -15,6 +15,8 @@ AUTOPILOTS: List[Dict[str, Any]] = [
     {"id": "insurance-expiry", "name": "Insurance expiry review", "description": "Flags insurance documents with a detected expiry in the next 45 days.", "cadence": "daily", "hours": 24},
     {"id": "deal-rotting", "name": "Rotting deal review", "description": "Flags open deals with no scheduled next action, a missed one, or no movement for their stage's cadence.", "cadence": "daily", "hours": 24},
     {"id": "client-followup-reminders", "name": "Client follow-up reminders", "description": "Flags due CRM callbacks, visits, appointments, and other client next actions.", "cadence": "hourly", "hours": 1},
+    {"id": "obligations-at-risk", "name": "Obligations at risk", "description": "Flags ledger obligations that are breached, due within a week, or waiting on a third party past its promise.", "cadence": "daily", "hours": 24},
+    {"id": "funding-radar", "name": "Funding and opportunity radar", "description": "Flags strong new public funding, tender, program, and event matches found by the daily funding scan, changed watch pages, and unreachable sources.", "cadence": "daily", "hours": 24},
 ]
 
 
@@ -209,6 +211,20 @@ class AutopilotService:
                 ),
             }
 
+    def _funding_radar(self, now: datetime) -> Iterable[Dict[str, Any]]:
+        """Surface what the daily funding scan found; reads the database only.
+
+        The network scan itself runs in the scheduled ``funding-scan`` job so an
+        hourly autopilot pass never blocks on a slow government site and the
+        rest of the checks stay deterministic and offline.
+        """
+        from .funding import FundingRadar
+        return FundingRadar(self.state, self.company_id).radar_alerts(now)
+
+    def _obligations(self, now: datetime) -> Iterable[Dict[str, Any]]:
+        from .obligations import ObligationsLedger
+        return ObligationsLedger(self.state, self.company_id).radar_alerts(now)
+
     def run(self, now: Optional[datetime] = None, force: bool = False) -> Dict[str, Any]:
         current = now or datetime.now(timezone.utc)
         checks = {
@@ -217,6 +233,8 @@ class AutopilotService:
             "safety-escalation": self._safety, "insurance-expiry": self._insurance,
             "client-followup-reminders": self._client_followups,
             "deal-rotting": self._rotting_deals,
+            "funding-radar": self._funding_radar,
+            "obligations-at-risk": self._obligations,
         }
         output: List[Dict[str, Any]] = []
         for definition in AUTOPILOTS:

@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 import os
 import subprocess
 import sys
@@ -280,7 +281,9 @@ class RoadLoopMCPTests(SalesMCPContractTests):
         proposal = self.call("sales_write_propose", {
             "operation_id": "op-arm-1", "operation": "deal.next_action",
             "input": {"deal_id": "deal-road", "action": "Call about the offer",
-                      "due_at": "2026-07-24T15:00:00+00:00", "by": "Arnaud Bellemare"},
+                      # Health is judged against the real clock; a fixed date goes overdue.
+                      "due_at": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
+                      "by": "Arnaud Bellemare"},
             "evidence": [{"type": "case", "id": "case-1"}],
             "reason": "Client asked for a call back",
         })
