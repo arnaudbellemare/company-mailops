@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from .beads import MemoryTaskStore
 from .database import StateStore
 from .engine import EngineOptions, MailOperationsEngine
+from .mail_sync import MailSyncService
 from .portable import AppPaths, load_config
 from .provider_factory import email_client
 from .rules import RuleEngine
@@ -28,12 +29,15 @@ def sync_once(config_path: Path, limit: int = 100) -> Dict[str, Any]:
         client, tasks, StateStore(str(paths.database)), RuleEngine(str(rules_path)),
         company_id=config.company_id,
     )
-    results = engine.run(limit=limit, options=EngineOptions())
-    return {
-        "processed": len(results),
-        "provider": config.email_provider,
-        "attachment_sync": engine.last_attachment_sync,
-    }
+    result = MailSyncService(
+        engine.state, engine, config.company_id, config.email_provider, config.mailbox,
+    ).sync(
+        folders=("inbox", "sentitems"),
+        limit=limit,
+        options=EngineOptions(),
+    )
+    result["attachment_sync"] = engine.last_attachment_sync
+    return result
 
 
 def main(argv: Optional[List[str]] = None) -> int:

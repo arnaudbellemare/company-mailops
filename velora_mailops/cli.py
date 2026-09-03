@@ -17,6 +17,7 @@ from .dashboard import ExecutiveDashboard, QualityMeasurement
 from .engine import EngineOptions, MailOperationsEngine, RuleProvisioner
 from .intelligence import BusinessMemory
 from .outlook import FixtureOutlookClient, GraphOutlookClient
+from .mail_sync import MailSyncService
 from .rules import RuleEngine
 from .summaries import SummaryService
 from .kanban import KanbanService
@@ -142,6 +143,32 @@ def command_graph_sync(args: argparse.Namespace) -> int:
     else:
         output = [result_dict(item) for item in results]
     print(json.dumps(output, indent=2, default=str))
+    return 0
+
+
+def command_mail_sync(args: argparse.Namespace) -> int:
+    """Consume provider deltas and update Company OS without a second listing."""
+    engine = make_engine(args, fixture=False)
+    service = MailSyncService(
+        engine.state, engine, args.company, "outlook", args.mailbox,
+    )
+    result = service.sync(
+        folders=args.folders,
+        limit=args.limit,
+        full=args.full,
+        max_pages=args.max_pages,
+        options=EngineOptions(create_tasks=args.create_tasks),
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+    return 0 if result["status"] != "failed" else 1
+
+
+def command_mail_sync_status(args: argparse.Namespace) -> int:
+    state = StateStore(args.db)
+    # Status is local-only; constructing no provider client keeps this command
+    # useful when OAuth is unavailable or the mailbox is offline.
+    status = MailSyncService(state, None, args.company, "unknown", "").status(limit=args.limit)
+    print(json.dumps(status, indent=2, ensure_ascii=False, default=str))
     return 0
 
 
@@ -1046,6 +1073,42 @@ def parser() -> argparse.ArgumentParser:
     live.add_argument("--summary-only", action="store_true", help="Print aggregate counts instead of per-message proposals")
     live.add_argument("--preview-only", action="store_true", help="Omit full HTML bodies for memory-efficient historical backfill")
     live.set_defaults(func=command_graph_sync)
+
+    mail_sync = sub.add_parser(
+        "mail-sync",
+        help="Consume Outlook delta pages into Company OS; no mailbox mutation is performed",
+    )
+    mail_sync.add_argument("--mailbox", default="me")
+    mail_sync.add_argument("--workspace", default=".")
+    mail_sync.add_argument("--beads-parent", default="gvmail-p0x")
+    mail_sync.add_argument("--limit", type=int, default=100, help="Provider page size")
+    mail_sync.add_argument(
+        "--max-pages", type=int, default=100,
+        help="Maximum delta pages to drain in one run",
+    )
+    mail_sync.add_argument(
+        "--folders", nargs="+", default=["inbox", "sentitems"],
+        help="Graph mail folders to synchronize",
+    )
+    mail_sync.add_argument(
+        "--full", action="store_true",
+        help="Discard only the local cursor and bootstrap a new provider delta; retain local evidence",
+    )
+    mail_sync.add_argument(
+        "--create-tasks", action="store_true",
+        help="Create or update linked Beads tasks for actionable cases",
+    )
+    mail_sync.add_argument(
+        "--preview-only", action="store_true",
+        help="Omit full message bodies while building the local evidence index",
+    )
+    mail_sync.set_defaults(func=command_mail_sync)
+
+    mail_sync_status = sub.add_parser(
+        "mail-sync-status", help="Show local mail cursors and recent sync runs without contacting the provider",
+    )
+    mail_sync_status.add_argument("--limit", type=int, default=20)
+    mail_sync_status.set_defaults(func=command_mail_sync_status)
 
     daily = sub.add_parser("daily-summary")
     daily.set_defaults(func=lambda args: command_summary(args, weekly=False))

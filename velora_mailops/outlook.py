@@ -9,10 +9,18 @@ from copy import deepcopy
 from typing import Any, Dict, Iterable, List, Optional
 
 from .auth import ClientCredentialTokenProvider
-from .models import DraftProposal, EmailAddress, EmailMessage
+from .models import DraftProposal, EmailAddress, EmailMessage, MessageSyncPage
 
 
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
+
+
+class SyncCursorExpired(RuntimeError):
+    """The provider rejected an incremental-sync cursor.
+
+    Callers should discard the cursor and perform a bounded/full delta
+    bootstrap.  The local message and case evidence remains intact.
+    """
 
 
 def _graph_error_detail(value: str) -> str:
@@ -32,6 +40,17 @@ class OutlookClient(ABC):
     @abstractmethod
     def list_messages(self, limit: int = 100) -> List[EmailMessage]:
         raise NotImplementedError
+
+    def list_message_changes(
+        self, cursor: str = "", folder: str = "inbox", limit: int = 100,
+    ) -> MessageSyncPage:
+        """Return one incremental page for a provider folder.
+
+        Providers that do not expose a cursor-based API must explicitly
+        implement a safe fallback instead of silently pretending that a
+        repeated full listing is incremental.
+        """
+        raise NotImplementedError("This email provider does not support incremental sync")
 
     @abstractmethod
     def set_categories(self, message_id: str, categories: List[str]) -> None:
@@ -128,6 +147,9 @@ class GraphOutlookClient(OutlookClient):
                     return attempt()
                 except urllib.error.HTTPError as retry_exc:
                     exc = retry_exc
+            if exc.code == 410:
+                detail = _graph_error_detail(exc.read().decode("utf-8", errors="replace"))
+                raise SyncCursorExpired(detail) from exc
             detail = _graph_error_detail(exc.read().decode("utf-8", errors="replace"))
             raise RuntimeError("Graph {} request failed: {} {}".format(method, exc.code, detail)) from exc
 
@@ -160,14 +182,8 @@ class GraphOutlookClient(OutlookClient):
             raise RuntimeError("Graph attachment content request failed: {} {}".format(exc.code, detail)) from exc
 
     def list_messages(self, limit: int = 100) -> List[EmailMessage]:
-        fields = [
-            "id", "subject", "from", "toRecipients", "receivedDateTime", "bodyPreview",
-            "sentDateTime", "conversationId", "internetMessageId", "categories", "webLink", "isRead", "hasAttachments",
-        ]
-        if self.include_body:
-            fields.append("body")
-        select = ",".join(fields)
         page_size = min(max(limit, 1), 500)
+        select = self._message_select()
         items: List[Dict[str, Any]] = []
         for folder in self.folders:
             folder_items: List[Dict[str, Any]] = []
@@ -190,6 +206,71 @@ class GraphOutlookClient(OutlookClient):
                 next_path = str(next_link) if next_link and len(folder_items) < limit else ""
             items.extend(folder_items)
         return [EmailMessage.from_graph(item) for item in items]
+
+    def _message_select(self) -> str:
+        fields = [
+            "id", "subject", "from", "toRecipients", "receivedDateTime", "bodyPreview",
+            "sentDateTime", "conversationId", "internetMessageId", "categories", "webLink", "isRead", "hasAttachments",
+        ]
+        if self.include_body:
+            fields.append("body")
+        return ",".join(fields)
+
+    def list_message_changes(
+        self, cursor: str = "", folder: str = "inbox", limit: int = 100,
+    ) -> MessageSyncPage:
+        """Read one Graph delta page without mutating Outlook.
+
+        The cursor is an opaque ``@odata.nextLink``/``@odata.deltaLink``.
+        Keeping it opaque lets Microsoft change token encoding without a
+        database migration and makes retries idempotent.
+        """
+        page_size = min(max(limit, 1), 500)
+        if cursor:
+            next_path = cursor
+        else:
+            params = urllib.parse.urlencode({
+                "$top": page_size,
+                "$select": self._message_select(),
+            })
+            next_path = "/{}/mailFolders/{}/messages/delta?{}".format(
+                self.mailbox_resource, urllib.parse.quote(folder, safe=""), params,
+            )
+
+        values: List[EmailMessage] = []
+        removed: List[str] = []
+        while next_path:
+            data = self._request("GET", next_path)
+            raw_values = data.get("value", [])
+            if not isinstance(raw_values, list):
+                raise RuntimeError("Graph delta response did not contain a list")
+            for value in raw_values:
+                if not isinstance(value, dict):
+                    continue
+                message_id = str(value.get("id") or "")
+                if not message_id:
+                    continue
+                if value.get("@removed") is not None:
+                    removed.append(message_id)
+                    continue
+                annotated = dict(value)
+                annotated["_mailops_folder"] = folder.lower()
+                values.append(EmailMessage.from_graph(annotated))
+            next_link = str(data.get("@odata.nextLink") or "")
+            delta_link = str(data.get("@odata.deltaLink") or "")
+            if next_link:
+                # A single provider page is the unit committed by the sync
+                # service.  This preserves a retryable cursor and avoids
+                # dropping a page if processing fails after this response.
+                return MessageSyncPage(
+                    messages=values, removed_ids=removed, next_cursor=next_link,
+                    has_more=True, folder=folder,
+                )
+            return MessageSyncPage(
+                messages=values, removed_ids=removed, next_cursor=delta_link,
+                has_more=False, folder=folder,
+            )
+        return MessageSyncPage(folder=folder)
 
     def set_categories(self, message_id: str, categories: List[str]) -> None:
         self._request("PATCH", "/{}/messages/{}".format(self.mailbox_resource, urllib.parse.quote(message_id, safe="")), {"categories": categories})
@@ -284,6 +365,39 @@ class FixtureOutlookClient(OutlookClient):
     def list_messages(self, limit: int = 100) -> List[EmailMessage]:
         items = sorted(self.raw.values(), key=lambda value: value.get("receivedDateTime", ""), reverse=True)
         return [EmailMessage.from_graph(item) for item in items[:limit]]
+
+    def list_message_changes(
+        self, cursor: str = "", folder: str = "inbox", limit: int = 100,
+    ) -> MessageSyncPage:
+        values = [
+            value for value in self.raw.values()
+            if str(value.get("_mailops_folder") or "inbox").lower() == folder.lower()
+        ]
+        values.sort(key=lambda value: value.get("receivedDateTime", ""), reverse=True)
+        marker = "fixture:{}:".format(folder.lower())
+        offset = 0
+        if cursor:
+            if not cursor.startswith(marker):
+                raise RuntimeError("Fixture cursor does not belong to {}".format(folder))
+            position = cursor[len(marker):]
+            if position == "complete":
+                return MessageSyncPage(next_cursor=cursor, folder=folder)
+            try:
+                offset = int(position)
+            except ValueError as exc:
+                raise RuntimeError("Fixture cursor is invalid") from exc
+            if offset < 0:
+                raise RuntimeError("Fixture cursor is invalid")
+        page_size = max(limit, 1)
+        batch = values[offset:offset + page_size]
+        next_offset = offset + len(batch)
+        has_more = next_offset < len(values)
+        return MessageSyncPage(
+            messages=[EmailMessage.from_graph(value) for value in batch],
+            next_cursor=marker + (str(next_offset) if has_more else "complete"),
+            has_more=has_more,
+            folder=folder,
+        )
 
     def set_categories(self, message_id: str, categories: List[str]) -> None:
         if message_id in self.raw:

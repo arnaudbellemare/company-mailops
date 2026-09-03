@@ -17,6 +17,7 @@ from .database import StateStore, now_iso
 from .obligations import KINDS as OBLIGATION_KINDS, STATUSES as OBLIGATION_STATUSES, ObligationsLedger
 from .verification import CATEGORIES as VERIFICATION_CATEGORIES, VerificationPackService
 from .funding import CATEGORIES as FUNDING_CATEGORIES, JURISDICTIONS as FUNDING_JURISDICTIONS, REVIEW_STATUSES as FUNDING_REVIEW_STATUSES, FundingRadar
+from .mail_sync import MailSyncService
 from .sales import (
     ENTITY_TABLES,
     SalesActivityInput,
@@ -93,6 +94,9 @@ class SalesMCPServer:
         self.funding = FundingRadar(state, company_id)
         self.obligations = ObligationsLedger(state, company_id)
         self.verification = VerificationPackService(state, company_id)
+        # The config-aware portable server injects the provider-backed service
+        # after construction. The standalone sales MCP has no mailbox config.
+        self.mail_sync: Optional[MailSyncService] = None
 
     def handle(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(request, dict):
@@ -159,7 +163,7 @@ class SalesMCPServer:
         }
 
     def tools(self) -> List[Dict[str, Any]]:
-        return [
+        tools = [
             self._tool(
                 "sales_context_get", "Read one canonical sales record with provider and provenance evidence.",
                 {"entity_type": self._string_enum(sorted(ENTITY_TABLES)), "entity_id": self._string()},
@@ -397,10 +401,56 @@ class SalesMCPServer:
                 {"changes": {"type": "object", "additionalProperties": True}, "by": self._string()}, ["changes", "by"], read=False, idempotent=True,
             ),
         ]
+        if self.mail_sync is not None:
+            tools.extend([
+                self._tool(
+                    "mail_sync_status_get",
+                    "Read tenant-scoped email sync cursors as fingerprints and recent runs; provider tokens are never returned and no provider call is made.",
+                    {}, [], read=True,
+                ),
+                self._tool(
+                    "mail_sync_run",
+                    "Consume the configured provider's incremental mail pages into Company OS message, case, and evidence state. It never sends, moves, deletes, marks read, or changes provider categories.",
+                    {
+                        "folders": {"type": "array", "items": self._string()},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                        "max_pages": {"type": "integer", "minimum": 1, "maximum": 1000},
+                        "full": {"type": "boolean"},
+                    }, [], read=False, idempotent=True, open_world=True,
+                ),
+            ])
+        return tools
 
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(arguments, dict):
             raise MCPProtocolError(-32602, "Tool arguments must be an object")
+        if name == "mail_sync_status_get":
+            if self.mail_sync is None:
+                raise MCPProtocolError(-32601, "Unknown MailOps sales tool")
+            return json_content(self.mail_sync.status())
+        if name == "mail_sync_run":
+            if self.mail_sync is None:
+                raise MCPProtocolError(-32601, "Unknown MailOps sales tool")
+            if self.mail_sync.engine is None:
+                raise MCPProtocolError(-32004, "No email provider is configured for this tenant")
+            folders = arguments.get("folders")
+            if folders is None:
+                selected_folders = ("inbox", "sentitems")
+            elif (
+                not isinstance(folders, list) or not folders
+                or not all(isinstance(folder, str) and folder.strip() for folder in folders)
+            ):
+                raise MCPProtocolError(-32602, "folders must be a non-empty string array")
+            else:
+                selected_folders = tuple(folder.strip().lower() for folder in folders)
+            result = self.mail_sync.sync(
+                folders=selected_folders,
+                limit=int(arguments.get("limit") or 100),
+                max_pages=int(arguments.get("max_pages") or 100),
+                full=bool(arguments.get("full", False)),
+                options=None,
+            )
+            return json_content(result)
         if name == "sales_context_get":
             return json_content(self.context(
                 self._required(arguments, "entity_type"), self._required(arguments, "entity_id")
@@ -577,7 +627,7 @@ class SalesMCPServer:
         raise MCPProtocolError(-32601, "Unknown MailOps sales tool")
 
     def resources(self) -> List[Dict[str, Any]]:
-        return [
+        resources = [
             {"uri": "mailops://sales/schema", "name": "Canonical sales schema", "mimeType": "application/json"},
             {"uri": "mailops://sales/deals", "name": "Current sales deals", "mimeType": "application/json"},
             {"uri": "mailops://approvals/pending", "name": "Pending protected actions", "mimeType": "application/json"},
@@ -590,6 +640,11 @@ class SalesMCPServer:
             {"uri": "mailops://obligations/brief", "name": "Obligations at-risk brief", "mimeType": "application/json"},
             {"uri": "mailops://verification/packs", "name": "Generated monthly and AGA verification pack receipts", "mimeType": "application/json"},
         ]
+        if self.mail_sync is not None:
+            resources.append({
+                "uri": "mailops://mail/sync", "name": "Email synchronization state", "mimeType": "application/json",
+            })
+        return resources
 
     def resource_templates(self) -> List[Dict[str, Any]]:
         return [
@@ -608,7 +663,11 @@ class SalesMCPServer:
         ]
 
     def read_resource(self, uri: str) -> Dict[str, Any]:
-        if uri == "mailops://sales/schema":
+        if uri == "mailops://mail/sync":
+            if self.mail_sync is None:
+                raise MCPProtocolError(-32004, "Resource not found")
+            value = self.mail_sync.status()
+        elif uri == "mailops://sales/schema":
             value = {
                 "company_id": self.company_id,
                 "schema_versions": self.state.schema_versions(),

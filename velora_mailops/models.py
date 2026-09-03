@@ -165,6 +165,34 @@ class EmailMessage:
 
 
 @dataclass
+class MessageSyncPage:
+    """One provider synchronization page.
+
+    ``next_cursor`` is deliberately opaque to MailOps.  Outlook returns a
+    delta URL while Gmail returns a history id; the sync service stores and
+    replays either value without trying to interpret it.  Removed messages
+    are tombstones, not instructions to erase local evidence.
+    """
+
+    messages: List[EmailMessage] = field(default_factory=list)
+    removed_ids: List[str] = field(default_factory=list)
+    next_cursor: str = ""
+    has_more: bool = False
+    folder: str = ""
+    warnings: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "messages": len(self.messages),
+            "removed_ids": list(self.removed_ids),
+            "next_cursor_fingerprint": hashlib.sha256(self.next_cursor.encode("utf-8")).hexdigest()[:16] if self.next_cursor else "",
+            "has_more": self.has_more,
+            "folder": self.folder,
+            "warnings": list(self.warnings),
+        }
+
+
+@dataclass
 class Classification:
     topic: Topic
     workflow: Set[WorkflowState]

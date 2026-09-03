@@ -114,7 +114,9 @@ class RuleEngine:
             actionable = bool(rule.get("actionable", False))
             extracted = self.extract(message)
             invoice_state = INVOICE_STATES.get(rule.get("invoice_state", "none"), InvoiceState.NONE)
-            key = self.task_key(rule["id"], message, extracted) if actionable or invoice_state != InvoiceState.NONE else ""
+            key = self.task_key(
+                rule["id"], message, extracted, str(rule.get("dedupe_key") or "")
+            ) if actionable or invoice_state != InvoiceState.NONE else ""
             return Classification(
                 topic=topic,
                 workflow=states,
@@ -138,11 +140,16 @@ class RuleEngine:
             "unit": extract_unit(text),
         }
 
-    def task_key(self, rule_id: str, message: EmailMessage, extracted: Dict[str, str]) -> str:
+    def task_key(
+        self, rule_id: str, message: EmailMessage, extracted: Dict[str, str],
+        dedupe_key: str = "",
+    ) -> str:
         if extracted.get("invoice_number"):
             return "square:{}".format(extracted["invoice_number"])
         if extracted.get("deposit_id"):
             return "upperbee-deposit:{}".format(extracted["deposit_id"])
+        if dedupe_key:
+            return "rule:{}".format(fold(dedupe_key))
         if message.conversation_id:
             return "outlook-conversation:{}".format(message.conversation_id)
         unit = extracted.get("unit") or "unknown"

@@ -10,10 +10,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .agents import canonical_json
+from .beads import MemoryTaskStore
 from .database import StateStore, now_iso
+from .engine import MailOperationsEngine
 from .health import connector_health
+from .mail_sync import MailSyncService
 from .portable import AppPaths, ensure_tenant_database, load_config
-from .provider_factory import calendar_client, phone_client
+from .provider_factory import calendar_client, email_client, phone_client
+from .rules import RuleEngine
 from .sales import stable_id
 from .sales_mcp import MCPProtocolError, SalesMCPServer, json_content
 
@@ -29,6 +33,18 @@ class PortableMCPServer(SalesMCPServer):
         super().__init__(
             state, self.config.company_id,
             str(self.paths.crm_manifest), None, str(self.paths.recordings),
+        )
+        client = email_client(self.config, self.paths, folders=("inbox", "sentitems"))
+        mail_engine = None
+        if client is not None:
+            rules_path = Path(__file__).resolve().parent / "defaults" / "inbox-rules.json"
+            mail_engine = MailOperationsEngine(
+                client, MemoryTaskStore(), state, RuleEngine(str(rules_path)),
+                company_id=self.config.company_id,
+            )
+        self.mail_sync = MailSyncService(
+            state, mail_engine, self.config.company_id,
+            self.config.email_provider, self.config.mailbox,
         )
 
     def tools(self) -> List[Dict[str, Any]]:

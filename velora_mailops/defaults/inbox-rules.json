@@ -48,6 +48,7 @@
       "subject_regex": "^[0-9]+ actions required$",
       "topic": "Reports",
       "workflow": ["Action Needed"],
+      "dedupe_key": "upperbee-actions-required",
       "actionable": true
     },
     {

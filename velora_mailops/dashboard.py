@@ -43,6 +43,12 @@ class ExecutiveDashboard:
             ORDER BY received_at DESC LIMIT 50""",
             (active_cutoff,),
         )
+        unread = self.state.rows(
+            """SELECT id,subject,sender,topic,confidence,received_at,task_key
+            FROM messages WHERE source_folder='inbox' AND is_read=0 AND received_at>=?
+            ORDER BY received_at DESC LIMIT 50""",
+            (active_cutoff,),
+        )
         stale_tasks = self.state.rows(
             """SELECT bead_id,dedupe_key,status,due_at,updated_at FROM task_links
             WHERE status!='closed' AND updated_at<? ORDER BY updated_at""",
@@ -78,6 +84,10 @@ class ExecutiveDashboard:
             """SELECT COUNT(*) AS count FROM messages WHERE source_folder='inbox'
             AND confidence<0.70 AND received_at>=?""", (active_cutoff,)
         )[0]["count"]
+        unread_count = self.state.rows(
+            """SELECT COUNT(*) AS count FROM messages WHERE source_folder='inbox'
+            AND is_read=0 AND received_at>=?""", (active_cutoff,)
+        )[0]["count"]
         draft_count = self.state.rows(
             """SELECT COUNT(*) AS count FROM recommendations r
             LEFT JOIN feedback f ON f.message_id=r.message_id AND f.feedback_type='draft'
@@ -110,11 +120,13 @@ class ExecutiveDashboard:
             "recommendations_awaiting_feedback": draft_queue,
             "stale_tasks": stale_tasks,
             "low_confidence_messages": review,
+            "unread_messages": unread,
             "client_followups": client_followups,
             "counts": {
                 "requires_action": int(action_count), "overdue": int(overdue_count), "waiting": int(waiting_count),
                 "invoice_attention": len(invoices), "draft_review": int(draft_count),
                 "stale_tasks": len(stale_tasks), "low_confidence": int(review_count),
+                "unread": int(unread_count),
                 "historical_unresolved_backlog": int(historical_unresolved),
                 "client_followups": int(client_followup_count),
                 "client_followups_overdue": int(client_followup_overdue),
@@ -134,6 +146,7 @@ class ExecutiveDashboard:
             "- Recommendations awaiting feedback: {}".format(counts["draft_review"]),
             "- Stale tasks: {}".format(counts["stale_tasks"]),
             "- Low-confidence messages: {}".format(counts["low_confidence"]),
+            "- Unread inbox messages (signal only): {}".format(counts["unread"]),
             "- Historical unresolved backlog (older than 30 days): {}".format(counts["historical_unresolved_backlog"]),
             "- Client follow-ups: {} ({} overdue)".format(counts["client_followups"], counts["client_followups_overdue"]),
             "",

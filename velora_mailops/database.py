@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS messages (
     web_link TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     source_folder TEXT NOT NULL DEFAULT 'inbox',
+    is_read INTEGER NOT NULL DEFAULT 0,
     body_preview TEXT NOT NULL DEFAULT '',
     language TEXT NOT NULL DEFAULT 'en',
     recipients_json TEXT NOT NULL DEFAULT '[]'
@@ -1588,6 +1589,43 @@ CREATE INDEX IF NOT EXISTS verification_packs_period
 """
 
 
+MAIL_SYNC_SCHEMA_MIGRATION_12 = """
+CREATE TABLE IF NOT EXISTS mail_sync_runs (
+    run_id TEXT PRIMARY KEY,
+    company_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    mailbox TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    cursor_before TEXT NOT NULL DEFAULT '',
+    cursor_after TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('running','succeeded','partial','failed')),
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    fetched_count INTEGER NOT NULL DEFAULT 0,
+    processed_count INTEGER NOT NULL DEFAULT 0,
+    removed_count INTEGER NOT NULL DEFAULT 0,
+    pages INTEGER NOT NULL DEFAULT 0,
+    reset_count INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS mail_sync_runs_lookup
+    ON mail_sync_runs(company_id,provider,mailbox,folder,started_at);
+
+CREATE TABLE IF NOT EXISTS mail_message_tombstones (
+    company_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    mailbox TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    provider_message_id TEXT NOT NULL,
+    sync_run_id TEXT NOT NULL,
+    removed_at TEXT NOT NULL,
+    PRIMARY KEY(company_id,provider,mailbox,folder,provider_message_id)
+);
+CREATE INDEX IF NOT EXISTS mail_message_tombstones_run
+    ON mail_message_tombstones(company_id,sync_run_id);
+"""
+
+
 SCHEMA_MIGRATIONS = (
     (1, "canonical-sales-model", SALES_SCHEMA_MIGRATION_1),
     (2, "conversational-mcp-executions", MCP_SCHEMA_MIGRATION_2),
@@ -1600,6 +1638,7 @@ SCHEMA_MIGRATIONS = (
     (9, "funding-opportunity-radar", FUNDING_SCHEMA_MIGRATION_9),
     (10, "obligations-ledger", OBLIGATIONS_SCHEMA_MIGRATION_10),
     (11, "monthly-verification-packs", VERIFICATION_PACK_SCHEMA_MIGRATION_11),
+    (12, "cursor-based-mail-sync", MAIL_SYNC_SCHEMA_MIGRATION_12),
 )
 
 
@@ -1719,6 +1758,8 @@ class StateStore:
                 connection.execute("ALTER TABLE messages ADD COLUMN categories_json TEXT NOT NULL DEFAULT '[]'")
             if "source_folder" not in columns:
                 connection.execute("ALTER TABLE messages ADD COLUMN source_folder TEXT NOT NULL DEFAULT 'inbox'")
+            if "is_read" not in columns:
+                connection.execute("ALTER TABLE messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0")
             if "body_preview" not in columns:
                 connection.execute("ALTER TABLE messages ADD COLUMN body_preview TEXT NOT NULL DEFAULT ''")
             if "language" not in columns:
@@ -1762,6 +1803,7 @@ class StateStore:
                         web_link TEXT NOT NULL,
                         last_seen_at TEXT NOT NULL,
                         source_folder TEXT NOT NULL DEFAULT 'inbox',
+                        is_read INTEGER NOT NULL DEFAULT 0,
                         body_preview TEXT NOT NULL DEFAULT '',
                         language TEXT NOT NULL DEFAULT 'en',
                         recipients_json TEXT NOT NULL DEFAULT '[]',
@@ -1771,7 +1813,7 @@ class StateStore:
                     INSERT INTO messages_v2 SELECT
                         id,stable_identity,conversation_id,received_at,sender,subject,
                         body_hash,topic,workflow_json,categories_json,confidence,rule_id,
-                        task_key,web_link,last_seen_at,source_folder,body_preview,language,
+                        task_key,web_link,last_seen_at,source_folder,is_read,body_preview,language,
                         recipients_json,has_attachments,sender_name
                     FROM messages;
                     DROP TABLE messages;
@@ -1871,6 +1913,15 @@ class StateStore:
                     connection.execute(
                         "ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''"
                     )
+            elif version == 12:
+                message_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(messages)").fetchall()
+                }
+                if "is_read" not in message_columns:
+                    connection.execute(
+                        "ALTER TABLE messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0"
+                    )
+                connection.executescript(sql)
             else:
                 connection.executescript(sql)
             connection.execute(
@@ -1882,6 +1933,93 @@ class StateStore:
     def schema_versions(self) -> List[Dict[str, Any]]:
         return self.rows(
             "SELECT version,name,checksum,applied_at FROM schema_migrations ORDER BY version"
+        )
+
+    def get_sync_cursor(self, key: str) -> str:
+        """Read an opaque provider cursor without interpreting it."""
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT value FROM sync_state WHERE key=?", (key,)
+            ).fetchone()
+            return str(row["value"]) if row else ""
+
+    def set_sync_cursor(self, key: str, value: str) -> None:
+        """Checkpoint a provider cursor after its page has been processed."""
+        with self.connect(immediate=True) as connection:
+            connection.execute(
+                """INSERT INTO sync_state(key,value,updated_at) VALUES(?,?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
+                (key, value or "", now_iso()),
+            )
+
+    def clear_sync_cursor(self, key: str) -> None:
+        with self.connect(immediate=True) as connection:
+            connection.execute("DELETE FROM sync_state WHERE key=?", (key,))
+
+    def start_mail_sync_run(
+        self, run_id: str, company_id: str, provider: str, mailbox: str,
+        folder: str, cursor_before: str,
+    ) -> None:
+        with self.connect(immediate=True) as connection:
+            connection.execute(
+                """INSERT INTO mail_sync_runs(
+                run_id,company_id,provider,mailbox,folder,cursor_before,status,started_at)
+                VALUES(?,?,?,?,?,?,'running',?)""",
+                (run_id, company_id, provider, mailbox, folder, cursor_before, now_iso()),
+            )
+
+    def checkpoint_mail_sync_run(
+        self, run_id: str, cursor_after: str, fetched_count: int,
+        processed_count: int, removed_count: int, pages: int, reset_count: int = 0,
+    ) -> None:
+        with self.connect(immediate=True) as connection:
+            connection.execute(
+                """UPDATE mail_sync_runs SET cursor_after=?,fetched_count=?,
+                processed_count=?,removed_count=?,pages=?,reset_count=? WHERE run_id=?""",
+                (cursor_after, fetched_count, processed_count, removed_count, pages, reset_count, run_id),
+            )
+
+    def finish_mail_sync_run(
+        self, run_id: str, status: str, cursor_after: str, fetched_count: int,
+        processed_count: int, removed_count: int, pages: int, reset_count: int = 0,
+        error: str = "",
+    ) -> None:
+        if status not in {"succeeded", "partial", "failed"}:
+            raise ValueError("Unsupported mail sync run status")
+        with self.connect(immediate=True) as connection:
+            connection.execute(
+                """UPDATE mail_sync_runs SET status=?,cursor_after=?,fetched_count=?,
+                processed_count=?,removed_count=?,pages=?,reset_count=?,error=?,completed_at=?
+                WHERE run_id=?""",
+                (status, cursor_after, fetched_count, processed_count, removed_count,
+                 pages, reset_count, error[:2000], now_iso(), run_id),
+            )
+
+    def record_mail_tombstones(
+        self, company_id: str, provider: str, mailbox: str, folder: str,
+        message_ids: Iterable[str], run_id: str,
+    ) -> None:
+        values = [
+            (company_id, provider, mailbox, folder, str(message_id), run_id, now_iso())
+            for message_id in message_ids if str(message_id)
+        ]
+        if not values:
+            return
+        with self.connect(immediate=True) as connection:
+            connection.executemany(
+                """INSERT INTO mail_message_tombstones(
+                company_id,provider,mailbox,folder,provider_message_id,sync_run_id,removed_at)
+                VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(company_id,provider,mailbox,folder,provider_message_id)
+                DO UPDATE SET sync_run_id=excluded.sync_run_id,removed_at=excluded.removed_at""",
+                values,
+            )
+
+    def mail_sync_status(self, company_id: str) -> List[Dict[str, Any]]:
+        prefix = "mail-sync:{}%".format(company_id)
+        return self.rows(
+            "SELECT key,value,updated_at FROM sync_state WHERE key LIKE ? ORDER BY key",
+            (prefix,),
         )
 
     def record_audit(
@@ -1945,15 +2083,16 @@ class StateStore:
                 message.sender.address, message.subject, message.body_hash, topic,
                 json.dumps(sorted(x.value for x in classification.workflow)), json.dumps(message.categories), classification.confidence,
                 rule_id, classification.task_key, message.web_link, now_iso(), message.source_folder,
+                int(message.is_read),
                 redact(message.body_preview[:2000]), classification.language.value,
                 json.dumps(sorted({recipient.address for recipient in message.recipients if recipient.address})),
                 int(message.has_attachments),
                 redact(str(message.sender.name or "")[:120]),
             )
             connection.execute(
-                """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,task_key,web_link,last_seen_at,source_folder,body_preview,language,recipients_json,has_attachments,sender_name)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET body_hash=excluded.body_hash,topic=excluded.topic,workflow_json=excluded.workflow_json,categories_json=excluded.categories_json,confidence=excluded.confidence,rule_id=excluded.rule_id,task_key=excluded.task_key,web_link=excluded.web_link,last_seen_at=excluded.last_seen_at,source_folder=excluded.source_folder,body_preview=excluded.body_preview,language=excluded.language,recipients_json=excluded.recipients_json,has_attachments=excluded.has_attachments,sender_name=CASE WHEN excluded.sender_name<>'' THEN excluded.sender_name ELSE messages.sender_name END""",
+                """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,task_key,web_link,last_seen_at,source_folder,is_read,body_preview,language,recipients_json,has_attachments,sender_name)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET body_hash=excluded.body_hash,topic=excluded.topic,workflow_json=excluded.workflow_json,categories_json=excluded.categories_json,confidence=excluded.confidence,rule_id=excluded.rule_id,task_key=excluded.task_key,web_link=excluded.web_link,last_seen_at=excluded.last_seen_at,source_folder=excluded.source_folder,is_read=excluded.is_read,body_preview=excluded.body_preview,language=excluded.language,recipients_json=excluded.recipients_json,has_attachments=excluded.has_attachments,sender_name=CASE WHEN excluded.sender_name<>'' THEN excluded.sender_name ELSE messages.sender_name END""",
                 payload,
             )
         self.record_audit(

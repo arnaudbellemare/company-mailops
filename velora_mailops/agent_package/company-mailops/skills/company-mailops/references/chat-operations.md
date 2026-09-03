@@ -8,6 +8,30 @@ CLI with an explicit database and company.
 ## Read operations
 
 ```bash
+python3 -m velora_mailops --db "$DB" --company "$COMPANY" mail-sync-status
+```
+
+The normal mail path is cursor-based and provider-driven. It consumes only
+new/changed messages, updates the Company OS case/evidence store, and retains
+provider removals as local tombstones. It does not change Outlook categories,
+folders, read state, drafts, or sent mail.
+
+```bash
+python3 -m velora_mailops --db "$DB" --company "$COMPANY" mail-sync --mailbox "$MAILBOX"
+```
+
+`mail-sync` returns a stable JSON envelope with the company, provider, folder
+counts, cursor fingerprints, warnings, and sync status. The opaque provider
+cursor is stored locally and is never printed. Use `--full` only to restart a
+provider delta bootstrap; it does not delete local evidence. The older
+`graph-sync` command remains available for bounded listing and migration work.
+
+The portable `company-mailops-sales` MCP exposes the same boundary through
+`mail_sync_run`, `mail_sync_status_get`, and the `mailops://mail/sync` resource.
+Those calls use the tenant's configured provider and mailbox; callers do not
+provide credentials, provider cursors, or a second mailbox listing.
+
+```bash
 python3 -m velora_mailops --db "$DB" --company "$COMPANY" executive-dashboard --json
 python3 -m velora_mailops --db "$DB" --company "$COMPANY" board-json --workspace "$WORKSPACE" --summary
 python3 -m velora_mailops --db "$DB" --company "$COMPANY" cases --limit 100

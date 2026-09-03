@@ -183,10 +183,21 @@ class MailOperationsEngine:
             proposals=proposals,
         )
 
-    def run(self, limit: int = 100, options: EngineOptions = None) -> List[ProcessResult]:
-        messages = sorted(self.outlook.list_messages(limit), key=lambda message: message.received_at)
-        results = [self.process_message(message, options) for message in messages]
-        self.last_attachment_sync = AttachmentSyncService(self.state, self.outlook).sync_messages(messages)
+    def run(
+        self, limit: int = 100, options: EngineOptions = None,
+        messages: Optional[List[EmailMessage]] = None,
+    ) -> List[ProcessResult]:
+        """Process an explicit batch or perform the legacy bounded listing.
+
+        Incremental providers hand the engine an already-fetched delta page.
+        Keeping that boundary explicit prevents the engine from issuing a
+        second broad mailbox read and lets the sync service checkpoint only
+        after the page has been processed successfully.
+        """
+        selected = list(messages) if messages is not None else self.outlook.list_messages(limit)
+        selected = sorted(selected, key=lambda message: message.received_at)
+        results = [self.process_message(message, options) for message in selected]
+        self.last_attachment_sync = AttachmentSyncService(self.state, self.outlook).sync_messages(selected)
         return results
 
     def synchronize_sent_reply(self, message: EmailMessage, bead_id: str = "") -> List[str]:

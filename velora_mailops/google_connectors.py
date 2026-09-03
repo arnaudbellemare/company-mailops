@@ -9,11 +9,11 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from email.utils import getaddresses, parsedate_to_datetime
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from .models import DraftProposal, EmailAddress, EmailMessage
+from .models import DraftProposal, EmailAddress, EmailMessage, MessageSyncPage
 from .oauth import OAuthTokenManager
-from .outlook import OutlookClient
+from .outlook import OutlookClient, SyncCursorExpired
 
 
 GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
@@ -89,6 +89,121 @@ class GmailClient(OutlookClient):
                 raw = self.api.request("GET", "{}/messages/{}?format=full".format(GMAIL_BASE, message_id))
                 messages.append(self._message(raw, folder.lower()))
         return sorted(messages, key=lambda item: item.received_at, reverse=True)
+
+    def _list_folder_page(
+        self, folder: str, limit: int, page_token: str = "",
+    ) -> Tuple[List[EmailMessage], str]:
+        label = "SENT" if folder.lower() in {"sent", "sentitems"} else "INBOX"
+        params = [("maxResults", str(min(max(limit, 1), 500))), ("labelIds", label)]
+        if page_token:
+            params.append(("pageToken", page_token))
+        listing = self.api.request(
+            "GET", "{}/messages?{}".format(GMAIL_BASE, urllib.parse.urlencode(params))
+        )
+        messages = []
+        for item in listing.get("messages") or []:
+            message_id = urllib.parse.quote(str(item.get("id") or ""), safe="")
+            raw = self.api.request("GET", "{}/messages/{}?format=full".format(GMAIL_BASE, message_id))
+            messages.append(self._message(raw, folder.lower()))
+        return messages, str(listing.get("nextPageToken") or "")
+
+    def _profile_history_id(self) -> str:
+        profile = self.api.request("GET", "{}/profile".format(GMAIL_BASE))
+        return str(profile.get("historyId") or "")
+
+    @staticmethod
+    def _sync_cursor(value: str) -> Dict[str, str]:
+        if not value or not value.startswith("{"):
+            return {"mode": "history", "history_id": value, "page_token": ""}
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return {"mode": "history", "history_id": value, "page_token": ""}
+        return {
+            "mode": str(parsed.get("mode") or "history"),
+            "history_id": str(parsed.get("history_id") or ""),
+            "page_token": str(parsed.get("page_token") or ""),
+        }
+
+    def list_message_changes(
+        self, cursor: str = "", folder: str = "inbox", limit: int = 100,
+    ) -> MessageSyncPage:
+        """Use Gmail history IDs, with a paged initial folder bootstrap."""
+        state = self._sync_cursor(cursor)
+        if not cursor:
+            state = {"mode": "bootstrap", "history_id": self._profile_history_id(), "page_token": ""}
+        if not state["history_id"]:
+            raise RuntimeError("Gmail did not return a history id")
+
+        if state["mode"] == "bootstrap":
+            messages, next_page = self._list_folder_page(folder, limit, state["page_token"])
+            if next_page:
+                next_cursor = json.dumps({
+                    "mode": "bootstrap", "history_id": state["history_id"],
+                    "page_token": next_page,
+                }, separators=(",", ":"))
+                return MessageSyncPage(
+                    messages=messages, next_cursor=next_cursor, has_more=True, folder=folder,
+                )
+            return MessageSyncPage(
+                messages=messages, next_cursor=state["history_id"], folder=folder,
+            )
+
+        params = [
+            ("startHistoryId", state["history_id"]),
+            ("maxResults", str(min(max(limit, 1), 500))),
+        ]
+        for history_type in ("messageAdded", "messageDeleted", "labelAdded", "labelRemoved"):
+            params.append(("historyTypes", history_type))
+        if state["page_token"]:
+            params.append(("pageToken", state["page_token"]))
+        try:
+            payload = self.api.request(
+                "GET", "{}/history?{}".format(GMAIL_BASE, urllib.parse.urlencode(params))
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise SyncCursorExpired("Gmail history cursor expired") from exc
+            raise
+
+        affected = set()
+        removed = set()
+        for entry in payload.get("history") or []:
+            for key in ("messagesAdded", "labelsAdded", "labelsRemoved"):
+                for item in entry.get(key) or []:
+                    message = item.get("message") or {}
+                    if message.get("id"):
+                        affected.add(str(message["id"]))
+            for item in entry.get("messagesDeleted") or []:
+                message = item.get("message") or {}
+                if message.get("id"):
+                    removed.add(str(message["id"]))
+        affected -= removed
+
+        messages: List[EmailMessage] = []
+        label = "SENT" if folder.lower() in {"sent", "sentitems"} else "INBOX"
+        for message_id in sorted(affected):
+            encoded = urllib.parse.quote(message_id, safe="")
+            raw = self.api.request("GET", "{}/messages/{}?format=full".format(GMAIL_BASE, encoded))
+            if label in set(raw.get("labelIds") or []):
+                messages.append(self._message(raw, folder.lower()))
+            else:
+                removed.add(message_id)
+
+        next_page = str(payload.get("nextPageToken") or "")
+        history_id = str(payload.get("historyId") or state["history_id"])
+        if next_page:
+            next_cursor = json.dumps({
+                "mode": "history", "history_id": state["history_id"],
+                "page_token": next_page,
+            }, separators=(",", ":"))
+            return MessageSyncPage(
+                messages=messages, removed_ids=sorted(removed), next_cursor=next_cursor,
+                has_more=True, folder=folder,
+            )
+        return MessageSyncPage(
+            messages=messages, removed_ids=sorted(removed), next_cursor=history_id, folder=folder,
+        )
 
     def _message(self, value: Dict[str, Any], folder: str) -> EmailMessage:
         payload = value.get("payload") or {}
