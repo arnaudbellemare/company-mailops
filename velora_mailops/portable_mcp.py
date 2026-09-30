@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .agents import canonical_json
+from .agents import canonical_json, require_live_approval
 from .beads import MemoryTaskStore
 from .database import StateStore, now_iso
 from .engine import MailOperationsEngine
@@ -102,6 +102,7 @@ class PortableMCPServer(SalesMCPServer):
         prior = self.state.rows("SELECT * FROM mcp_operation_executions WHERE company_id=? AND operation_id=?", (self.company_id, operation_id))
         if prior:
             return {"status": "executed", "replayed": True, "result": json.loads(prior[0]["result_json"])}
+        require_live_approval(request)
         operation = str(exact["operation"])
         value = exact["input"]
         if operation == "calendar.event.create":

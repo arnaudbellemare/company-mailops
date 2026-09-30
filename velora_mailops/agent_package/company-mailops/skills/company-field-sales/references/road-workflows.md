@@ -64,7 +64,7 @@ the connectors' jobs, and these tools are the record-keeping half.
   health, filed documents, cases, visit history.
 
 Writes ride the standard exact-approval loop (`sales_write_propose` →
-`sales_approval_decide` → `sales_approved_execute`) with three operations:
+the person's `approval-decide` at their terminal → `sales_approved_execute`) with three operations:
 
 - `deal.next_action` — `{deal_id, action, due_at?, by}`. Schedule the one next
   action a deal carries.

@@ -118,7 +118,6 @@ and `company-field-sales` skills. The MCP adds:
 - `connector_health_get`;
 - `calendar_events_list`;
 - `connector_action_propose`;
-- `sales_approval_decide`;
 - `connector_approved_execute`.
 
 Calendar creation, Twilio calls, and SMS follow exact propose → approve → execute.

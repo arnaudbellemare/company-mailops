@@ -128,23 +128,19 @@ class SalesMCPContractTests(unittest.TestCase):
         self.assertFalse(proposal["executed"])
         self.assertEqual(self.state.rows("SELECT COUNT(*) AS total FROM sales_people")[0]["total"], 0)
 
-        changed = self.request("tools/call", {"name": "sales_approval_decide", "arguments": {
-            "approval_id": proposal["approval_id"], "approve": True,
-            "decided_by": "operator", "arguments": {
+        with self.assertRaises(ValueError):
+            self.server.supervisor.decide(proposal["approval_id"], True, "operator", {
                 **proposal["arguments"],
                 "input": {**proposal["arguments"]["input"], "display_name": "Changed"},
-            },
-        }})
-        self.assertIn("error", changed)
+            })
         self.assertEqual(self.state.rows(
             "SELECT status FROM approval_requests WHERE approval_id=?", (proposal["approval_id"],)
         )[0]["status"], "pending")
 
-        decision = self.call("sales_approval_decide", {
-            "approval_id": proposal["approval_id"], "approve": True,
-            "decided_by": "operator", "arguments": proposal["arguments"],
-        })
-        self.assertEqual(decision["status"], "approved")
+        decision = self.server.supervisor.decide(
+            proposal["approval_id"], True, "operator", proposal["arguments"],
+        )
+        self.assertEqual(decision.status, "approved")
         first = self.call("sales_approved_execute", {"approval_id": proposal["approval_id"]})
         second = self.call("sales_approved_execute", {"approval_id": proposal["approval_id"]})
         self.assertFalse(first["replayed"])
@@ -261,10 +257,9 @@ class RoadLoopMCPTests(SalesMCPContractTests):
         return person, deal
 
     def approve_and_execute(self, proposal):
-        self.call("sales_approval_decide", {
-            "approval_id": proposal["approval_id"], "approve": True,
-            "decided_by": "Arnaud Bellemare", "arguments": proposal["arguments"],
-        })
+        self.server.supervisor.decide(
+            proposal["approval_id"], True, "Arnaud Bellemare", proposal["arguments"],
+        )
         return self.call("sales_approved_execute", {"approval_id": proposal["approval_id"]})
 
     def test_new_tools_are_listed_with_the_right_annotations(self):

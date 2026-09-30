@@ -63,6 +63,34 @@ ALWAYS_APPROVAL_ACTIONS = {
 }
 
 
+#: How long an approval request stays decidable and, once approved, executable.
+#: Past this point the proposal must be made again against current evidence.
+APPROVAL_TTL_SECONDS = 24 * 3600
+
+
+def approval_expired(request: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    """True when the approval has no deadline or its deadline has passed.
+
+    A missing deadline counts as expired so a row written without one fails closed.
+    """
+    value = str(request.get("expires_at") or "")
+    if not value:
+        return True
+    deadline = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if not deadline.tzinfo:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    return (now or datetime.now(timezone.utc)) >= deadline
+
+
+def require_live_approval(request: Dict[str, Any]) -> None:
+    if approval_expired(request):
+        raise ValueError(
+            "Approval {} expired at {}; propose the action again".format(
+                request.get("approval_id", ""), request.get("expires_at") or "(no deadline)",
+            )
+        )
+
+
 def canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
 
@@ -297,7 +325,10 @@ class AgentSupervisor:
     def request_approval(
         self, role_id: str, action: str, arguments: Dict[str, Any], evidence: Iterable[Dict[str, Any]],
         reason: str, risk_level: str = "high", run_id: Optional[str] = None,
+        ttl_seconds: int = APPROVAL_TTL_SECONDS,
     ) -> str:
+        if ttl_seconds <= 0:
+            raise ValueError("Approval lifetime must be positive")
         role = self.state.rows(
             "SELECT * FROM agent_roles WHERE company_id=? AND role_id=? AND enabled=1",
             (self.company_id, role_id),
@@ -310,15 +341,18 @@ class AgentSupervisor:
             raise ValueError("Action is outside this role's contract")
         approval_id = "approval-{}".format(uuid.uuid4().hex)
         arguments_text = canonical_json(arguments)
+        requested_at = datetime.now(timezone.utc)
+        expires_at = (requested_at + timedelta(seconds=ttl_seconds)).isoformat()
         with self.state.connect() as connection:
             connection.execute(
                 """INSERT INTO approval_requests(
                 approval_id,company_id,role_id,run_id,action,risk_level,revision,arguments_json,
-                arguments_hash,evidence_json,reason,status,requested_at)
-                VALUES(?,?,?,?,?,?,1,?,?,?,?, 'pending',?)""",
+                arguments_hash,evidence_json,reason,status,requested_at,expires_at)
+                VALUES(?,?,?,?,?,?,1,?,?,?,?, 'pending',?,?)""",
                 (
                     approval_id, self.company_id, role_id, run_id, action, risk_level,
-                    arguments_text, argument_hash(arguments), canonical_json(list(evidence)), reason, now_iso(),
+                    arguments_text, argument_hash(arguments), canonical_json(list(evidence)), reason,
+                    requested_at.isoformat(), expires_at,
                 ),
             )
         self.state.record_audit("agent.approval.request", "approval", approval_id, {}, {
@@ -327,7 +361,18 @@ class AgentSupervisor:
         }, actor=role_id, company_id=self.company_id)
         return approval_id
 
-    def decide(self, approval_id: str, approve: bool, decided_by: str, arguments: Dict[str, Any]) -> ApprovalDecision:
+    def decide(
+        self, approval_id: str, approve: bool, decided_by: str, arguments: Dict[str, Any],
+        channel: str = "",
+    ) -> ApprovalDecision:
+        """Record a person's decision on a pending request.
+
+        No agent-facing MCP tool calls this; the human route is the interactive
+        ``approval-decide`` CLI command. ``channel`` names that route in the audit row.
+        """
+        decided_by = str(decided_by or "").strip()
+        if not decided_by:
+            raise ValueError("A named human decider is required")
         rows = self.state.rows(
             "SELECT * FROM approval_requests WHERE approval_id=? AND company_id=?",
             (approval_id, self.company_id),
@@ -337,16 +382,36 @@ class AgentSupervisor:
         request = rows[0]
         if request["status"] != "pending":
             raise ValueError("Approval request is no longer pending")
+        agent_roles = {
+            row["role_id"] for row in self.state.rows(
+                "SELECT role_id FROM agent_roles WHERE company_id=?", (self.company_id,)
+            )
+        }
+        if decided_by == request["role_id"] or decided_by in agent_roles:
+            raise ValueError("An agent role cannot decide an approval request")
+        if approval_expired(request):
+            with self.state.connect() as connection:
+                connection.execute(
+                    "UPDATE approval_requests SET status='expired' WHERE approval_id=? AND status='pending'",
+                    (approval_id,),
+                )
+            self.state.record_audit("agent.approval.expire", "approval", approval_id, {"status": "pending"}, {
+                "status": "expired", "expires_at": request["expires_at"],
+            }, actor=decided_by, company_id=self.company_id)
+            require_live_approval(request)
         if argument_hash(arguments) != request["arguments_hash"]:
             raise ValueError("Arguments changed; create a new approval revision")
         status = "approved" if approve else "rejected"
         with self.state.connect() as connection:
-            connection.execute(
-                "UPDATE approval_requests SET status=?,decided_at=?,decided_by=? WHERE approval_id=?",
+            updated = connection.execute(
+                """UPDATE approval_requests SET status=?,decided_at=?,decided_by=?
+                WHERE approval_id=? AND status='pending'""",
                 (status, now_iso(), decided_by, approval_id),
-            )
+            ).rowcount
+        if not updated:
+            raise ValueError("Approval request is no longer pending")
         self.state.record_audit("agent.approval.decide", "approval", approval_id, {"status": "pending"}, {
-            "status": status, "arguments_hash": request["arguments_hash"],
+            "status": status, "arguments_hash": request["arguments_hash"], "channel": channel,
         }, actor=decided_by, company_id=self.company_id)
         return ApprovalDecision(approval_id, status, request["action"], json.loads(request["arguments_json"]))
 

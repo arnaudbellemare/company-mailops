@@ -296,10 +296,7 @@ class PortableMCPAndHealthTest(unittest.TestCase):
         })
         with self.assertRaisesRegex(Exception, "approved connector.action"):
             server.execute_connector_action(proposal["approval_id"])
-        server.decide({
-            "approval_id": proposal["approval_id"], "approve": True,
-            "decided_by": "Operator", "arguments": proposal["arguments"],
-        })
+        server.supervisor.decide(proposal["approval_id"], True, "Operator", proposal["arguments"])
         fake_phone = mock.Mock()
         fake_phone.send_sms.return_value = {"sid": "SM123", "status": "queued"}
         with mock.patch("velora_mailops.portable_mcp.phone_client", return_value=fake_phone):

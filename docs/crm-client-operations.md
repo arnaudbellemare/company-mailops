@@ -63,8 +63,23 @@ printf '%s' '{"query":"Client name"}' |
 
 Unknown or mutating tools are protected by default. The first call returns a
 revision-bound approval request and performs no CRM write. Approve the exact
-integration, tool name, and arguments through `approval-decide`, then repeat the
-same call with the approval ID. Changed fields require a new approval.
+integration, tool name, and arguments through `approval-decide` at your own
+terminal, then repeat the same call with the approval ID. Changed fields require
+a new approval, and an approval expires 24 hours after it was requested.
+
+An approved write runs at most once. When the CRM answers with an error, the
+approval is closed as `failed`; propose again to retry. When the call times out
+or the connection drops, nobody knows whether the CRM applied it, so the approval
+is held as `reconcile_required` and is never retried. Check the CRM, then record
+what you found:
+
+```bash
+python3 -m velora_mailops --db var/mailops.db crm-reconcile \
+  --approval-id approval-... --applied --by "Your name" \
+  --note "Deal 42 shows the new stage"
+```
+
+Use `--not-applied` when the change is absent; then propose it again.
 
 ## Client journey
 

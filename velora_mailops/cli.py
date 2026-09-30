@@ -381,8 +381,33 @@ def command_approval_request(args: argparse.Namespace) -> int:
 
 
 def command_approval_decide(args: argparse.Namespace) -> int:
-    decision = AgentSupervisor(StateStore(args.db), args.company).decide(
-        args.id, args.approve, args.by, json.loads(args.arguments),
+    # This is the only route that records a decision. It asks a person at a terminal
+    # to read the exact request and type the verdict, so a non-interactive caller such
+    # as an agent's shell tool cannot approve its own proposal. It confirms that someone
+    # is present; it does not authenticate who they are.
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise SystemExit("approval-decide must be run by a person at an interactive terminal")
+    state = StateStore(args.db)
+    supervisor = AgentSupervisor(state, args.company)
+    rows = state.rows(
+        "SELECT * FROM approval_requests WHERE company_id=? AND approval_id=?", (args.company, args.id),
+    )
+    if not rows:
+        raise SystemExit("Unknown approval request")
+    request = rows[0]
+    exact = json.loads(args.arguments) if args.arguments else json.loads(request["arguments_json"])
+    verdict = "APPROVE" if args.approve else "REJECT"
+    print(json.dumps({
+        "approval_id": request["approval_id"], "action": request["action"],
+        "requested_by_role": request["role_id"], "risk_level": request["risk_level"],
+        "reason": request["reason"], "expires_at": request.get("expires_at"),
+        "arguments": exact,
+    }, indent=2))
+    typed = input("Type {} to {} this exact request: ".format(verdict, verdict.lower()))
+    if typed.strip() != verdict:
+        raise SystemExit("Not confirmed; nothing was decided")
+    decision = supervisor.decide(
+        args.id, args.approve, args.by, exact, channel="cli-interactive",
     )
     print(json.dumps({
         "approval_id": decision.approval_id, "status": decision.status,
@@ -516,6 +541,16 @@ def command_crm_call(args: argparse.Namespace) -> int:
         args.integration, args.tool, arguments, args.approval_id, args.timeout,
     )
     print(json.dumps(result.__dict__, indent=2))
+    return 0
+
+
+def command_crm_reconcile(args: argparse.Namespace) -> int:
+    if args.applied == args.not_applied:
+        raise SystemExit("Pass exactly one of --applied or --not-applied")
+    result = CRMConnector(StateStore(args.db), args.company, args.manifest).reconcile(
+        args.approval_id, args.applied, args.by, args.note,
+    )
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -1202,7 +1237,10 @@ def parser() -> argparse.ArgumentParser:
     approval_request.set_defaults(func=command_approval_request)
     approval_decide = sub.add_parser("approval-decide", help="Approve or reject unchanged exact action arguments")
     approval_decide.add_argument("--id", required=True)
-    approval_decide.add_argument("--arguments", required=True, help="Exact JSON arguments from the proposal")
+    approval_decide.add_argument(
+        "--arguments", default="",
+        help="Exact JSON arguments to pin; omit to review the stored arguments",
+    )
     approval_decide.add_argument("--by", required=True)
     approval_decide.add_argument("--approve", action="store_true")
     approval_decide.set_defaults(func=command_approval_decide)
@@ -1286,6 +1324,17 @@ def parser() -> argparse.ArgumentParser:
     crm_call.add_argument("--approval-id", default="")
     crm_call.add_argument("--timeout", type=float, default=20.0)
     crm_call.set_defaults(func=command_crm_call)
+    crm_reconcile = sub.add_parser(
+        "crm-reconcile",
+        help="Record what the CRM shows for an approved write whose outcome was unknown; never re-runs it",
+    )
+    crm_reconcile.add_argument("--manifest", default="config/crm-integrations.json")
+    crm_reconcile.add_argument("--approval-id", required=True)
+    crm_reconcile.add_argument("--applied", action="store_true", help="The write is present in the CRM")
+    crm_reconcile.add_argument("--not-applied", action="store_true", help="The write is absent from the CRM")
+    crm_reconcile.add_argument("--by", required=True)
+    crm_reconcile.add_argument("--note", required=True, help="What was checked in the CRM")
+    crm_reconcile.set_defaults(func=command_crm_reconcile)
 
     def add_client_workspace(command: argparse.ArgumentParser) -> None:
         command.add_argument("--workspace", default=".")

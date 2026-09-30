@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from .agents import AgentSupervisor, argument_hash, canonical_json
+from .agents import AgentSupervisor, argument_hash, canonical_json, require_live_approval
 from .beads import BeadsTaskStore, TaskStore
 from .callops import CallOpsService
 from .crm import CRMConnector
@@ -157,7 +157,9 @@ class SalesMCPServer:
             "serverInfo": {"name": "company-mailops-sales", "version": SERVER_VERSION},
             "instructions": (
                 "Read company evidence before proposing work. Protected operations use "
-                "an exact proposal, sales_approval_decide, and the matching approved executor. "
+                "an exact proposal, a person's decision outside this server "
+                "(`python -m velora_mailops approval-decide` at an interactive terminal), "
+                "and the matching approved executor. No tool here can approve anything. "
                 "Calls, recordings, CRM writes, prices, promises and commitments never bypass approval."
             ),
         }
@@ -220,16 +222,6 @@ class SalesMCPServer:
                     "reason": self._string(),
                 },
                 ["operation_id", "operation", "input", "evidence", "reason"],
-                read=False, idempotent=True,
-            ),
-            self._tool(
-                "sales_approval_decide", "Approve or reject the unchanged exact arguments of a pending proposal.",
-                {
-                    "approval_id": self._string(), "approve": {"type": "boolean"},
-                    "decided_by": self._string(),
-                    "arguments": {"type": "object", "additionalProperties": True},
-                },
-                ["approval_id", "approve", "decided_by", "arguments"],
                 read=False, idempotent=True,
             ),
             self._tool(
@@ -500,8 +492,6 @@ class SalesMCPServer:
             return json_content(self.inquiries(int(arguments.get("limit") or 200)))
         if name == "sales_write_propose":
             return json_content(self.propose_write(arguments))
-        if name == "sales_approval_decide":
-            return json_content(self.decide(arguments))
         if name == "sales_approved_execute":
             return json_content(self.execute(self._required(arguments, "approval_id")))
         if name == "call_capabilities_get":
@@ -867,21 +857,6 @@ class SalesMCPServer:
             "approval_required": True, "executed": False,
         }
 
-    def decide(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        approval_id = self._required(arguments, "approval_id")
-        decided_by = self._required(arguments, "decided_by")
-        exact = arguments.get("arguments")
-        if not isinstance(exact, dict):
-            raise MCPProtocolError(-32602, "Exact proposal arguments are required")
-        decision = self.supervisor.decide(
-            approval_id, bool(arguments.get("approve", False)), decided_by, exact,
-        )
-        return {
-            "approval_id": decision.approval_id, "status": decision.status,
-            "action": decision.action, "arguments": decision.arguments,
-            "executed": False,
-        }
-
     def execute(self, approval_id: str) -> Dict[str, Any]:
         rows = self.state.rows(
             """SELECT * FROM approval_requests WHERE company_id=? AND approval_id=?""",
@@ -902,6 +877,7 @@ class SalesMCPServer:
                 "status": "executed", "replayed": True, "operation_id": operation_id,
                 "approval_id": approval_id, "result": json.loads(previous["result_json"]),
             }
+        require_live_approval(request)
         result = self._execute_operation(exact["operation"], exact["input"])
         with self.state.connect() as connection:
             connection.execute(

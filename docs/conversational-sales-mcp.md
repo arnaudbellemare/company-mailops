@@ -80,13 +80,17 @@ page size of 100 and returns an opaque stable cursor.
 ### Protected write lifecycle
 
 - `sales_write_propose`
-- `sales_approval_decide`
 - `sales_approved_execute`
 
-Calls use the same exact approval decision tool plus matching executors:
+Between them, a person decides at their own terminal with
+`python -m velora_mailops approval-decide --id <approval_id> --by <name> --approve`.
+The command shows the exact request and asks the person to type the verdict.
+No MCP tool can approve, and approvals expire after 24 hours.
 
-- `call_session_propose` → `sales_approval_decide` → `call_session_approved_execute`
-- `call_outcome_propose` → `sales_approval_decide` → `call_outcome_approved_execute`
+Calls use the same human decision plus matching executors:
+
+- `call_session_propose` → `approval-decide` (person) → `call_session_approved_execute`
+- `call_outcome_propose` → `approval-decide` (person) → `call_outcome_approved_execute`
 
 Approved live sessions accept `call_transcript_append`, `call_consent_record`,
 `call_recording_ingest`, `call_identity_resolve`, and revision-checked completion events. These tools
