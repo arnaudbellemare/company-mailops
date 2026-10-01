@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from tests.company_os_fake import FakeCompanyOS
 from velora_mailops.crm import CRMCallResult
 from velora_mailops.crm_mcp import CRMIntegrationRegistry
 from velora_mailops.database import StateStore, now_iso
@@ -242,9 +243,7 @@ class SalesSyncTests(unittest.TestCase):
         proposed = self.sync.execute_outbound(operation["operation_id"])
         approval_id = proposed["approval_id"]
         approval = self.state.rows("SELECT * FROM approval_requests WHERE approval_id=?", (approval_id,))[0]
-        self.sync.connector.supervisor.decide(
-            approval_id, True, "operator", json.loads(approval["arguments_json"]),
-        )
+        FakeCompanyOS().install(self).approve_local(self.state, approval_id)
         executed = self.sync.execute_outbound(operation["operation_id"], approval_id)
         replay = self.sync.execute_outbound(operation["operation_id"], approval_id)
         self.assertTrue(executed["executed"])

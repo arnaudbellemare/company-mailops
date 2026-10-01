@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 
@@ -328,7 +328,9 @@ class AskAndAlertTest(RadarBase):
             self.radar.review(target["opportunity_id"], "won", "", "Arnaud")
 
     def test_stale_sources_are_reported(self):
-        answer = self.radar.ask(now=NOW.replace(day=6))
+        # last_fetched_at is stamped with the real clock when the scan completes, so
+        # staleness has to be measured from the real clock too.
+        answer = self.radar.ask(now=datetime.now(timezone.utc) + timedelta(days=4))
         self.assertIn("seao-open-data", answer["stale_sources"])
 
     def test_funding_radar_autopilot_raises_review_only_alerts_once(self):
@@ -359,7 +361,7 @@ class SurfacesTest(RadarBase):
         self.radar.scan(now=NOW)
         buffer = StringIO()
         with redirect_stdout(buffer):
-            code = cli_main(["--db", self.db, "funding-ask", "--question", "appel d'offres gestion immobilière", "--format", "text"])
+            code = cli_main(["--db", self.db, "funding-ask", "--question", "appel d'offres gestion immobilière", "--format", "text", "--as-of", NOW.isoformat()])
         self.assertEqual(code, 0)
         self.assertIn("TENDER", buffer.getvalue())
         target = self.radar.ask(category="tender", now=NOW)["results"][0]
@@ -376,7 +378,7 @@ class SurfacesTest(RadarBase):
 
     def test_mcp_exposes_read_only_ask_and_writes_need_an_operator(self):
         self.radar.scan(now=NOW)
-        server = SalesMCPServer(self.state, crm_manifest=str(Path(self.temp.name) / "crm.json"))
+        server = SalesMCPServer(self.state, crm_manifest=str(Path(self.temp.name) / "crm.json"), clock=lambda: NOW)
         tools = {tool["name"]: tool for tool in server.tools()}
         self.assertTrue(tools["funding_ask"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["funding_review_set"]["annotations"]["readOnlyHint"])

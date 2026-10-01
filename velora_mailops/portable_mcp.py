@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .agents import canonical_json, require_live_approval
+from .agents import AgentSupervisor, canonical_json, require_live_approval
 from .beads import MemoryTaskStore
 from .database import StateStore, now_iso
 from .engine import MailOperationsEngine
@@ -94,8 +94,8 @@ class PortableMCPServer(SalesMCPServer):
 
     def execute_connector_action(self, approval_id: str) -> Dict[str, Any]:
         rows = self.state.rows("SELECT * FROM approval_requests WHERE company_id=? AND approval_id=?", (self.company_id, approval_id))
-        if not rows or rows[0]["action"] != "connector.action" or rows[0]["status"] != "approved":
-            raise MCPProtocolError(-32010, "An approved connector.action proposal is required")
+        if not rows or rows[0]["action"] != "connector.action" or rows[0]["status"] not in AgentSupervisor.EXECUTABLE_STATUSES:
+            raise MCPProtocolError(-32010, "A live connector.action proposal is required")
         request = rows[0]
         exact = json.loads(request["arguments_json"])
         operation_id = str(exact["operation_id"])
@@ -111,6 +111,9 @@ class PortableMCPServer(SalesMCPServer):
             client = calendar_client(self.config, self.paths)
             if client is None:
                 raise MCPProtocolError(-32602, "No calendar connector is configured")
+            # Company OS decides: raises unless a person's grant for this exact action was
+            # consumed just now; the connector call below runs only after it.
+            self.supervisor.consume_company_os_grant(request)
             result = client.create_event(value)
         else:
             client = phone_client(self.config, self.paths)
@@ -119,10 +122,12 @@ class PortableMCPServer(SalesMCPServer):
             if operation == "phone.call.create":
                 if not value.get("to") or not value.get("callback_url"):
                     raise MCPProtocolError(-32602, "Phone call requires to and callback_url")
+                self.supervisor.consume_company_os_grant(request)
                 result = client.create_call(str(value.get("to") or ""), str(value.get("callback_url") or ""), str(value.get("status_callback") or ""))
             else:
                 if not value.get("to") or not value.get("body"):
                     raise MCPProtocolError(-32602, "SMS requires to and body")
+                self.supervisor.consume_company_os_grant(request)
                 result = client.send_sms(str(value.get("to") or ""), str(value.get("body") or ""))
         safe_result = {key: item for key, item in result.items() if key not in {"auth_token", "token"}}
         with self.state.connect() as connection:

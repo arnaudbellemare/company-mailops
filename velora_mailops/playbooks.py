@@ -124,7 +124,14 @@ class PlaybookSupervisor:
             )
         return promotion_id
 
-    def decide_promotion(self, promotion_id: str, approve: bool, decided_by: str) -> Dict[str, Any]:
+    def decide_promotion(self, promotion_id: str, approve: bool, decided_by: str = "") -> Dict[str, Any]:
+        """Decide a pending promotion.
+
+        Approving widens what a playbook may do on its own, so it is the protected
+        action ``playbook.promote`` and needs a human grant from Company OS;
+        ``decided_by`` is only the requester's label and the recorded decider is the
+        human Company OS names. Rejecting only withholds that widening and stays local.
+        """
         rows = self.state.rows(
             "SELECT * FROM playbook_promotions WHERE promotion_id=? AND company_id=?",
             (promotion_id, self.company_id),
@@ -133,6 +140,30 @@ class PlaybookSupervisor:
             raise ValueError("Unknown or decided promotion")
         promotion = rows[0]
         status = "approved" if approve else "rejected"
+        requested_by = str(decided_by or "").strip()
+        company_os_request_id = ""
+        if approve:
+            from .company_os_approvals import require_company_os_grant
+
+            grant = require_company_os_grant(
+                "playbook.promote",
+                {
+                    "promotion_id": promotion_id, "playbook_id": promotion["playbook_id"],
+                    "from_status": promotion["from_status"], "to_status": promotion["to_status"],
+                    "evaluation_id": promotion["evaluation_id"],
+                },
+                promotion_id,
+                "Promote playbook {} from {} to {} (evaluation {}).".format(
+                    promotion["playbook_id"], promotion["from_status"], promotion["to_status"], promotion["evaluation_id"],
+                ),
+                mailops_company=self.company_id,
+            )
+            decided_by = grant["decided_by"]
+            company_os_request_id = grant["approval_request_id"]
+        elif not requested_by:
+            raise ValueError("A named decider is required to reject a promotion")
+        else:
+            decided_by = requested_by
         with self.state.connect() as connection:
             connection.execute(
                 "UPDATE playbook_promotions SET status=?,decided_at=?,decided_by=? WHERE promotion_id=?",
@@ -144,7 +175,8 @@ class PlaybookSupervisor:
                     (promotion["to_status"], now_iso(), self.company_id, promotion["playbook_id"]),
                 )
         self.state.record_audit("playbook.promotion.decide", "playbook", promotion["playbook_id"], {
-            "status": promotion["from_status"]}, {"status": promotion["to_status"] if approve else promotion["from_status"], "decision": status}, actor=decided_by, company_id=self.company_id)
+            "status": promotion["from_status"]}, {"status": promotion["to_status"] if approve else promotion["from_status"], "decision": status,
+            "company_os_approval_request_id": company_os_request_id, "requested_by": requested_by}, actor=decided_by, company_id=self.company_id)
         return {"promotion_id": promotion_id, "status": status, "playbook_id": promotion["playbook_id"]}
 
     def report(self) -> Dict[str, Any]:

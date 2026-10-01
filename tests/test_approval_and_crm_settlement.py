@@ -1,8 +1,9 @@
-"""Approvals are decided only by a person, expire, and CRM writes never replay.
+"""Approvals are decided in Company OS by a person, expire, and CRM writes never replay.
 
 Covers the two mailops P0s from the 2026-09-29 Company OS systems review:
 G1 (agents could approve their own proposals, with no expiry) and T1 (a CRM
 claim was deleted after a failed dispatch, so the write could apply twice).
+Approval authority now lives in Company OS: the local row is only a mirror.
 """
 
 import json
@@ -11,9 +12,12 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from io import StringIO
 from unittest.mock import patch
 
+from tests.company_os_fake import FakeCompanyOS
 from velora_mailops import cli
+from velora_mailops.company_os_approvals import CompanyOSApprovalPending
 from velora_mailops.crm import CRMConnector
 from velora_mailops.crm_mcp import CRMIntegrationRegistry
 from velora_mailops.database import StateStore
@@ -29,12 +33,15 @@ def past(seconds=60):
     return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
 
 
-class HumanOnlyApprovalTests(unittest.TestCase):
+class CompanyOSApprovalTests(unittest.TestCase):
+    """The local approval row is a mirror; only a Company OS human grant authorises."""
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.db = Path(self.temp.name) / "state.db"
         self.state = StateStore(str(self.db))
         self.server = SalesMCPServer(self.state, crm_manifest=str(Path(self.temp.name) / "crm.json"))
+        self.company_os = FakeCompanyOS().install(self)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -52,10 +59,16 @@ class HumanOnlyApprovalTests(unittest.TestCase):
         self.assertNotIn("error", response)
         return response["result"]["structuredContent"]
 
-    def status(self, approval_id):
-        return self.state.rows(
-            "SELECT status FROM approval_requests WHERE approval_id=?", (approval_id,)
-        )[0]["status"]
+    def execute(self, approval_id):
+        return self.request("tools/call", {
+            "name": "sales_approved_execute", "arguments": {"approval_id": approval_id},
+        })
+
+    def people(self):
+        return self.state.rows("SELECT COUNT(*) AS total FROM sales_people")[0]["total"]
+
+    def row(self, approval_id):
+        return self.state.rows("SELECT * FROM approval_requests WHERE approval_id=?", (approval_id,))[0]
 
     def test_mcp_surface_has_no_decision_tool(self):
         tools = {item["name"] for item in self.request("tools/list")["result"]["tools"]}
@@ -66,75 +79,99 @@ class HumanOnlyApprovalTests(unittest.TestCase):
             "decided_by": "owner", "arguments": proposal["arguments"],
         }})
         self.assertIn("error", response, "the removed tool must not be callable by name")
-        self.assertEqual(self.status(proposal["approval_id"]), "pending")
+        self.assertEqual(self.row(proposal["approval_id"])["status"], "pending")
 
-    def test_agent_role_cannot_decide(self):
+    def test_a_locally_forged_approval_does_not_execute(self):
+        """Writing status=approved into the user-owned file proves nothing."""
         proposal = self.propose()
-        for role in ("operations-manager", "finance-controller"):
-            with self.assertRaises(ValueError, msg=role):
-                self.server.supervisor.decide(proposal["approval_id"], True, role, proposal["arguments"])
-        self.assertEqual(self.status(proposal["approval_id"]), "pending")
+        with self.state.connect() as connection:
+            connection.execute(
+                "UPDATE approval_requests SET status='approved',decided_by='owner',decided_at='2026-01-01' "
+                "WHERE approval_id=?", (proposal["approval_id"],),
+            )
+        response = self.execute(proposal["approval_id"])
+        self.assertEqual(response["error"]["code"], -32011)
+        self.assertEqual(self.people(), 0)
+        self.assertEqual(self.company_os.granted_count(), 0)
+
+    def test_agent_importing_the_supervisor_has_no_way_to_approve(self):
+        from velora_mailops.agents import AgentSupervisor
+
+        self.assertFalse(hasattr(AgentSupervisor, "decide"), "no local approve path may exist")
+        proposal = self.propose()
+        self.assertEqual(self.row(proposal["approval_id"])["status"], "pending")
+        self.assertEqual(self.execute(proposal["approval_id"])["error"]["code"], -32011)
+        self.assertEqual(self.people(), 0)
+
+    def test_human_grant_executes_exactly_once_and_is_mirrored(self):
+        proposal = self.propose()
+        pending = self.execute(proposal["approval_id"])
+        self.assertEqual(pending["error"]["code"], -32011)
+        self.assertEqual(self.people(), 0)
+        self.company_os.approve_local(self.state, proposal["approval_id"], by="human:arnaud")
+        done = self.execute(proposal["approval_id"])["result"]["structuredContent"]
+        self.assertFalse(done["replayed"])
+        self.assertEqual(self.people(), 1)
+        replay = self.execute(proposal["approval_id"])["result"]["structuredContent"]
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(self.people(), 1)
+        self.assertEqual(self.company_os.granted_count(), 1, "the replay must not consume a second grant")
+        row = self.row(proposal["approval_id"])
+        self.assertEqual((row["status"], row["company_os_decided_by"], row["decided_by"]), ("approved", "human:arnaud", "human:arnaud"))
+
+    def test_company_os_rejection_refuses_and_is_mirrored(self):
+        proposal = self.propose()
+        self.company_os.reject(self.company_os.key_for("sales.record.write", proposal["arguments"]), by="human:arnaud")
+        response = self.execute(proposal["approval_id"])
+        self.assertEqual(response["error"]["code"], -32012)
+        self.assertEqual(self.people(), 0)
+        self.assertEqual(self.row(proposal["approval_id"])["status"], "rejected")
+        # A rejected row stays refused even if someone later approves the key.
+        self.company_os.approve_local(self.state, proposal["approval_id"])
+        self.assertIn("error", self.execute(proposal["approval_id"]))
+        self.assertEqual(self.people(), 0)
+
+    def test_company_os_failure_fails_closed(self):
+        proposal = self.propose()
+        for override in ((500, {"status": "boom"}), (200, {"status": "allowed"}), (404, {})):
+            self.company_os.override = override
+            response = self.execute(proposal["approval_id"])
+            self.assertEqual(response["error"]["code"], -32013, override)
+            self.assertEqual(self.people(), 0)
+
+    def test_expired_request_cannot_ask_for_a_grant(self):
+        proposal = self.propose()
+        self.company_os.approve_local(self.state, proposal["approval_id"])
+        with self.state.connect() as connection:
+            connection.execute(
+                "UPDATE approval_requests SET expires_at=? WHERE approval_id=?", (past(), proposal["approval_id"]),
+            )
+        response = self.execute(proposal["approval_id"])
+        self.assertIn("error", response)
+        self.assertEqual(self.people(), 0)
+        self.assertEqual(self.company_os.posts, [], "an expired proposal never reaches Company OS")
 
     def test_request_carries_a_deadline(self):
         proposal = self.propose()
-        expires_at = self.state.rows(
-            "SELECT expires_at FROM approval_requests WHERE approval_id=?", (proposal["approval_id"],)
-        )[0]["expires_at"]
-        deadline = datetime.fromisoformat(expires_at)
+        deadline = datetime.fromisoformat(self.row(proposal["approval_id"])["expires_at"])
         self.assertGreater(deadline, datetime.now(timezone.utc) + timedelta(hours=23))
         self.assertLess(deadline, datetime.now(timezone.utc) + timedelta(hours=25))
 
-    def test_expired_request_cannot_be_approved(self):
-        proposal = self.propose()
-        with self.state.connect() as connection:
-            connection.execute(
-                "UPDATE approval_requests SET expires_at=? WHERE approval_id=?", (past(), proposal["approval_id"]),
-            )
-        with self.assertRaises(ValueError):
-            self.server.supervisor.decide(proposal["approval_id"], True, "operator", proposal["arguments"])
-        self.assertEqual(self.status(proposal["approval_id"]), "expired")
-
-    def test_expired_approval_cannot_execute(self):
-        proposal = self.propose()
-        self.server.supervisor.decide(proposal["approval_id"], True, "operator", proposal["arguments"])
-        with self.state.connect() as connection:
-            connection.execute(
-                "UPDATE approval_requests SET expires_at=? WHERE approval_id=?", (past(), proposal["approval_id"]),
-            )
-        response = self.request("tools/call", {
-            "name": "sales_approved_execute", "arguments": {"approval_id": proposal["approval_id"]},
-        })
-        self.assertIn("error", response)
-        self.assertEqual(self.state.rows("SELECT COUNT(*) AS total FROM sales_people")[0]["total"], 0)
-
-    def test_cli_decision_requires_an_interactive_terminal(self):
+    def test_cli_approval_decide_no_longer_decides(self):
         proposal = self.propose()
         argv = [
             "--db", str(self.db), "approval-decide", "--id", proposal["approval_id"],
             "--by", "Arnaud Bellemare", "--approve",
         ]
-        with patch.object(sys.stdin, "isatty", return_value=False):
-            with self.assertRaises(SystemExit):
-                cli.main(argv)
-        self.assertEqual(self.status(proposal["approval_id"]), "pending")
-
-        with patch.object(sys.stdin, "isatty", return_value=True), \
-                patch.object(sys.stdout, "isatty", return_value=True), \
-                patch("builtins.input", return_value="yes"):
-            with self.assertRaises(SystemExit):
-                cli.main(argv)
-        self.assertEqual(self.status(proposal["approval_id"]), "pending", "a vague answer decides nothing")
-
-        with patch.object(sys.stdin, "isatty", return_value=True), \
-                patch.object(sys.stdout, "isatty", return_value=True), \
-                patch("builtins.input", return_value="APPROVE"):
-            cli.main(argv)
-        self.assertEqual(self.status(proposal["approval_id"]), "approved")
-        audit = self.state.rows(
-            "SELECT after_json FROM audit_events WHERE action='agent.approval.decide' AND entity_id=?",
-            (proposal["approval_id"],),
-        )
-        self.assertEqual(json.loads(audit[0]["after_json"])["channel"], "cli-interactive")
+        for tty in (False, True):
+            with patch.object(sys.stdin, "isatty", return_value=tty), \
+                    patch.object(sys.stdout, "isatty", return_value=tty), \
+                    patch("builtins.input", return_value="APPROVE"), \
+                    patch("sys.stderr", new_callable=StringIO) as err:
+                code = cli.main(argv)
+            self.assertNotEqual(code, 0)
+            self.assertIn("Company OS", err.getvalue())
+            self.assertEqual(self.row(proposal["approval_id"])["status"], "pending")
 
 
 class FakeClient:
@@ -174,6 +211,7 @@ class CRMClaimSettlementTests(unittest.TestCase):
         self.state = StateStore(str(Path(self.temp.name) / "state.db"))
         self.connector = CRMConnector(self.state, manifest=str(manifest))
         FakeClient.calls = 0
+        self.company_os = FakeCompanyOS().install(self)
         patcher = patch("velora_mailops.crm.MCPStdioClient", FakeClient)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -183,9 +221,7 @@ class CRMClaimSettlementTests(unittest.TestCase):
 
     def approved(self):
         proposal = self.connector.call("pipedrive", "pipedrive_update_deal", self.ARGUMENTS)
-        self.connector.supervisor.decide(
-            proposal.approval_id, True, "operator", proposal.result["approval_arguments"],
-        )
+        self.company_os.approve_local(self.state, proposal.approval_id)
         return proposal.approval_id
 
     def execute(self, approval_id):
@@ -195,6 +231,24 @@ class CRMClaimSettlementTests(unittest.TestCase):
 
     def receipt(self, approval_id):
         return self.state.rows("SELECT * FROM crm_tool_executions WHERE approval_id=?", (approval_id,))[0]
+
+    def test_crm_write_without_a_human_grant_never_reaches_the_provider(self):
+        proposal = self.connector.call("pipedrive", "pipedrive_update_deal", self.ARGUMENTS)
+        FakeClient.outcome = {"content": [{"type": "text", "text": "ok"}]}
+        # Forging the local row does not help: only the Company OS grant authorises.
+        with self.state.connect() as connection:
+            connection.execute(
+                "UPDATE approval_requests SET status='approved',decided_by='operator' WHERE approval_id=?",
+                (proposal.approval_id,),
+            )
+        with self.assertRaises(CompanyOSApprovalPending):
+            self.execute(proposal.approval_id)
+        self.assertEqual(FakeClient.calls, 0)
+        self.assertEqual(self.state.rows("SELECT COUNT(*) AS n FROM crm_tool_executions")[0]["n"], 0)
+        self.company_os.approve_local(self.state, proposal.approval_id, by="human:arnaud")
+        self.assertTrue(self.execute(proposal.approval_id).executed)
+        self.assertEqual(FakeClient.calls, 1)
+        self.assertEqual(self.company_os.granted_count(), 1)
 
     def test_unknown_outcome_is_never_replayed(self):
         approval_id = self.approved()
@@ -239,8 +293,16 @@ class CRMClaimSettlementTests(unittest.TestCase):
             self.execute(approval_id)
         with self.assertRaises(ValueError):
             self.connector.reconcile(approval_id, True, "operator", "")
+        # Settling is itself protected: a free-text "operator" cannot do it.
+        with self.assertRaises(CompanyOSApprovalPending):
+            self.connector.reconcile(approval_id, True, "operator", "Deal 42 shows the new title")
+        self.assertEqual(self.receipt(approval_id)["status"], "reconcile_required")
+        self.company_os.approve_action("crm.reconcile", {
+            "approval_id": approval_id, "applied": True, "note": "Deal 42 shows the new title",
+        }, by="human:arnaud")
         settled = self.connector.reconcile(approval_id, True, "operator", "Deal 42 shows the new title")
         self.assertEqual(settled["status"], "succeeded")
+        self.assertEqual(settled["result"]["decided_by"], "human:arnaud")
         replay = self.execute(approval_id)
         self.assertTrue(replay.replayed)
         self.assertEqual(FakeClient.calls, 1)
@@ -249,6 +311,9 @@ class CRMClaimSettlementTests(unittest.TestCase):
         FakeClient.outcome = ConnectionResetError("pipe closed")
         with self.assertRaises(ConnectionResetError):
             self.execute(second)
+        self.company_os.approve_action("crm.reconcile", {
+            "approval_id": second, "applied": False, "note": "Deal 42 unchanged",
+        })
         self.connector.reconcile(second, False, "operator", "Deal 42 unchanged")
         self.assertEqual(self.receipt(second)["status"], "not_applied")
         with self.assertRaises(RuntimeError):

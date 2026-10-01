@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from tests.company_os_fake import FakeCompanyOS
+from velora_mailops.company_os_approvals import CompanyOSApprovalPending
 from velora_mailops.database import StateStore
 from velora_mailops.google_connectors import GmailClient
 from velora_mailops.health import connector_health
@@ -294,9 +296,13 @@ class PortableMCPAndHealthTest(unittest.TestCase):
             "evidence": [{"type": "operator_request", "id": "test"}],
             "reason": "Confirm the showing",
         })
-        with self.assertRaisesRegex(Exception, "approved connector.action"):
-            server.execute_connector_action(proposal["approval_id"])
-        server.supervisor.decide(proposal["approval_id"], True, "Operator", proposal["arguments"])
+        company_os = FakeCompanyOS().install(self)
+        fake_phone = mock.Mock()
+        with mock.patch("velora_mailops.portable_mcp.phone_client", return_value=fake_phone):
+            with self.assertRaises(CompanyOSApprovalPending):
+                server.execute_connector_action(proposal["approval_id"])
+        fake_phone.send_sms.assert_not_called()
+        company_os.approve_local(server.state, proposal["approval_id"], company=server.company_id)
         fake_phone = mock.Mock()
         fake_phone.send_sms.return_value = {"sid": "SM123", "status": "queued"}
         with mock.patch("velora_mailops.portable_mcp.phone_client", return_value=fake_phone):

@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -103,14 +102,6 @@ def next_daily_reset(now: Optional[datetime] = None) -> str:
     current = now or datetime.now(timezone.utc)
     tomorrow = (current + timedelta(days=1)).date()
     return datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=timezone.utc).isoformat()
-
-
-@dataclass
-class ApprovalDecision:
-    approval_id: str
-    status: str
-    action: str
-    arguments: Dict[str, Any]
 
 
 class AgentSupervisor:
@@ -361,59 +352,75 @@ class AgentSupervisor:
         }, actor=role_id, company_id=self.company_id)
         return approval_id
 
-    def decide(
-        self, approval_id: str, approve: bool, decided_by: str, arguments: Dict[str, Any],
-        channel: str = "",
-    ) -> ApprovalDecision:
-        """Record a person's decision on a pending request.
+    #: Local approval states from which a protected executor may still ask Company OS for
+    #: its grant. Neither is authority: ``approved`` only mirrors an earlier Company OS grant.
+    EXECUTABLE_STATUSES = ("pending", "approved")
 
-        No agent-facing MCP tool calls this; the human route is the interactive
-        ``approval-decide`` CLI command. ``channel`` names that route in the audit row.
+    def consume_company_os_grant(self, request: Dict[str, Any], summary: str = "") -> Dict[str, Any]:
+        """Obtain the Company OS human grant for one local approval, immediately before its effect.
+
+        The local row only has to exist, match its stored argument hash, and be unexpired;
+        who decided is answered by Company OS alone. On a consumed grant the row is
+        mirrored (status approved, Company OS request id and human decider). A pending or
+        refused answer raises and nothing may run.
         """
-        decided_by = str(decided_by or "").strip()
-        if not decided_by:
-            raise ValueError("A named human decider is required")
-        rows = self.state.rows(
-            "SELECT * FROM approval_requests WHERE approval_id=? AND company_id=?",
-            (approval_id, self.company_id),
-        )
-        if not rows:
-            raise ValueError("Unknown approval request")
-        request = rows[0]
-        if request["status"] != "pending":
-            raise ValueError("Approval request is no longer pending")
-        agent_roles = {
-            row["role_id"] for row in self.state.rows(
-                "SELECT role_id FROM agent_roles WHERE company_id=?", (self.company_id,)
-            )
-        }
-        if decided_by == request["role_id"] or decided_by in agent_roles:
-            raise ValueError("An agent role cannot decide an approval request")
-        if approval_expired(request):
-            with self.state.connect() as connection:
-                connection.execute(
-                    "UPDATE approval_requests SET status='expired' WHERE approval_id=? AND status='pending'",
-                    (approval_id,),
-                )
-            self.state.record_audit("agent.approval.expire", "approval", approval_id, {"status": "pending"}, {
-                "status": "expired", "expires_at": request["expires_at"],
-            }, actor=decided_by, company_id=self.company_id)
-            require_live_approval(request)
+        from . import company_os_approvals as gate
+
+        approval_id = str(request.get("approval_id") or "")
+        if request.get("status") not in self.EXECUTABLE_STATUSES:
+            raise ValueError("Approval {} is {} and cannot be executed".format(approval_id, request.get("status")))
+        require_live_approval(request)
+        arguments = json.loads(request["arguments_json"])
         if argument_hash(arguments) != request["arguments_hash"]:
-            raise ValueError("Arguments changed; create a new approval revision")
-        status = "approved" if approve else "rejected"
+            raise ValueError("Approval {} arguments no longer match their recorded hash".format(approval_id))
+        action = str(request["action"])
+        description = summary or "{} (risk {}) proposed by {}: {} [arguments sha256 {}] {}".format(
+            action, request.get("risk_level", ""), request.get("role_id", ""), request.get("reason", ""),
+            request["arguments_hash"], canonical_json(arguments),
+        )
+        try:
+            grant = gate.require_company_os_grant(
+                action, arguments, approval_id, description, mailops_company=self.company_id,
+            )
+        except gate.CompanyOSApprovalPending as exc:
+            self._mirror_company_os(approval_id, None, exc.approval_request_id, "", pending=True)
+            raise
+        except gate.CompanyOSApprovalRejected as exc:
+            self._mirror_company_os(approval_id, "rejected", exc.approval_request_id, exc.decided_by)
+            raise
+        self._mirror_company_os(approval_id, "approved", grant["approval_request_id"], grant["decided_by"], consumed=True)
+        return grant
+
+    def _mirror_company_os(
+        self, approval_id: str, status: Optional[str], company_os_request_id: str, decided_by: str,
+        pending: bool = False, consumed: bool = False,
+    ) -> None:
+        """Record a Company OS answer on the local row. This never authorises anything."""
+        timestamp = now_iso()
         with self.state.connect() as connection:
-            updated = connection.execute(
-                """UPDATE approval_requests SET status=?,decided_at=?,decided_by=?
-                WHERE approval_id=? AND status='pending'""",
-                (status, now_iso(), decided_by, approval_id),
-            ).rowcount
-        if not updated:
-            raise ValueError("Approval request is no longer pending")
-        self.state.record_audit("agent.approval.decide", "approval", approval_id, {"status": "pending"}, {
-            "status": status, "arguments_hash": request["arguments_hash"], "channel": channel,
-        }, actor=decided_by, company_id=self.company_id)
-        return ApprovalDecision(approval_id, status, request["action"], json.loads(request["arguments_json"]))
+            if status:
+                connection.execute(
+                    """UPDATE approval_requests SET status=?,decided_at=?,decided_by=?,
+                    company_os_approval_request_id=?,company_os_decided_by=?,company_os_consumed_at=?
+                    WHERE approval_id=? AND company_id=? AND status IN ('pending','approved')""",
+                    (
+                        status, timestamp, decided_by, company_os_request_id, decided_by,
+                        timestamp if consumed else None, approval_id, self.company_id,
+                    ),
+                )
+            elif pending and company_os_request_id:
+                connection.execute(
+                    "UPDATE approval_requests SET company_os_approval_request_id=? WHERE approval_id=? AND company_id=?",
+                    (company_os_request_id, approval_id, self.company_id),
+                )
+        self.state.record_audit(
+            "agent.approval.company_os",
+            "approval", approval_id, {}, {
+                "outcome": "consumed" if consumed else (status or "pending"),
+                "company_os_approval_request_id": company_os_request_id, "decided_by": decided_by,
+            },
+            actor=decided_by or "company-os", company_id=self.company_id,
+        )
 
     def record_learning(
         self, role_id: str, case_key: str, signal_type: str, proposed: Dict[str, Any],

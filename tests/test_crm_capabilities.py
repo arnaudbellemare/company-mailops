@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.company_os_fake import FakeCompanyOS
 from velora_mailops.crm import CRMConnector
 from velora_mailops.crm_adapter import CRMAdapterSDK
 from velora_mailops.crm_capabilities import CRMCapabilityManifest
@@ -174,7 +175,7 @@ class CRMAdapterSDKTests(unittest.TestCase):
         arguments = {"id": 42, "title": "Approved revision", "operation_id": "visit-42-stage"}
         proposal = connector.call("pipedrive", "pipedrive_update_deal", arguments, timeout=5)
         exact = proposal.result["approval_arguments"]
-        connector.supervisor.decide(proposal.approval_id, True, "operator", exact)
+        FakeCompanyOS().install(self).approve_local(state, proposal.approval_id)
 
         executed = connector.call(
             "pipedrive", "pipedrive_update_deal", arguments,

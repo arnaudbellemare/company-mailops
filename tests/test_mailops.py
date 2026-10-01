@@ -34,7 +34,9 @@ from velora_mailops.intelligence import BusinessMemory
 from velora_mailops.dashboard import ExecutiveDashboard, QualityMeasurement
 from velora_mailops.kanban import KanbanService, STATIC_ROOT
 from velora_mailops.autopilots import AutopilotService
-from velora_mailops.agents import AgentSupervisor
+from velora_mailops.agents import AgentSupervisor, canonical_json
+from velora_mailops.company_os_approvals import CompanyOSApprovalPending, approval_key
+from tests.company_os_fake import FakeCompanyOS
 from velora_mailops.memory import CompanyEvidenceService, LociClient
 from velora_mailops.playbooks import PlaybookSupervisor
 from velora_mailops.voice import VoiceCommanderBridge, VoiceRuntimeClient
@@ -434,13 +436,22 @@ class AgentSupervisionTests(StoreCase):
             "operations-manager", "reply.send", arguments,
             [{"type": "message", "id": "m-1"}], "Operator must approve sending",
         )
-        with self.assertRaises(ValueError):
-            supervisor.decide(
-                approval_id, True, "operator",
-                dict(arguments, recipient="other@example.test"),
+        request = self.state.rows("SELECT * FROM approval_requests WHERE approval_id=?", (approval_id,))[0]
+        # The row cannot be edited to name different arguments than the ones hashed.
+        with self.state.connect() as connection:
+            connection.execute(
+                "UPDATE approval_requests SET arguments_json=? WHERE approval_id=?",
+                (canonical_json(dict(arguments, recipient="other@example.test")), approval_id),
             )
-        decision = supervisor.decide(approval_id, True, "operator", arguments)
-        self.assertEqual(decision.status, "approved")
+        tampered = self.state.rows("SELECT * FROM approval_requests WHERE approval_id=?", (approval_id,))[0]
+        with self.assertRaisesRegex(ValueError, "no longer match"):
+            supervisor.consume_company_os_grant(tampered)
+        # And Company OS keys the grant to the exact arguments, so another recipient is another key.
+        self.assertNotEqual(
+            approval_key("company-os", "gestion-velora", "reply.send", arguments),
+            approval_key("company-os", "gestion-velora", "reply.send", dict(arguments, recipient="other@example.test")),
+        )
+        self.assertEqual(request["status"], "pending")
 
     def test_role_contract_rejects_unknown_action(self):
         supervisor = AgentSupervisor(self.state)
@@ -512,8 +523,21 @@ class AgentSupervisionTests(StoreCase):
         )
         self.assertTrue(passed["passed"])
         promotion = supervisor.request_promotion("maintenance-intake", passed["evaluation_id"], "task_auto")
+        company_os = FakeCompanyOS().install(self)
+        with self.assertRaises(CompanyOSApprovalPending):
+            supervisor.decide_promotion(promotion, True, "operator")
+        row = self.state.rows("SELECT status FROM agent_playbooks WHERE playbook_id='maintenance-intake'")[0]
+        self.assertNotEqual(row["status"], "task_auto", "a self-declared operator cannot promote a playbook")
+        promoted = self.state.rows("SELECT * FROM playbook_promotions WHERE promotion_id=?", (promotion,))[0]
+        company_os.approve_action("playbook.promote", {
+            "promotion_id": promotion, "playbook_id": "maintenance-intake",
+            "from_status": promoted["from_status"], "to_status": "task_auto",
+            "evaluation_id": passed["evaluation_id"],
+        }, by="human:arnaud")
         decision = supervisor.decide_promotion(promotion, True, "operator")
         self.assertEqual(decision["status"], "approved")
+        decided = self.state.rows("SELECT decided_by FROM playbook_promotions WHERE promotion_id=?", (promotion,))[0]
+        self.assertEqual(decided["decided_by"], "human:arnaud", "the recorded decider is the human Company OS names, not the free-text label")
         row = self.state.rows("SELECT status FROM agent_playbooks WHERE playbook_id='maintenance-intake'")[0]
         self.assertEqual(row["status"], "task_auto")
         protected = supervisor.list()[0]["protected_actions"]

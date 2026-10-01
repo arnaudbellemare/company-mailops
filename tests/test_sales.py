@@ -69,6 +69,9 @@ class CanonicalSalesModelTests(unittest.TestCase):
             (9, "funding-opportunity-radar"),
             (10, "obligations-ledger"),
             (11, "monthly-verification-packs"),
+            (12, "cursor-based-mail-sync"),
+            (15, "approval-expiry-and-crm-settlement"),
+            (16, "company-os-approval-mirror"),
         ])
         names = {
             item["name"] for item in self.state.rows(

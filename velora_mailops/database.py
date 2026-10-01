@@ -1647,6 +1647,17 @@ UPDATE crm_tool_executions
 """
 
 
+# Version 16 (13 and 14 are claimed by an in-flight change elsewhere, 15 is above).
+# Company OS decides protected operations; the local approval row only mirrors the
+# answer. These columns record which Company OS request authorised a row and which
+# human decided it. consumed_at stays NULL until a grant was actually consumed.
+COMPANY_OS_APPROVAL_MIRROR_MIGRATION_16 = """
+ALTER TABLE approval_requests ADD COLUMN company_os_approval_request_id TEXT;
+ALTER TABLE approval_requests ADD COLUMN company_os_decided_by TEXT;
+ALTER TABLE approval_requests ADD COLUMN company_os_consumed_at TEXT;
+"""
+
+
 SCHEMA_MIGRATIONS = (
     (1, "canonical-sales-model", SALES_SCHEMA_MIGRATION_1),
     (2, "conversational-mcp-executions", MCP_SCHEMA_MIGRATION_2),
@@ -1661,6 +1672,7 @@ SCHEMA_MIGRATIONS = (
     (11, "monthly-verification-packs", VERIFICATION_PACK_SCHEMA_MIGRATION_11),
     (12, "cursor-based-mail-sync", MAIL_SYNC_SCHEMA_MIGRATION_12),
     (15, "approval-expiry-and-crm-settlement", APPROVAL_EXPIRY_AND_CRM_SETTLEMENT_MIGRATION_15),
+    (16, "company-os-approval-mirror", COMPANY_OS_APPROVAL_MIRROR_MIGRATION_16),
 )
 
 

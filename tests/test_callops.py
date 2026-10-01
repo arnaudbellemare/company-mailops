@@ -2,8 +2,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.company_os_fake import FakeCompanyOS
 from velora_mailops.beads import MemoryTaskStore
 from velora_mailops.callops import CallOpsService
+from velora_mailops.company_os_approvals import CompanyOSApprovalPending
 from velora_mailops.database import StateStore
 from velora_mailops.sales import SalesDealInput, SalesPersonInput, SalesRecordService, SalesStageInput
 from velora_mailops.sales_mcp import SalesMCPServer
@@ -18,6 +20,7 @@ class CallOpsTests(unittest.TestCase):
         self.calls = CallOpsService(
             self.state, task_store=self.tasks, recording_root=str(self.root / "recordings"),
         )
+        self.company_os = FakeCompanyOS().install(self)
         self.sales = SalesRecordService(self.state)
         self.sales.create_pipeline(
             "Sales", [SalesStageInput("New", "new", 0, 0.1)], pipeline_id="sales",
@@ -46,9 +49,7 @@ class CallOpsTests(unittest.TestCase):
 
     def approve_session(self, recording=True):
         proposal = self.proposed_session(recording)
-        self.calls.supervisor.decide(
-            proposal["approval_id"], True, "operator", proposal["arguments"],
-        )
+        self.company_os.approve_local(self.state, proposal["approval_id"])
         result = self.calls.execute_session(proposal["approval_id"])
         self.assertFalse(result["network_connected"])
         return proposal
@@ -70,14 +71,16 @@ class CallOpsTests(unittest.TestCase):
     def test_call_requires_exact_approval_and_never_claims_pstn_connection(self):
         proposal = self.proposed_session(recording=False)
         self.assertEqual(proposal["status"], "pending")
-        with self.assertRaisesRegex(ValueError, "approved call.session.start"):
+        with self.assertRaises(CompanyOSApprovalPending):
             self.calls.execute_session(proposal["approval_id"])
+        self.assertEqual(self.calls._session(proposal["call_id"])["status"], "proposed")
+        # A person approving a different number does not authorise this call.
         changed = dict(proposal["arguments"])
         changed["to"] = "+15145559999"
-        with self.assertRaisesRegex(ValueError, "Arguments changed"):
-            self.calls.supervisor.decide(
-                proposal["approval_id"], True, "operator", changed,
-            )
+        self.company_os.approve_action("call.session.start", changed)
+        with self.assertRaises(CompanyOSApprovalPending):
+            self.calls.execute_session(proposal["approval_id"])
+        self.assertEqual(self.calls._session(proposal["call_id"])["status"], "proposed")
         with self.assertRaisesRegex(ValueError, "do-not-call check"):
             self.calls.propose_session({
                 "operation_id": "unknown-prospect-call", "direction": "outbound",
@@ -145,9 +148,10 @@ class CallOpsTests(unittest.TestCase):
             "reason": "Commit only the reviewed post-call work.",
         })
         self.assertEqual(len(self.tasks.tasks), 0)
-        self.calls.supervisor.decide(
-            outcome["approval_id"], True, "operator", outcome["arguments"],
-        )
+        with self.assertRaises(CompanyOSApprovalPending):
+            self.calls.execute_outcome(outcome["approval_id"])
+        self.assertEqual(len(self.tasks.tasks), 0, "no bead before a human grant")
+        self.company_os.approve_local(self.state, outcome["approval_id"])
         first = self.calls.execute_outcome(outcome["approval_id"])
         second = self.calls.execute_outcome(outcome["approval_id"])
         self.assertFalse(first["replayed"])

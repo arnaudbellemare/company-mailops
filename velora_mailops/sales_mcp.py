@@ -6,11 +6,13 @@ import hashlib
 import json
 import os
 import sys
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from datetime import datetime
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .agents import AgentSupervisor, argument_hash, canonical_json, require_live_approval
 from .beads import BeadsTaskStore, TaskStore
 from .callops import CallOpsService
+from .company_os_approvals import CompanyOSApprovalError
 from .crm import CRMConnector
 from .crm_mcp import CRMIntegrationRegistry, DEFAULT_MANIFEST
 from .database import StateStore, now_iso
@@ -82,9 +84,13 @@ class SalesMCPServer:
         crm_manifest: str = DEFAULT_MANIFEST,
         task_store: Optional[TaskStore] = None,
         recording_root: str = "",
+        clock: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.state = state
         self.company_id = company_id
+        # What "now" means for read-only questions that depend on deadlines. Production
+        # leaves it unset (the real clock); tests pin it.
+        self.clock = clock
         self.sales = SalesRecordService(state, company_id)
         self.supervisor = AgentSupervisor(state, company_id)
         self.registry = CRMIntegrationRegistry(crm_manifest)
@@ -137,6 +143,11 @@ class SalesMCPServer:
             if exc.data:
                 error["data"] = exc.data
             return {"jsonrpc": "2.0", "id": request_id, "error": error}
+        except CompanyOSApprovalError as exc:
+            return {
+                "jsonrpc": "2.0", "id": request_id,
+                "error": {"code": exc.code, "message": str(exc), "data": exc.data},
+            }
         except ValueError as exc:
             return {
                 "jsonrpc": "2.0", "id": request_id,
@@ -157,9 +168,10 @@ class SalesMCPServer:
             "serverInfo": {"name": "company-mailops-sales", "version": SERVER_VERSION},
             "instructions": (
                 "Read company evidence before proposing work. Protected operations use "
-                "an exact proposal, a person's decision outside this server "
-                "(`python -m velora_mailops approval-decide` at an interactive terminal), "
-                "and the matching approved executor. No tool here can approve anything. "
+                "an exact proposal, a person's decision in Company OS (Console approvals inbox), "
+                "and the matching approved executor, which consumes that grant. When the "
+                "executor answers approval_required, tell the person to approve the named "
+                "Company OS request and call it again. No tool here can approve anything. "
                 "Calls, recordings, CRM writes, prices, promises and commitments never bypass approval."
             ),
         }
@@ -548,6 +560,7 @@ class SalesMCPServer:
                 question=str(arguments.get("question") or ""), category=str(arguments.get("category") or ""),
                 jurisdiction=str(arguments.get("jurisdiction") or ""), limit=int(arguments.get("limit") or 25),
                 min_score=float(arguments.get("min_score") or 0.0), include_reviewed=bool(arguments.get("include_reviewed", False)),
+                now=self.clock() if self.clock else None,
             ))
         if name == "funding_sources_get":
             profile = self.funding.profile()
@@ -865,8 +878,8 @@ class SalesMCPServer:
         if not rows:
             raise MCPProtocolError(-32004, "Approval not found")
         request = rows[0]
-        if request["action"] != "sales.record.write" or request["status"] != "approved":
-            raise MCPProtocolError(-32010, "An approved sales.record.write proposal is required")
+        if request["action"] != "sales.record.write" or request["status"] not in AgentSupervisor.EXECUTABLE_STATUSES:
+            raise MCPProtocolError(-32010, "A live sales.record.write proposal is required")
         exact = json.loads(request["arguments_json"])
         operation_id = str(exact["operation_id"])
         previous = self._execution(operation_id)
@@ -878,6 +891,9 @@ class SalesMCPServer:
                 "approval_id": approval_id, "result": json.loads(previous["result_json"]),
             }
         require_live_approval(request)
+        # Company OS decides: raises unless a person's grant for this exact write was
+        # consumed just now; the effect below runs only after it.
+        self.supervisor.consume_company_os_grant(request)
         result = self._execute_operation(exact["operation"], exact["input"])
         with self.state.connect() as connection:
             connection.execute(

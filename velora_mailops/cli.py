@@ -381,37 +381,57 @@ def command_approval_request(args: argparse.Namespace) -> int:
 
 
 def command_approval_decide(args: argparse.Namespace) -> int:
-    # This is the only route that records a decision. It asks a person at a terminal
-    # to read the exact request and type the verdict, so a non-interactive caller such
-    # as an agent's shell tool cannot approve its own proposal. It confirms that someone
-    # is present; it does not authenticate who they are.
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise SystemExit("approval-decide must be run by a person at an interactive terminal")
-    state = StateStore(args.db)
-    supervisor = AgentSupervisor(state, args.company)
-    rows = state.rows(
-        "SELECT * FROM approval_requests WHERE company_id=? AND approval_id=?", (args.company, args.id),
-    )
-    if not rows:
-        raise SystemExit("Unknown approval request")
-    request = rows[0]
-    exact = json.loads(args.arguments) if args.arguments else json.loads(request["arguments_json"])
-    verdict = "APPROVE" if args.approve else "REJECT"
+    # Approval authority lives in Company OS, which refuses model-driven principals and
+    # accepts only humans. A decision typed here would be a local claim anyone with a
+    # shell could make, and the executors no longer honour it, so this command only
+    # points at where to decide. The local row is an audit mirror of that decision.
+    from .company_os_approvals import load_config
+
+    try:
+        console = load_config().url
+    except Exception:  # noqa: BLE001 - guidance must still print when Company OS is not configured yet
+        console = "(not configured; run `company-os-connect`)"
+    details: Dict[str, Any] = {}
+    if args.id:
+        rows = StateStore(args.db).rows(
+            "SELECT * FROM approval_requests WHERE company_id=? AND approval_id=?", (args.company, args.id),
+        )
+        if rows:
+            details = {
+                "approval_id": rows[0]["approval_id"], "action": rows[0]["action"],
+                "local_status": rows[0]["status"],
+                "company_os_approval_request_id": rows[0].get("company_os_approval_request_id"),
+                "arguments_sha256": rows[0]["arguments_hash"],
+            }
     print(json.dumps({
-        "approval_id": request["approval_id"], "action": request["action"],
-        "requested_by_role": request["role_id"], "risk_level": request["risk_level"],
-        "reason": request["reason"], "expires_at": request.get("expires_at"),
-        "arguments": exact,
-    }, indent=2))
-    typed = input("Type {} to {} this exact request: ".format(verdict, verdict.lower()))
-    if typed.strip() != verdict:
-        raise SystemExit("Not confirmed; nothing was decided")
-    decision = supervisor.decide(
-        args.id, args.approve, args.by, exact, channel="cli-interactive",
-    )
+        "decided": False,
+        "message": (
+            "approval-decide no longer records decisions. Approve or reject this operation in the "
+            "Company OS Console approvals inbox; only a person can. Then run the executor again: it "
+            "consumes the Company OS grant and records the human decider on the local row."
+        ),
+        "company_os_console": console,
+        "request": details,
+    }, indent=2), file=sys.stderr)
+    return 3
+
+
+def command_company_os_connect(args: argparse.Namespace) -> int:
+    import getpass
+
+    from .company_os_approvals import store_config
+
+    # The token is read from a prompt or stdin; it is deliberately not an argument, so it
+    # never lands in shell history or a process listing.
+    if sys.stdin.isatty():
+        token = getpass.getpass("Company OS service principal token for MailOps: ")
+    else:
+        token = sys.stdin.readline().strip()
+    store_config(args.url, args.company_id, token)
     print(json.dumps({
-        "approval_id": decision.approval_id, "status": decision.status,
-        "action": decision.action, "arguments": decision.arguments,
+        "connected": True, "url": args.url.rstrip("/"), "company_os_company_id": args.company_id,
+        "token_stored": "secret store alias company_os_principal_token",
+        "note": "Protected operations now ask Company OS for a human grant before they run.",
     }, indent=2))
     return 0
 
@@ -911,10 +931,19 @@ def command_funding_scan(args: argparse.Namespace) -> int:
     return 0 if not result["errors"] or result["new_opportunities"] or any(item["status"] == "ok" for item in result["sources"]) else 1
 
 
+def parse_as_of(value: str):
+    """An ISO timestamp to answer "as of", or None for the real clock."""
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def command_funding_ask(args: argparse.Namespace) -> int:
     answer = funding_radar(args).ask(
         question=args.question, category=args.category, jurisdiction=args.jurisdiction, limit=args.limit,
         min_score=args.min_score, include_reviewed=args.include_reviewed,
+        now=parse_as_of(args.as_of),
     )
     if args.format == "text":
         print(format_answer_text(answer))
@@ -1235,15 +1264,22 @@ def parser() -> argparse.ArgumentParser:
     approval_request.add_argument("--reason", required=True)
     approval_request.add_argument("--risk", choices=["low", "medium", "high", "critical"], default="high")
     approval_request.set_defaults(func=command_approval_request)
-    approval_decide = sub.add_parser("approval-decide", help="Approve or reject unchanged exact action arguments")
-    approval_decide.add_argument("--id", required=True)
-    approval_decide.add_argument(
-        "--arguments", default="",
-        help="Exact JSON arguments to pin; omit to review the stored arguments",
+    approval_decide = sub.add_parser(
+        "approval-decide",
+        help="Removed as a decision route: prints where to decide (Company OS Console approvals inbox) and exits 3",
     )
-    approval_decide.add_argument("--by", required=True)
-    approval_decide.add_argument("--approve", action="store_true")
+    approval_decide.add_argument("--id", default="")
+    approval_decide.add_argument("--arguments", default="", help=argparse.SUPPRESS)
+    approval_decide.add_argument("--by", default="", help=argparse.SUPPRESS)
+    approval_decide.add_argument("--approve", action="store_true", help=argparse.SUPPRESS)
     approval_decide.set_defaults(func=command_approval_decide)
+    company_os_connect = sub.add_parser(
+        "company-os-connect",
+        help="Store the Company OS location and MailOps service principal token (read from a prompt or stdin) so protected operations can obtain human grants",
+    )
+    company_os_connect.add_argument("--url", required=True, help="Company OS base URL (https, or http on loopback)")
+    company_os_connect.add_argument("--company-id", required=True, help="Company OS company uuid")
+    company_os_connect.set_defaults(func=command_company_os_connect)
     board_json = sub.add_parser("board-json", help="Read the shared MailOps and Beads case board")
     board_json.add_argument("--workspace", default=".")
     board_json.add_argument("--summary", action="store_true")
@@ -1291,9 +1327,12 @@ def parser() -> argparse.ArgumentParser:
     promotion_request.add_argument("--evaluation", required=True)
     promotion_request.add_argument("--to", required=True, choices=["suggest", "task_auto", "draft_auto"])
     promotion_request.set_defaults(func=command_playbook_promotion_request)
-    promotion_decide = sub.add_parser("playbook-promotion-decide", help="Approve or reject a playbook promotion")
+    promotion_decide = sub.add_parser(
+        "playbook-promotion-decide",
+        help="Approve (needs a Company OS human grant for playbook.promote) or reject a playbook promotion",
+    )
     promotion_decide.add_argument("--id", required=True)
-    promotion_decide.add_argument("--by", required=True)
+    promotion_decide.add_argument("--by", default="", help="Label for a rejection; an approval records the human Company OS names")
     promotion_decide.add_argument("--approve", action="store_true")
     promotion_decide.set_defaults(func=command_playbook_promotion_decide)
     voice = sub.add_parser("voice-propose", help="Preview or import a Voice Commander review card for a MailOps intent")
@@ -1332,7 +1371,7 @@ def parser() -> argparse.ArgumentParser:
     crm_reconcile.add_argument("--approval-id", required=True)
     crm_reconcile.add_argument("--applied", action="store_true", help="The write is present in the CRM")
     crm_reconcile.add_argument("--not-applied", action="store_true", help="The write is absent from the CRM")
-    crm_reconcile.add_argument("--by", required=True)
+    crm_reconcile.add_argument("--by", default="", help="Requester label; the recorded decider is the human Company OS names (action crm.reconcile)")
     crm_reconcile.add_argument("--note", required=True, help="What was checked in the CRM")
     crm_reconcile.set_defaults(func=command_crm_reconcile)
 
@@ -1549,6 +1588,7 @@ def parser() -> argparse.ArgumentParser:
     funding_ask.add_argument("--limit", type=int, default=25)
     funding_ask.add_argument("--min-score", type=float, default=0.0)
     funding_ask.add_argument("--include-reviewed", action="store_true", help="Also show dismissed and not-eligible items")
+    funding_ask.add_argument("--as-of", default="", help="ISO timestamp to evaluate deadlines against (default: now)")
     funding_ask.add_argument("--format", choices=["json", "text"], default="text")
     funding_ask.set_defaults(func=command_funding_ask)
     funding_review = sub.add_parser("funding-review", help="Record the operator decision on one opportunity (audited; nothing is submitted)")

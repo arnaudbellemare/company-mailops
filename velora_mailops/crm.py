@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
-from .agents import AgentSupervisor, canonical_json, require_live_approval
+from .agents import AgentSupervisor, canonical_json
 from .beads import TaskStore
 from .crm_mcp import CRMIntegrationRegistry, MCPStdioClient, tool_is_read_only
 from .crm_adapter import CRMAdapterSDK
@@ -124,8 +124,8 @@ class CRMConnector:
                 "SELECT * FROM approval_requests WHERE company_id=? AND approval_id=?",
                 (self.company_id, approval_id),
             )
-            if not rows or rows[0]["status"] != "approved":
-                raise ValueError("CRM write requires an approved revision-bound approval")
+            if not rows or rows[0]["status"] not in AgentSupervisor.EXECUTABLE_STATUSES:
+                raise ValueError("CRM write requires a live, revision-bound approval")
             if rows[0]["action"] != "crm.tool.call" or rows[0]["arguments_json"] != canonical_json(exact):
                 raise ValueError("CRM approval does not match the exact integration, tool, and arguments")
             executions = self.state.rows(
@@ -153,7 +153,10 @@ class CRMConnector:
                     )
                     receipt = dict(receipt, status="reconcile_required")
                 raise RuntimeError(self._unsettled_message(approval_id, receipt["status"]))
-            require_live_approval(rows[0])
+            # Company OS decides: this raises unless a person's grant for this exact write
+            # was consumed just now. The claim below is the only thing between that grant
+            # and the provider call, so a second call finds the claim, never a second grant.
+            self.supervisor.consume_company_os_grant(rows[0])
             try:
                 with self.state.connect() as connection:
                     connection.execute(
@@ -208,11 +211,15 @@ class CRMConnector:
 
         Settling never re-runs the write. ``applied`` records it as done; otherwise it
         is closed as not applied, and a new proposal is needed to try again.
+
+        Settling changes the ledger of what happened, so it is a protected action
+        (``crm.reconcile``): it needs a human grant from Company OS. ``decided_by`` is
+        only the requester's label; the audit actor is the human Company OS names.
         """
         decided_by = str(decided_by or "").strip()
         note = str(note or "").strip()
-        if not decided_by or not note:
-            raise ValueError("Reconciliation needs the person's name and what they checked")
+        if not note:
+            raise ValueError("Reconciliation needs what the person checked in the CRM")
         rows = self.state.rows(
             "SELECT * FROM crm_tool_executions WHERE company_id=? AND approval_id=?",
             (self.company_id, approval_id),
@@ -224,8 +231,23 @@ class CRMConnector:
             receipt = dict(receipt, status="reconcile_required")
         if receipt["status"] != "reconcile_required":
             raise ValueError("CRM execution is {}, not awaiting reconciliation".format(receipt["status"]))
+        from .company_os_approvals import require_company_os_grant
+
+        grant = require_company_os_grant(
+            "crm.reconcile",
+            {"approval_id": approval_id, "applied": bool(applied), "note": note},
+            approval_id,
+            "Settle CRM write {} as {}. Checked: {}".format(
+                approval_id, "applied" if applied else "NOT applied", note,
+            ),
+            mailops_company=self.company_id,
+        )
         status = "succeeded" if applied else "not_applied"
-        result = {"reconciled": True, "applied": bool(applied), "note": redact(note)}
+        result = {
+            "reconciled": True, "applied": bool(applied), "note": redact(note),
+            "company_os_approval_request_id": grant["approval_request_id"],
+            "decided_by": grant["decided_by"],
+        }
         with self.state.connect() as connection:
             connection.execute(
                 """UPDATE crm_tool_executions SET status=?,result_json=?,executed_at=?
@@ -234,8 +256,11 @@ class CRMConnector:
             )
         self.state.record_audit(
             "crm.tool.reconcile", "crm_integration", receipt["integration_id"],
-            {"status": receipt["status"]}, {"status": status, "approval_id": approval_id},
-            actor=decided_by, company_id=self.company_id,
+            {"status": receipt["status"]}, {
+                "status": status, "approval_id": approval_id, "requested_by": decided_by,
+                "company_os_approval_request_id": grant["approval_request_id"],
+            },
+            actor=grant["decided_by"], company_id=self.company_id,
         )
         return {"approval_id": approval_id, "status": status, "result": result}
 

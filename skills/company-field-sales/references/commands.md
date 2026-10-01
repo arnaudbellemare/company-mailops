@@ -52,7 +52,8 @@ Resources provide the same starting points:
 - “Book Tuesday at two” → resolve timezone, duration, attendees, location, and deal;
   prepare the exact provider event, call `connector_action_propose` with
   `calendar.event.create`, have the person approve the unchanged arguments with
-  `approval-decide` at their terminal, then call `connector_approved_execute`.
+  their decision in the Company OS Console approvals inbox, then call `connector_approved_execute`
+  (it answers `approval_required` until a person has approved).
 - “Draft and send the follow-up” → retrieve facts and style separately, create a draft,
   then treat sending as a separate exact approval.
 - “They have not answered” → confirm last outbound contact and promised interval,

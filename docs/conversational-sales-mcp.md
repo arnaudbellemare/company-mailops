@@ -82,15 +82,17 @@ page size of 100 and returns an opaque stable cursor.
 - `sales_write_propose`
 - `sales_approved_execute`
 
-Between them, a person decides at their own terminal with
-`python -m velora_mailops approval-decide --id <approval_id> --by <name> --approve`.
-The command shows the exact request and asks the person to type the verdict.
-No MCP tool can approve, and approvals expire after 24 hours.
+Between them, a person decides in the Company OS Console approvals inbox (see
+[Company OS approvals](company-os-approvals.md)). `sales_approved_execute` answers
+`approval_required` (JSON-RPC code -32011, naming the Company OS request) until that
+decision exists, then consumes the one-shot human grant and runs exactly once.
+No MCP tool can approve, `python -m velora_mailops approval-decide` no longer decides
+anything, and proposals expire after 24 hours.
 
 Calls use the same human decision plus matching executors:
 
-- `call_session_propose` → `approval-decide` (person) → `call_session_approved_execute`
-- `call_outcome_propose` → `approval-decide` (person) → `call_outcome_approved_execute`
+- `call_session_propose` → person approves in Company OS → `call_session_approved_execute`
+- `call_outcome_propose` → person approves in Company OS → `call_outcome_approved_execute`
 
 Approved live sessions accept `call_transcript_append`, `call_consent_record`,
 `call_recording_ingest`, `call_identity_resolve`, and revision-checked completion events. These tools

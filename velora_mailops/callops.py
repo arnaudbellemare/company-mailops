@@ -339,6 +339,12 @@ class CallOpsService:
         )
         if not rows:
             raise ValueError("Approved call session is missing")
+        previous = self._prior_execution(str(exact["operation_id"]), approval_id)
+        if previous:
+            return _parse_json(previous["result_json"], {})
+        # Company OS decides: raises unless a person's grant for this exact call was
+        # consumed just now. Nothing below runs without it.
+        self.supervisor.consume_company_os_grant(request)
         with self.state.connect() as connection:
             updated = connection.execute(
                 """UPDATE call_sessions SET status='media_ready',revision=revision+1,updated_at=?
@@ -804,6 +810,7 @@ class CallOpsService:
         session = self._session(exact["call_id"])
         if int(session["revision"]) != int(exact["call_revision"]) or self._transcript_revision(exact["call_id"]) != int(exact["transcript_revision"]):
             raise ValueError("Call or transcript revision changed after approval; create a new proposal")
+        self.supervisor.consume_company_os_grant(request)
         bead_results: List[Dict[str, Any]] = []
         for index, task in enumerate(exact["tasks"]):
             due_at = self._due_at(str(task.get("due_at") or ""))
@@ -900,9 +907,20 @@ class CallOpsService:
             "SELECT * FROM approval_requests WHERE company_id=? AND approval_id=?",
             (self.company_id, approval_id),
         )
-        if not rows or rows[0]["action"] != action or rows[0]["status"] != "approved":
-            raise ValueError("An approved {} proposal is required".format(action))
+        if not rows or rows[0]["action"] != action or rows[0]["status"] not in AgentSupervisor.EXECUTABLE_STATUSES:
+            raise ValueError("A live {} proposal is required".format(action))
         require_live_approval(rows[0])
+        return rows[0]
+
+    def _prior_execution(self, operation_id: str, approval_id: str) -> Optional[Dict[str, Any]]:
+        rows = self.state.rows(
+            "SELECT * FROM mcp_operation_executions WHERE company_id=? AND operation_id=?",
+            (self.company_id, operation_id),
+        )
+        if not rows:
+            return None
+        if rows[0]["approval_id"] != approval_id:
+            raise ValueError("Operation idempotency conflict")
         return rows[0]
 
     def _record_execution(self, operation_id: str, approval_id: str, request: Mapping[str, Any], action: str, result: Dict[str, Any]) -> None:

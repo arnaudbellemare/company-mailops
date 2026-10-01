@@ -12,6 +12,8 @@ from velora_mailops.database import StateStore
 from velora_mailops.sales import SalesDealInput, SalesRecordService, SalesStageInput
 from velora_mailops.sales_mcp import SalesMCPServer
 
+from tests.company_os_fake import FakeCompanyOS
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / "tests" / "fixtures" / "crm" / "pipedrive-capabilities.json"
@@ -25,6 +27,7 @@ class SalesMCPContractTests(unittest.TestCase):
         self.state = StateStore(str(self.db))
         self.server = SalesMCPServer(self.state, crm_manifest=str(self.manifest))
         self.sequence = 0
+        self.company_os = FakeCompanyOS().install(self)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -128,20 +131,28 @@ class SalesMCPContractTests(unittest.TestCase):
         self.assertFalse(proposal["executed"])
         self.assertEqual(self.state.rows("SELECT COUNT(*) AS total FROM sales_people")[0]["total"], 0)
 
-        with self.assertRaises(ValueError):
-            self.server.supervisor.decide(proposal["approval_id"], True, "operator", {
-                **proposal["arguments"],
-                "input": {**proposal["arguments"]["input"], "display_name": "Changed"},
-            })
-        self.assertEqual(self.state.rows(
-            "SELECT status FROM approval_requests WHERE approval_id=?", (proposal["approval_id"],)
-        )[0]["status"], "pending")
+        # A person approving some other input does not authorise this one: the grant
+        # is keyed to the exact arguments, so the executor still gets approval_required.
+        self.company_os.approve_action("sales.record.write", {
+            **proposal["arguments"],
+            "input": {**proposal["arguments"]["input"], "display_name": "Changed"},
+        })
+        refused = self.request("tools/call", {
+            "name": "sales_approved_execute", "arguments": {"approval_id": proposal["approval_id"]},
+        })
+        self.assertEqual(refused["error"]["code"], -32011)
+        self.assertEqual(self.state.rows("SELECT COUNT(*) AS total FROM sales_people")[0]["total"], 0)
 
-        decision = self.server.supervisor.decide(
-            proposal["approval_id"], True, "operator", proposal["arguments"],
-        )
-        self.assertEqual(decision.status, "approved")
+        self.company_os.approve_local(self.state, proposal["approval_id"], by="human:arnaud")
         first = self.call("sales_approved_execute", {"approval_id": proposal["approval_id"]})
+        mirrored = self.state.rows(
+            "SELECT status,company_os_decided_by,company_os_approval_request_id,company_os_consumed_at "
+            "FROM approval_requests WHERE approval_id=?", (proposal["approval_id"],),
+        )[0]
+        self.assertEqual(mirrored["status"], "approved")
+        self.assertEqual(mirrored["company_os_decided_by"], "human:arnaud")
+        self.assertTrue(mirrored["company_os_approval_request_id"])
+        self.assertTrue(mirrored["company_os_consumed_at"])
         second = self.call("sales_approved_execute", {"approval_id": proposal["approval_id"]})
         self.assertFalse(first["replayed"])
         self.assertTrue(second["replayed"])
@@ -162,7 +173,7 @@ class SalesMCPContractTests(unittest.TestCase):
         }})
         self.assertEqual(response["error"]["code"], -32009)
 
-    def test_execute_requires_approved_proposal(self):
+    def test_execute_without_a_company_os_grant_names_the_request_and_writes_nothing(self):
         proposal = self.call("sales_write_propose", {
             "operation_id": "not-approved", "operation": "person.create",
             "input": {"display_name": "No Write"}, "evidence": [], "reason": "Test",
@@ -170,7 +181,9 @@ class SalesMCPContractTests(unittest.TestCase):
         response = self.request("tools/call", {
             "name": "sales_approved_execute", "arguments": {"approval_id": proposal["approval_id"]},
         })
-        self.assertEqual(response["error"]["code"], -32010)
+        self.assertEqual(response["error"]["code"], -32011)
+        self.assertTrue(response["error"]["data"]["company_os_approval_request_id"])
+        self.assertIn("Company OS", response["error"]["message"])
         self.assertEqual(self.state.rows("SELECT COUNT(*) AS total FROM sales_people")[0]["total"], 0)
 
     def test_unsupported_crm_operation_returns_fallbacks_before_execution(self):
@@ -257,9 +270,7 @@ class RoadLoopMCPTests(SalesMCPContractTests):
         return person, deal
 
     def approve_and_execute(self, proposal):
-        self.server.supervisor.decide(
-            proposal["approval_id"], True, "Arnaud Bellemare", proposal["arguments"],
-        )
+        self.company_os.approve_local(self.state, proposal["approval_id"], by="human:arnaud")
         return self.call("sales_approved_execute", {"approval_id": proposal["approval_id"]})
 
     def test_new_tools_are_listed_with_the_right_annotations(self):

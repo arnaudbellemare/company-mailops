@@ -19,9 +19,10 @@ accent. This separation prevents a cleanup model from silently becoming a planne
 1. Read `mailops://calls/configuration` and select an enabled voice profile and playbook.
 2. `call_session_propose` binds direction, exact endpoints, voice, playbook, recording choice,
    linked person/deal/case and purpose to a critical approval.
-3. A person approves or rejects those exact unchanged arguments with `approval-decide` at
-   their own terminal. No MCP tool can approve.
-4. `call_session_approved_execute` prepares the Voice Commander media session. It explicitly reports
+3. A person approves or rejects those exact unchanged arguments in the Company OS Console
+   approvals inbox. No MCP tool can approve.
+4. `call_session_approved_execute` consumes that human grant (it answers `approval_required`
+   until a person has approved) and prepares the Voice Commander media session. It explicitly reports
    `network_connected=false` until an approved SIP trunk terminates the call.
 5. The media runtime submits timestamped, speaker-labelled segments with
    `call_transcript_append` with a replay-stable ingestion ID. `raw_text` preserves STT evidence; `cleaned_text` is the Commander-1

@@ -28,6 +28,7 @@ commitments always require human approval.
 - `docs/callops-voice-provider.md` — Voice Commander/Commander-1 CallOps, consented recordings, shared MCP, CRM and Beads outcomes.
 - `docs/crm-client-operations.md` — universal MCP CRM connections, client stages, Beads follow-ups, appointments, voice commands, and local speech.
 - `docs/crm-capability-contract.md` — provider-neutral CRM resources, tool risk, field mappings, pagination, deltas, webhooks, limits, unsupported operations, and live MCP discovery.
+- `docs/company-os-approvals.md` — protected operations run only after Company OS reports a consumed human grant; `company-os-connect` setup; `approval-decide` no longer decides.
 - `docs/conversational-sales-mcp.md` — shared Codex/Claude sales resources and read/propose/approve/execute tools with exact approvals, pagination, evidence, fallbacks, and idempotency.
 - `docs/ai-field-sales-roadmap.md` — Pipedrive-class sales capabilities redesigned for mobile, voice, Codex, Claude, approval-bound automation, and Beads delivery.
 - `docs/sales-data-model.md` — canonical tenant-scoped people, organizations, pipelines, leads, deals, activities, communications, products, documents, projects, provider identities, migrations, and rollback.

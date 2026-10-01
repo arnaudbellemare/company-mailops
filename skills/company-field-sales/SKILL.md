@@ -33,7 +33,7 @@ one client and deal.
 5. Complete authorized reads and reversible task organization. For protected changes,
    show the exact plan and use the MCP propose → approve → execute lifecycle.
    Calendar invitations, phone calls, and SMS use `connector_action_propose`, the
-   person's own `approval-decide` at their terminal, then `connector_approved_execute`.
+   person's decision in Company OS (Console approvals inbox), then `connector_approved_execute`.
 6. Re-read affected records after execution and report the resulting CRM, calendar,
    communication, and Beads state.
 
@@ -51,10 +51,12 @@ Use a caller-stable operation ID for one logical change:
 
 1. Call `sales_write_propose` with the exact operation, input, evidence, and reason.
 2. Show the approval ID and exact materialized arguments to the user.
-3. Ask the person to approve at their own terminal:
-   `python -m velora_mailops approval-decide --id <approval_id> --by <name> --approve`.
-   No MCP tool can approve, and you must never run that command yourself.
-4. Call `sales_approved_execute` using the approved ID.
+3. Call `sales_approved_execute` with the approval ID. Until a person has approved this exact
+   operation in the Company OS Console approvals inbox it answers `approval_required` and
+   names the Company OS request; nothing runs. Tell the person which request to approve.
+   No MCP tool or command here can approve, and `approval-decide` no longer decides anything.
+4. After the person approves in Company OS, call `sales_approved_execute` again with the same
+   approval ID. It consumes that one-shot grant and runs exactly once.
 5. A changed record, recipient, time, price, location, term, or commitment requires a
    new proposal. Never edit approved arguments in place.
 

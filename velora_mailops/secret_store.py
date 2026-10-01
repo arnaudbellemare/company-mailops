@@ -30,10 +30,7 @@ class SecretStore:
         if not value:
             raise ValueError("Secret value cannot be empty")
         if sys.platform == "darwin" and shutil.which("security"):
-            subprocess.run(
-                ["security", "add-generic-password", "-U", "-a", alias, "-s", SERVICE, "-w", value],
-                check=True, capture_output=True, text=True,
-            )
+            self._set_darwin(alias, value)
         elif os.name == "nt":
             self._set_windows(alias, value)
         elif shutil.which("secret-tool"):
@@ -45,6 +42,30 @@ class SecretStore:
         else:
             self._fallback_set(alias, value)
         return "secret:{}".format(alias)
+
+    @staticmethod
+    def _set_darwin(alias: str, value: str) -> None:
+        """Store in the login keychain without the secret ever appearing in argv.
+
+        ``security add-generic-password -w <value>`` puts the value in the process
+        argument list, readable by any local process through ``ps``. The only other
+        ``-w`` form (no value, last option) prompts on the controlling terminal, which a
+        non-interactive caller cannot answer. ``security -i`` reads commands from stdin,
+        so the command, with the value as hex (``-X``, which also avoids quoting), travels
+        over a pipe instead. Alias and service are validated or constant, so the command
+        line cannot be injected into.
+
+        ``security -i`` exits 0 even when its command fails, so the write is verified by
+        reading it back.
+        """
+        command = "add-generic-password -U -a {} -s {} -X {}\n".format(alias, SERVICE, value.encode("utf-8").hex())
+        subprocess.run(["security", "-i"], input=command, check=True, capture_output=True, text=True)
+        stored = subprocess.run(
+            ["security", "find-generic-password", "-w", "-a", alias, "-s", SERVICE],
+            check=False, capture_output=True, text=True,
+        )
+        if stored.returncode != 0 or stored.stdout.strip() != value.strip():
+            raise RuntimeError("The macOS keychain did not store secret {}".format(alias))
 
     def get(self, reference: str) -> str:
         alias = reference.split(":", 1)[1] if reference.startswith("secret:") else reference
