@@ -22,9 +22,15 @@ cd "$ROOT"
 
 case "${1:-}" in
   sync)
+    # A failed mail sync must not stop the Company OS write-through (and an unreachable
+    # Company OS must not fail the sync): drain the outbox either way, then report the
+    # sync's own status.
+    sync_status=0
     /usr/bin/python3 -m velora_mailops --db var/mailops.db graph-sync \
       --mailbox "$MAILBOX" --folders inbox sentitems --limit 100 \
-      --workspace "$BEADS_WORKSPACE" --beads-parent gvmail-p0x --create-tasks --summary-only
+      --workspace "$BEADS_WORKSPACE" --beads-parent gvmail-p0x --create-tasks --summary-only || sync_status=$?
+    /usr/bin/python3 -m velora_mailops --db var/mailops.db company-os-sync || echo "company-os-sync failed (queued records stay queued)" >&2
+    [[ "$sync_status" -eq 0 ]] || exit "$sync_status"
     # File new attachments onto their sender's client record as soon as the
     # sync that saw them finishes. Derived data for already-known clients only
     # (idempotent, audited); creating a NEW client stays an operator decision
@@ -63,6 +69,7 @@ case "${1:-}" in
     # Daily ledger maintenance: derive from invoice/funding state, mark breaches,
     # then print the at-risk brief to the log. Local database only.
     /usr/bin/python3 -m velora_mailops --db var/mailops.db obligations-sync
+    /usr/bin/python3 -m velora_mailops --db var/mailops.db company-os-sync || echo "company-os-sync failed (queued records stay queued)" >&2
     exec /usr/bin/python3 -m velora_mailops --db var/mailops.db obligations-brief --format text
     ;;
   verification)

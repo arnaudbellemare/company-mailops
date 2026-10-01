@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .beads import MemoryTaskStore
+from .company_os_records import drain_quietly
 from .database import StateStore
 from .engine import EngineOptions, MailOperationsEngine
 from .mail_sync import MailSyncService
@@ -19,6 +20,15 @@ from .rules import RuleEngine
 
 def sync_once(config_path: Path, limit: int = 100) -> Dict[str, Any]:
     paths = AppPaths.discover(config_path.parent)
+    try:
+        return _sync_once(config_path, paths, limit)
+    finally:
+        # Company OS is the system of record: every cycle also drains the write-through
+        # outbox. It never raises and never delays the mail sync's own result.
+        drain_quietly(StateStore(str(paths.database)))
+
+
+def _sync_once(config_path: Path, paths: AppPaths, limit: int) -> Dict[str, Any]:
     config = load_config(config_path)
     client = email_client(config, paths, folders=("inbox", "sentitems"))
     if client is None:

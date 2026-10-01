@@ -1658,6 +1658,103 @@ ALTER TABLE approval_requests ADD COLUMN company_os_consumed_at TEXT;
 """
 
 
+# Version 17 (13 and 14 are claimed by an in-flight change elsewhere; 15 and 16 are above).
+# Company OS Postgres is the system of record for obligations, invoices, cases and deals;
+# this database is a cache that must also write every change through. The outbox is
+# maintained by triggers so that it is, by construction, written in the SAME transaction
+# as the mutation (a rollback leaves nothing behind) and so that no code path -- including
+# the dynamic CRM-sync UPDATEs and operator edits through the dashboard -- can forget it.
+# There is one row per (kind, external_ref): ``source_version`` is a per-record counter
+# bumped on every change (never wall clock), and an undelivered change is coalesced into
+# the single pending row because the sender always builds the payload from the latest row.
+_COMPANY_OS_OUTBOX_TABLE = """
+CREATE TABLE IF NOT EXISTS company_os_records (
+    kind TEXT NOT NULL CHECK(kind IN ('obligation','invoice','case','deal')),
+    external_ref TEXT NOT NULL,
+    source_version INTEGER NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    tombstone_json TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivered','superseded','dead')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    lease_until INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    last_http_status INTEGER NOT NULL DEFAULT 0,
+    settled_version INTEGER NOT NULL DEFAULT 0,
+    settled_hash TEXT NOT NULL DEFAULT '',
+    settled_outcome TEXT NOT NULL DEFAULT '',
+    company_os_record_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    settled_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(kind, external_ref)
+);
+CREATE INDEX IF NOT EXISTS company_os_records_due ON company_os_records(status, next_attempt_at);
+"""
+
+_NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+
+
+def _company_os_enqueue_sql(kind: str, ref: str, deleted: bool, tombstone: str = "") -> str:
+    """The upsert every trigger runs: first change is version 1, each later one adds 1."""
+    deleted_value = "1" if deleted else "0"
+    tombstone_value = tombstone or "''"
+    return (
+        "INSERT INTO company_os_records(kind,external_ref,source_version,deleted,tombstone_json,status,created_at,updated_at) "
+        "VALUES('{kind}',{ref},1,{deleted},{tombstone},'pending',{now},{now}) "
+        "ON CONFLICT(kind,external_ref) DO UPDATE SET "
+        "source_version=company_os_records.source_version+1,"
+        "deleted=excluded.deleted,tombstone_json=excluded.tombstone_json,"
+        "status='pending',attempts=0,next_attempt_at=0,updated_at=excluded.updated_at;"
+    ).format(kind=kind, ref=ref, deleted=deleted_value, tombstone=tombstone_value, now=_NOW_SQL)
+
+
+def _company_os_touch_sql(kind: str, ref: str) -> str:
+    """Enqueue for a dependent table: bump the owning record without touching its delete flag."""
+    return (
+        "INSERT INTO company_os_records(kind,external_ref,source_version,deleted,tombstone_json,status,created_at,updated_at) "
+        "VALUES('{kind}',{ref},1,0,'','pending',{now},{now}) "
+        "ON CONFLICT(kind,external_ref) DO UPDATE SET "
+        "source_version=company_os_records.source_version+1,"
+        "status='pending',attempts=0,next_attempt_at=0,updated_at=excluded.updated_at;"
+    ).format(kind=kind, ref=ref, now=_NOW_SQL)
+
+
+def _company_os_triggers() -> str:
+    statements = [_COMPANY_OS_OUTBOX_TABLE]
+    owners = (
+        ("obligation", "obligations", "obligation_id", "'company_id',OLD.company_id,'obligation_id',OLD.obligation_id"),
+        ("invoice", "invoices", "invoice_key", "'invoice_key',OLD.invoice_key,'invoice_number',OLD.invoice_number"),
+        ("case", "cases", "case_key", "'case_key',OLD.case_key,'title',OLD.title"),
+        ("deal", "sales_deals", "deal_id", "'company_id',OLD.company_id,'deal_id',OLD.deal_id"),
+    )
+    for kind, table, key, tombstone_fields in owners:
+        for event in ("INSERT", "UPDATE"):
+            statements.append(
+                "CREATE TRIGGER IF NOT EXISTS company_os_outbox_{table}_{lower} AFTER {event} ON {table} BEGIN {sql} END;".format(
+                    table=table, lower=event.lower(), event=event, sql=_company_os_enqueue_sql(kind, "NEW." + key, False),
+                )
+            )
+        statements.append(
+            "CREATE TRIGGER IF NOT EXISTS company_os_outbox_{table}_delete AFTER DELETE ON {table} BEGIN {sql} END;".format(
+                table=table,
+                sql=_company_os_enqueue_sql(kind, "OLD." + key, True, "json_object({})".format(tombstone_fields)),
+            )
+        )
+    # A case's record carries its assignment, watchers and participants.
+    for table in ("case_assignments", "case_watchers", "case_participants"):
+        for event, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
+            statements.append(
+                "CREATE TRIGGER IF NOT EXISTS company_os_outbox_{table}_{lower} AFTER {event} ON {table} BEGIN {sql} END;".format(
+                    table=table, lower=event.lower(), event=event, sql=_company_os_touch_sql("case", row + ".case_key"),
+                )
+            )
+    return "\n".join(statements) + "\n"
+
+
+COMPANY_OS_RECORD_OUTBOX_MIGRATION_17 = _company_os_triggers()
+
+
 SCHEMA_MIGRATIONS = (
     (1, "canonical-sales-model", SALES_SCHEMA_MIGRATION_1),
     (2, "conversational-mcp-executions", MCP_SCHEMA_MIGRATION_2),
@@ -1673,6 +1770,7 @@ SCHEMA_MIGRATIONS = (
     (12, "cursor-based-mail-sync", MAIL_SYNC_SCHEMA_MIGRATION_12),
     (15, "approval-expiry-and-crm-settlement", APPROVAL_EXPIRY_AND_CRM_SETTLEMENT_MIGRATION_15),
     (16, "company-os-approval-mirror", COMPANY_OS_APPROVAL_MIRROR_MIGRATION_16),
+    (17, "company-os-record-outbox", COMPANY_OS_RECORD_OUTBOX_MIGRATION_17),
 )
 
 

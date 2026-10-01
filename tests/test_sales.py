@@ -72,6 +72,7 @@ class CanonicalSalesModelTests(unittest.TestCase):
             (12, "cursor-based-mail-sync"),
             (15, "approval-expiry-and-crm-settlement"),
             (16, "company-os-approval-mirror"),
+            (17, "company-os-record-outbox"),
         ])
         names = {
             item["name"] for item in self.state.rows(

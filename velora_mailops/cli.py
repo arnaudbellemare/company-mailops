@@ -436,6 +436,25 @@ def command_company_os_connect(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_company_os_sync(args: argparse.Namespace) -> int:
+    from .company_os_records import (
+        backfill_company_os_records, drain_company_os_outbox, outbox_status, requeue_dead_letters,
+    )
+
+    state = StateStore(args.db)
+    if args.status:
+        print(json.dumps(outbox_status(state), indent=2, default=str))
+        return 0
+    result: Dict[str, Any] = {}
+    if args.backfill:
+        result["backfill"] = backfill_company_os_records(state)
+    if args.requeue_dead:
+        result["requeued_dead_letters"] = requeue_dead_letters(state)
+    result["drain"] = drain_company_os_outbox(state, args.limit)
+    print(json.dumps(result, indent=2, default=str))
+    return 0
+
+
 def kanban_service(args: argparse.Namespace) -> KanbanService:
     return KanbanService(args.db, args.workspace, args.company)
 
@@ -1280,6 +1299,15 @@ def parser() -> argparse.ArgumentParser:
     company_os_connect.add_argument("--url", required=True, help="Company OS base URL (https, or http on loopback)")
     company_os_connect.add_argument("--company-id", required=True, help="Company OS company uuid")
     company_os_connect.set_defaults(func=command_company_os_connect)
+    company_os_sync = sub.add_parser(
+        "company-os-sync",
+        help="Write obligations, invoices, cases and deals through to Company OS (the system of record): drain the durable outbox, show its status, or backfill",
+    )
+    company_os_sync.add_argument("--limit", type=int, default=50, help="Maximum records to send in this run")
+    company_os_sync.add_argument("--status", action="store_true", help="Show queue counts, retrying records and dead letters instead of sending")
+    company_os_sync.add_argument("--backfill", action="store_true", help="Queue every existing record Company OS has not settled yet (idempotent), then drain")
+    company_os_sync.add_argument("--requeue-dead", action="store_true", help="Put dead-lettered records back in the queue, then drain")
+    company_os_sync.set_defaults(func=command_company_os_sync)
     board_json = sub.add_parser("board-json", help="Read the shared MailOps and Beads case board")
     board_json.add_argument("--workspace", default=".")
     board_json.add_argument("--summary", action="store_true")
