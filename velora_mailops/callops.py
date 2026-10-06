@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from .agents import AgentSupervisor, canonical_json
+from .agents import AgentSupervisor, canonical_json, require_live_approval
 from .beads import TaskStore
 from .database import StateStore, now_iso
 from .models import TaskCandidate
@@ -902,6 +902,7 @@ class CallOpsService:
         )
         if not rows or rows[0]["action"] != action or rows[0]["status"] != "approved":
             raise ValueError("An approved {} proposal is required".format(action))
+        require_live_approval(rows[0])
         return rows[0]
 
     def _record_execution(self, operation_id: str, approval_id: str, request: Mapping[str, Any], action: str, result: Dict[str, Any]) -> None:

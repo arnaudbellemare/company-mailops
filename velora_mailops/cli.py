@@ -425,7 +425,8 @@ def command_approval_decide(args: argparse.Namespace) -> int:
     print(json.dumps({
         "approval_id": request["approval_id"], "action": request["action"],
         "requested_by_role": request["role_id"], "risk_level": request["risk_level"],
-        "status": request["status"], "reason": request["reason"], "arguments": exact,
+        "status": request["status"], "reason": request["reason"], "expires_at": request.get("expires_at"),
+        "arguments": exact,
     }, indent=2))
     try:
         typed = input("Type the approval id to {} this exact request: ".format(verb))
@@ -569,6 +570,16 @@ def command_crm_call(args: argparse.Namespace) -> int:
         args.integration, args.tool, arguments, args.approval_id, args.timeout,
     )
     print(json.dumps(result.__dict__, indent=2))
+    return 0
+
+
+def command_crm_reconcile(args: argparse.Namespace) -> int:
+    if args.applied == args.not_applied:
+        raise SystemExit("Pass exactly one of --applied or --not-applied")
+    result = CRMConnector(StateStore(args.db), args.company, args.manifest).reconcile(
+        args.approval_id, args.applied, args.by, args.note,
+    )
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -1347,6 +1358,17 @@ def parser() -> argparse.ArgumentParser:
     crm_call.add_argument("--approval-id", default="")
     crm_call.add_argument("--timeout", type=float, default=20.0)
     crm_call.set_defaults(func=command_crm_call)
+    crm_reconcile = sub.add_parser(
+        "crm-reconcile",
+        help="Record what the CRM shows for an approved write whose outcome was unknown; never re-runs it",
+    )
+    crm_reconcile.add_argument("--manifest", default="config/crm-integrations.json")
+    crm_reconcile.add_argument("--approval-id", required=True)
+    crm_reconcile.add_argument("--applied", action="store_true", help="The write is present in the CRM")
+    crm_reconcile.add_argument("--not-applied", action="store_true", help="The write is absent from the CRM")
+    crm_reconcile.add_argument("--by", required=True)
+    crm_reconcile.add_argument("--note", required=True, help="What was checked in the CRM")
+    crm_reconcile.set_defaults(func=command_crm_reconcile)
 
     def add_client_workspace(command: argparse.ArgumentParser) -> None:
         command.add_argument("--workspace", default=".")

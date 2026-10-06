@@ -1684,6 +1684,29 @@ WHERE reply_state='waiting_external'
 """
 
 
+# Version 15 and this exact SQL text are shared with the Codex MailOps checkout
+# (bdb707a), which already applied it to the live database; a byte change here
+# trips the schema_migrations checksum guard.
+# Approvals get a deadline. Requests still pending or approved when this runs get
+# one day from now, so nothing already in flight is cut off instantly.
+# A CRM execution claim is never deleted once a call may have reached the provider.
+# It settles as succeeded, failed (the provider answered with an error), or
+# reconcile_required (the outcome is unknown). An empty claim left by an old
+# interrupted run is unknown too.
+APPROVAL_EXPIRY_AND_CRM_SETTLEMENT_MIGRATION_15 = """
+ALTER TABLE approval_requests ADD COLUMN expires_at TEXT;
+UPDATE approval_requests
+    SET expires_at=strftime('%Y-%m-%dT%H:%M:%S+00:00','now','+1 day')
+    WHERE expires_at IS NULL AND status IN ('pending','approved');
+ALTER TABLE crm_tool_executions ADD COLUMN status TEXT NOT NULL DEFAULT 'succeeded';
+ALTER TABLE crm_tool_executions ADD COLUMN error TEXT NOT NULL DEFAULT '';
+UPDATE crm_tool_executions
+    SET status='reconcile_required',
+        error='claim left open by an interrupted execution; check the CRM for this write'
+    WHERE result_json='';
+"""
+
+
 SCHEMA_MIGRATIONS = (
     (1, "canonical-sales-model", SALES_SCHEMA_MIGRATION_1),
     (2, "conversational-mcp-executions", MCP_SCHEMA_MIGRATION_2),
@@ -1699,6 +1722,7 @@ SCHEMA_MIGRATIONS = (
     (12, "cursor-based-mail-sync", MAIL_SYNC_SCHEMA_MIGRATION_12),
     (13, "reply-responsibility-state", REPLY_RESPONSIBILITY_SCHEMA_MIGRATION_13),
     (14, "legacy-waiting-needs-review", LEGACY_WAITING_REVIEW_SCHEMA_MIGRATION_14),
+    (15, "approval-expiry-and-crm-settlement", APPROVAL_EXPIRY_AND_CRM_SETTLEMENT_MIGRATION_15),
 )
 
 

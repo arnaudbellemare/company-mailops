@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
-from .agents import AgentSupervisor, canonical_json
+from .agents import AgentSupervisor, canonical_json, require_live_approval
 from .beads import TaskStore
 from .crm_mcp import CRMIntegrationRegistry, MCPStdioClient, tool_is_read_only
 from .crm_adapter import CRMAdapterSDK
@@ -141,18 +141,25 @@ class CRMConnector:
                     or receipt["arguments_hash"] != rows[0]["arguments_hash"]
                 ):
                     raise ValueError("CRM execution receipt conflicts with the approved operation")
-                if not receipt["result_json"]:
-                    raise RuntimeError("CRM execution for this approval is already in progress")
-                return CRMCallResult(
-                    integration_id, tool_name, False, True,
-                    json.loads(receipt["result_json"]), approval_id, True,
-                )
+                if receipt["status"] == "succeeded":
+                    return CRMCallResult(
+                        integration_id, tool_name, False, True,
+                        json.loads(receipt["result_json"]), approval_id, True,
+                    )
+                if receipt["status"] == "claimed" and self._claim_is_stale(receipt, timeout):
+                    self._settle_claim(
+                        approval_id, "reconcile_required",
+                        "claim outlived its call timeout; check the CRM for this write",
+                    )
+                    receipt = dict(receipt, status="reconcile_required")
+                raise RuntimeError(self._unsettled_message(approval_id, receipt["status"]))
+            require_live_approval(rows[0])
             try:
                 with self.state.connect() as connection:
                     connection.execute(
                         """INSERT INTO crm_tool_executions(
                         approval_id,company_id,integration_id,tool_name,arguments_hash,
-                        result_json,executed_at) VALUES(?,?,?,?,?,'',?)""",
+                        result_json,executed_at,status) VALUES(?,?,?,?,?,'',?,'claimed')""",
                         (
                             approval_id, self.company_id, integration_id, tool_name,
                             rows[0]["arguments_hash"], now_iso(),
@@ -163,22 +170,25 @@ class CRMConnector:
         try:
             with MCPStdioClient(self.registry.get(integration_id), timeout) as client:
                 result = client.call(tool_name, arguments)
-            if result.get("isError"):
-                raise RuntimeError(
-                    "CRM tool call failed: {}".format(canonical_json(result.get("content") or result))
-                )
-        except Exception:
+        except Exception as exc:
+            # The request may have reached the provider and committed there; the claim
+            # stays so this approval can never be replayed into a second write.
             if not read_only:
-                with self.state.connect() as connection:
-                    connection.execute(
-                        "DELETE FROM crm_tool_executions WHERE approval_id=? AND result_json=''",
-                        (approval_id,),
-                    )
+                self._settle_claim(
+                    approval_id, "reconcile_required",
+                    "{}: {}".format(type(exc).__name__, redact(str(exc))[:500]),
+                )
             raise
+        if result.get("isError"):
+            failure = "CRM tool call failed: {}".format(canonical_json(result.get("content") or result))
+            if not read_only:
+                self._settle_claim(approval_id, "failed", redact(failure)[:500])
+            raise RuntimeError(failure)
         if not read_only:
             with self.state.connect() as connection:
                 connection.execute(
-                    "UPDATE crm_tool_executions SET result_json=?,executed_at=? WHERE approval_id=?",
+                    """UPDATE crm_tool_executions SET result_json=?,executed_at=?,status='succeeded'
+                    WHERE approval_id=?""",
                     (canonical_json(result), now_iso(), approval_id),
                 )
         self.state.record_audit(
@@ -192,6 +202,69 @@ class CRMConnector:
             actor="operations-manager", company_id=self.company_id,
         )
         return CRMCallResult(integration_id, tool_name, read_only, True, result, approval_id, False)
+
+    def reconcile(self, approval_id: str, applied: bool, decided_by: str, note: str) -> Dict[str, Any]:
+        """Record what a person found in the CRM for a write whose outcome was unknown.
+
+        Settling never re-runs the write. ``applied`` records it as done; otherwise it
+        is closed as not applied, and a new proposal is needed to try again.
+        """
+        decided_by = str(decided_by or "").strip()
+        note = str(note or "").strip()
+        if not decided_by or not note:
+            raise ValueError("Reconciliation needs the person's name and what they checked")
+        rows = self.state.rows(
+            "SELECT * FROM crm_tool_executions WHERE company_id=? AND approval_id=?",
+            (self.company_id, approval_id),
+        )
+        if not rows:
+            raise ValueError("No CRM execution claim exists for this approval")
+        receipt = rows[0]
+        if receipt["status"] == "claimed" and self._claim_is_stale(receipt, 0):
+            receipt = dict(receipt, status="reconcile_required")
+        if receipt["status"] != "reconcile_required":
+            raise ValueError("CRM execution is {}, not awaiting reconciliation".format(receipt["status"]))
+        status = "succeeded" if applied else "not_applied"
+        result = {"reconciled": True, "applied": bool(applied), "note": redact(note)}
+        with self.state.connect() as connection:
+            connection.execute(
+                """UPDATE crm_tool_executions SET status=?,result_json=?,executed_at=?
+                WHERE company_id=? AND approval_id=? AND status IN ('claimed','reconcile_required')""",
+                (status, canonical_json(result), now_iso(), self.company_id, approval_id),
+            )
+        self.state.record_audit(
+            "crm.tool.reconcile", "crm_integration", receipt["integration_id"],
+            {"status": receipt["status"]}, {"status": status, "approval_id": approval_id},
+            actor=decided_by, company_id=self.company_id,
+        )
+        return {"approval_id": approval_id, "status": status, "result": result}
+
+    #: Grace past the call timeout before an open claim counts as abandoned.
+    CLAIM_GRACE_SECONDS = 120
+
+    def _claim_is_stale(self, receipt: Dict[str, Any], timeout: float) -> bool:
+        claimed_at = parse_datetime(str(receipt["executed_at"]))
+        age = (datetime.now(timezone.utc) - claimed_at).total_seconds()
+        return age > timeout + self.CLAIM_GRACE_SECONDS
+
+    def _settle_claim(self, approval_id: str, status: str, error: str) -> None:
+        with self.state.connect() as connection:
+            connection.execute(
+                """UPDATE crm_tool_executions SET status=?,error=?
+                WHERE company_id=? AND approval_id=? AND status='claimed'""",
+                (status, error, self.company_id, approval_id),
+            )
+
+    @staticmethod
+    def _unsettled_message(approval_id: str, status: str) -> str:
+        if status == "claimed":
+            return "CRM execution for this approval is already in progress"
+        if status == "reconcile_required":
+            return (
+                "CRM write for {} may or may not have applied; check the CRM, then run "
+                "crm-reconcile. It will not be retried under this approval.".format(approval_id)
+            )
+        return "CRM write for {} ended as {}; propose it again to retry".format(approval_id, status)
 
 
 class ClientJourneyService:

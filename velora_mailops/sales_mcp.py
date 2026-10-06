@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from .agents import AgentSupervisor, argument_hash, canonical_json
+from .agents import AgentSupervisor, argument_hash, canonical_json, require_live_approval
 from .beads import BeadsTaskStore, TaskStore
 from .callops import CallOpsService
 from .crm import CRMConnector
@@ -877,6 +877,7 @@ class SalesMCPServer:
                 "status": "executed", "replayed": True, "operation_id": operation_id,
                 "approval_id": approval_id, "result": json.loads(previous["result_json"]),
             }
+        require_live_approval(request)
         result = self._execute_operation(exact["operation"], exact["input"])
         with self.state.connect() as connection:
             connection.execute(
