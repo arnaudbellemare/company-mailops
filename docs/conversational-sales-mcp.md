@@ -69,7 +69,9 @@ page size of 100 and returns an opaque stable cursor.
 ### Protected write lifecycle
 
 - `sales_write_propose`
-- `sales_approval_decide`
+- a person runs `python -m velora_mailops approval-decide` at an interactive
+  terminal and retypes the approval id (no MCP tool can approve; the audit row
+  records `--by`, the OS user, and `channel=cli-interactive`)
 - `sales_approved_execute`
 
 The first contract version supports local canonical `person.create`, `deal.create`,

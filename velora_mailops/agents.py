@@ -327,7 +327,12 @@ class AgentSupervisor:
         }, actor=role_id, company_id=self.company_id)
         return approval_id
 
-    def decide(self, approval_id: str, approve: bool, decided_by: str, arguments: Dict[str, Any]) -> ApprovalDecision:
+    def decide(
+        self, approval_id: str, approve: bool, decided_by: str, arguments: Dict[str, Any],
+        audit_context: Optional[Dict[str, Any]] = None,
+    ) -> ApprovalDecision:
+        if not (decided_by or "").strip():
+            raise ValueError("A decision needs the name of the person deciding")
         rows = self.state.rows(
             "SELECT * FROM approval_requests WHERE approval_id=? AND company_id=?",
             (approval_id, self.company_id),
@@ -346,6 +351,7 @@ class AgentSupervisor:
                 (status, now_iso(), decided_by, approval_id),
             )
         self.state.record_audit("agent.approval.decide", "approval", approval_id, {"status": "pending"}, {
+            **(audit_context or {}),
             "status": status, "arguments_hash": request["arguments_hash"],
         }, actor=decided_by, company_id=self.company_id)
         return ApprovalDecision(approval_id, status, request["action"], json.loads(request["arguments_json"]))

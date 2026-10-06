@@ -1,4 +1,5 @@
 import argparse
+import getpass
 import json
 import os
 import sys
@@ -385,9 +386,56 @@ def command_approval_request(args: argparse.Namespace) -> int:
     return 0
 
 
+class ApprovalDecisionRefused(Exception):
+    pass
+
+
+def interactive_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def os_user() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:
+        return "uid:{}".format(os.getuid())
+
+
 def command_approval_decide(args: argparse.Namespace) -> int:
-    decision = AgentSupervisor(StateStore(args.db), args.company).decide(
-        args.id, args.approve, args.by, json.loads(args.arguments),
+    # The only route that records an approval decision. A person at a terminal reads
+    # the stored request and retypes its id, so a non-interactive caller such as an
+    # agent's shell or MCP tool cannot approve its own proposal. This proves someone
+    # is present at a terminal; it does not authenticate who they are, so the OS
+    # account is recorded beside the free-text --by name.
+    if not interactive_terminal():
+        raise ApprovalDecisionRefused(
+            "approval-decide must be run by a person at an interactive terminal "
+            "(stdin and stdout must both be a TTY); nothing was decided"
+        )
+    state = StateStore(args.db)
+    supervisor = AgentSupervisor(state, args.company)
+    rows = state.rows(
+        "SELECT * FROM approval_requests WHERE company_id=? AND approval_id=?", (args.company, args.id),
+    )
+    if not rows:
+        raise ValueError("Unknown approval request")
+    request = rows[0]
+    exact = json.loads(args.arguments)
+    verb = "approve" if args.approve else "reject"
+    print(json.dumps({
+        "approval_id": request["approval_id"], "action": request["action"],
+        "requested_by_role": request["role_id"], "risk_level": request["risk_level"],
+        "status": request["status"], "reason": request["reason"], "arguments": exact,
+    }, indent=2))
+    try:
+        typed = input("Type the approval id to {} this exact request: ".format(verb))
+    except EOFError:
+        typed = ""
+    if typed.strip() != request["approval_id"]:
+        raise ApprovalDecisionRefused("Approval id not confirmed; nothing was decided")
+    decision = supervisor.decide(
+        args.id, args.approve, args.by, exact,
+        audit_context={"channel": "cli-interactive", "decided_by": args.by, "os_user": os_user()},
     )
     print(json.dumps({
         "approval_id": decision.approval_id, "status": decision.status,
@@ -1210,7 +1258,10 @@ def parser() -> argparse.ArgumentParser:
     approval_request.add_argument("--reason", required=True)
     approval_request.add_argument("--risk", choices=["low", "medium", "high", "critical"], default="high")
     approval_request.set_defaults(func=command_approval_request)
-    approval_decide = sub.add_parser("approval-decide", help="Approve or reject unchanged exact action arguments")
+    approval_decide = sub.add_parser(
+        "approval-decide",
+        help="Approve or reject unchanged exact action arguments (a person at an interactive terminal only)",
+    )
     approval_decide.add_argument("--id", required=True)
     approval_decide.add_argument("--arguments", required=True, help="Exact JSON arguments from the proposal")
     approval_decide.add_argument("--by", required=True)

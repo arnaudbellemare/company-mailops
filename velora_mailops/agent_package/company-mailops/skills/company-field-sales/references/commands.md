@@ -51,8 +51,8 @@ Resources provide the same starting points:
   stage and missing evidence, then check provider capability before any CRM write.
 - “Book Tuesday at two” → resolve timezone, duration, attendees, location, and deal;
   prepare the exact provider event, call `connector_action_propose` with
-  `calendar.event.create`, approve the unchanged arguments with
-  `sales_approval_decide`, then call `connector_approved_execute`.
+  `calendar.event.create`, have the person approve the unchanged arguments with
+  `approval-decide` at their own terminal, then call `connector_approved_execute`.
 - “Draft and send the follow-up” → retrieve facts and style separately, create a draft,
   then treat sending as a separate exact approval.
 - “They have not answered” → confirm last outbound contact and promised interval,
