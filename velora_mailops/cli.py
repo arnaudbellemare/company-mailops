@@ -269,7 +269,12 @@ def command_relationship_update(args: argparse.Namespace) -> int:
 
 def command_cases(args: argparse.Namespace) -> int:
     state = StateStore(args.db)
-    if args.status:
+    if args.reply_state:
+        rows = state.rows(
+            "SELECT * FROM cases WHERE reply_state=? ORDER BY updated_at DESC LIMIT ?",
+            (args.reply_state, args.limit),
+        )
+    elif args.status:
         rows = state.rows("SELECT * FROM cases WHERE status=? ORDER BY updated_at DESC LIMIT ?", (args.status, args.limit))
     else:
         rows = state.rows("SELECT * FROM cases ORDER BY updated_at DESC LIMIT ?", (args.limit,))
@@ -1188,6 +1193,11 @@ def parser() -> argparse.ArgumentParser:
     relationship_update.set_defaults(func=command_relationship_update)
     cases = sub.add_parser("cases", help="List conversation-level operational cases")
     cases.add_argument("--status", choices=["action_needed", "waiting", "reference", "done"])
+    cases.add_argument(
+        "--reply-state",
+        choices=["needs_reply", "internal_action", "waiting_external", "no_reply_needed", "resolved", "needs_review"],
+        help="Filter by operational reply responsibility; independent from read/unread",
+    )
     cases.add_argument("--limit", type=int, default=100)
     cases.set_defaults(func=command_cases)
     memory = sub.add_parser("memory-search", help="Search redacted Inbox and Sent correspondence context")

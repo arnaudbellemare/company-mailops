@@ -57,7 +57,7 @@ Never combine new capabilities on their first production run.
 
 ## Daily operation
 
-1. Run Graph ingestion in the approved mode.
+1. Run cursor-based `mail-sync` ingestion in the approved mode.
 2. Review `Needs Review`, payment exceptions, safety items, and legal deadlines first.
 3. Review each `Draft Ready` message against the thread and Beads issue.
 4. Send manually from Outlook after approval.

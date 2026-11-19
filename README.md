@@ -34,6 +34,7 @@ commitments always require human approval.
 - `docs/document-evidence-workspace.md` — Outlook/CRM document identity, secure previews, local cited extraction, exact review, and Extend UI adaptation.
 - `docs/funding-radar.md` — daily read-only radar over Québec/Canada/Montréal public funding, tenders (SEAO, CanadaBuys), programs, tax credits, and events, scored against the company profile; `funding-ask` answers "what can we apply for today?".
 - `docs/obligations-ledger.md` — the obligations ledger (payments, documents owed, renewals, decisions, applications, statutory dates) with owner, evidence, and consequence, and the daily at-risk brief that drives what the operator chases.
+- `docs/maintenance-dispatch.md` — maintenance review, evidence-linked decisions and outcomes, and optional ManagerSyndicat context.
 - `docs/verification-pack.md` — monthly board verification pack (deposits, condo fees, UpperBee, insurance/claims, maintenance, budget) with a numbered evidence index, receipts, and the AGA annual roll-up.
 - `skills/` — reusable Operations Manager, Finance Controller, Maintenance Dispatcher, Field Sales, Funding Radar, and Obligations Ledger agent contracts.
 - `templates/reply-playbook.md` — reusable French and English response patterns.
@@ -78,7 +79,8 @@ uninstall commands.
 The local Kanban dashboard for email Beads tasks is available at
 `http://127.0.0.1:8765` when `com.gestionvelora.mailops.kanban` is running.
 
-For continuous macOS shadow operation, `scripts/run_mailops.sh` supplies the non-secret
-tenant/client configuration, retrieves the client secret from Keychain through the runtime,
-and is invoked by the read-only `config/launchd/` jobs. No scheduled job enables mailbox
-writes. Review seven days with `shadow-review` before activating capabilities individually.
+For continuous macOS shadow operation, the `config/launchd/` sync job supplies the non-secret
+tenant/client configuration and invokes `scripts/run_mailops.sh`, which retrieves the client
+secret from Keychain through the runtime. The scheduled path uses cursor-based `mail-sync` and
+enables no mailbox writes. Review seven days with `shadow-review` before activating capabilities
+individually.

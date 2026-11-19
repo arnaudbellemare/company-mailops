@@ -9,6 +9,7 @@ from .database import StateStore
 from .drafts import DraftGenerator, template_for
 from .models import Classification, EmailAddress, EmailMessage, RequestType, Topic
 from .privacy import redact
+from .reply_state import decide_reply_state
 from .tasks import due_date
 from .retrieval import HybridCorrespondenceRetriever, OllamaEmbeddingClient
 
@@ -133,18 +134,29 @@ class BusinessMemory:
             self.state.upsert_entity(key, "project", project.title(), message.id)
 
         case_key = self._case_key(message, classification)
-        if message.is_outbound:
-            status = "waiting"
-        elif classification.actionable:
-            status = "action_needed"
-        else:
-            status = "reference"
         participant = next((x.address for x in participants if x.address != "info@gestionvelora.com"), "")
+        existing = self.state.case_for_conversation(message.conversation_id)
+        if not existing:
+            rows = self.state.rows("SELECT * FROM cases WHERE case_key=?", (case_key,))
+            existing = rows[0] if rows else None
         deadline = due_date(message, classification).isoformat() if classification.actionable else None
+        reply = decide_reply_state(
+            message,
+            classification,
+            previous=existing,
+            participant=participant,
+            reply_due_at=deadline or "",
+        )
         self.state.upsert_case(
             case_key, message.conversation_id, normalize_subject(message.subject), classification.topic.value,
-            classification.request_type.value, status, deadline, message.id, classification.confidence,
+            classification.request_type.value, reply.legacy_status, deadline, message.id, classification.confidence,
             direction, participant, occurred_at=message.received_at.isoformat(),
+            reply_state=reply.state.value,
+            reply_state_reason=reply.reason,
+            response_expected=reply.response_expected,
+            expected_response=reply.expected_response,
+            reply_due_at=reply.reply_due_at,
+            follow_up_at=reply.follow_up_at,
         )
         routing = {
             RequestType.PAYMENT: ("finance", "Invoice or payment workflow"),
@@ -174,6 +186,17 @@ class BusinessMemory:
             "Arnaud Bellemare" if message.is_outbound else (message.sender.name or message.sender.address),
             "outlook_message", message.id, occurred_at=message.received_at.isoformat(),
             metadata={"direction": direction, "topic": classification.topic.value},
+        )
+        self.state.record_case_activity(
+            case_key, "workflow.reply_state", "Reply responsibility updated",
+            "{} · {}".format(reply.state.value, reply.reason),
+            "MailOps", "reply_state", message.id, occurred_at=message.received_at.isoformat(),
+            metadata={
+                "reply_state": reply.state.value,
+                "response_expected": reply.response_expected,
+                "waiting_for": reply.waiting_for,
+                "follow_up_at": reply.follow_up_at,
+            },
         )
         self.state.record_case_activity(
             case_key, "automation.classified", "MailOps classified message",

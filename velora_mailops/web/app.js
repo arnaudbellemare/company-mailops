@@ -914,6 +914,17 @@
 
   function cardSignals(card) {
     const signals = [];
+    const replyLabels = {
+      needs_reply: "Reply needed",
+      internal_action: "Internal action",
+      waiting_external: "Waiting externally",
+      no_reply_needed: "No reply needed",
+      resolved: "Resolved",
+      needs_review: "Reply state review",
+    };
+    if (card.dispatch_signal) signals.push(`<span class="signal-chip is-urgent">Urgence possible · à vérifier</span>`);
+    if (card.mail.is_read === false) signals.push(`<span class="signal-chip is-unread">Unread</span>`);
+    if (card.case.reply_state) signals.push(`<span class="signal-chip is-reply-state">${escapeHtml(replyLabels[card.case.reply_state] || card.case.reply_state.replaceAll("_", " "))}</span>`);
     if (card.priority <= 1) signals.push(`<span class="signal-chip ${card.priority === 0 ? "is-urgent" : "is-priority"}">${priorityMeta[card.priority]}</span>`);
     if (card.invoice.state) signals.push(`<span class="signal-chip is-invoice">${escapeHtml(card.invoice.state)} · #${escapeHtml(card.invoice.number || "invoice")}</span>`);
     if (card.recommendation.missing_facts.length) signals.push(`<span class="signal-chip">${card.recommendation.missing_facts.length} missing facts</span>`);
@@ -2737,6 +2748,46 @@
     return values.map((value, index) => `<div class="tree-cell ${index === 0 || index === 3 ? "is-wide" : ""}">${escapeHtml(value)}</div>`).join("") || `<div class="empty-column">No context tags yet</div>`;
   }
 
+  function dispatchHtml(card) {
+    const dispatch = state.detail?.dispatch;
+    if (!dispatch || !["contractor", "safety"].includes(dispatch.case.request_type) && card.assignment.squad_id !== "maintenance" && !card.dispatch_signal) return "";
+    const options = (values) => values.map(([value, label]) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`).join("");
+    const actionLabels = { ask: "Demander une précision", remote_guidance: "Conseil à réviser", dispatch: "Faire intervenir un professionnel", escalate: "Escalader", wait: "Attendre" };
+    const outcomeLabels = { resolved: "Résolu", unresolved: "Non résolu", duplicate: "Doublon", not_confirmed: "Non confirmé" };
+    const history = dispatch.history.map((entry) => `<li><strong>${escapeHtml(entry.type === "decision" ? `Décision · ${actionLabels[entry.data.action] || entry.data.action}` : `Résultat · ${outcomeLabels[entry.data.outcome] || entry.data.outcome}`)}</strong><small>${escapeHtml(entry.data.reason || entry.data.finding)} · ${escapeHtml(entry.data.source || entry.data.evidence)} · ${escapeHtml(entry.data.actor)} · ${formatDate(entry.created_at, true)}</small></li>`).join("");
+    return `<section class="analysis-card dispatch-card"><div class="analysis-head"><h3>Dispatch · entretien</h3><span>Révision humaine</span></div>
+      <p><strong>Suggestion à vérifier :</strong> ${escapeHtml(dispatch.recommendation.reason)}</p>
+      ${dispatch.recommendation.options.length ? `<ul class="dispatch-options">${dispatch.recommendation.options.map((option) => `<li>${escapeHtml(option)}</li>`).join("")}</ul>` : ""}
+      <p class="dispatch-note">${dispatch.limitations.map(escapeHtml).join(" ")}</p>
+      <p><strong>Sources :</strong> ${dispatch.sources.length ? dispatch.sources.map((source) => safeUrl(source.web_link) ? `<a href="${escapeHtml(source.web_link)}" target="_blank" rel="noreferrer">${escapeHtml(source.subject || source.message_id)}</a>` : escapeHtml(source.subject || source.message_id)).join(" · ") : "Aucun message lié"}</p>
+      ${dispatch.related_episodes.length ? `<details><summary>Décisions antérieures · même immeuble et système (${dispatch.related_episodes.length})</summary><ul class="participant-list">${dispatch.related_episodes.map((item) => `<li><strong>${escapeHtml(item.case_key)}</strong><small>${escapeHtml(item.decision.reason)} · ${formatDate(item.created_at, true)}</small>${item.latest_outcome ? `<small>Résultat associé : ${escapeHtml(outcomeLabels[item.latest_outcome.data.outcome] || item.latest_outcome.data.outcome)} · ${escapeHtml(item.latest_outcome.data.finding)}</small>` : ""}</li>`).join("")}</ul><p class="dispatch-note">Rapprochement fondé sur les identifiants saisis par les responsables; la relation avec le cas actuel reste à confirmer.</p></details>` : ""}
+      <details><summary>Pièces jointes observées (${dispatch.attachments.length})</summary><ul class="participant-list">${dispatch.attachments.map((item) => `<li>${escapeHtml(item.file_name || "Pièce jointe")}<small>${escapeHtml(item.verified_content_type || item.reported_content_type || "Type non vérifié")} · ${escapeHtml(item.reconciliation_status)}</small></li>`).join("") || "<li>Aucune pièce jointe enregistrée dans cette vue.</li>"}</ul><p class="dispatch-note">Métadonnées seulement. Consultez le message original ou Documents pour examiner les fichiers; une absence ici ne prouve pas qu’aucune pièce jointe n’existe.</p></details>
+      <details><summary>Consulter l’historique d’un immeuble</summary><form id="dispatchContext" class="dispatch-form">
+        <label>Identifiant ManagerSyndicat de l’immeuble<input name="building_id" required value="${escapeHtml(dispatch.default_building_id)}" placeholder="UUID de l’immeuble"></label>
+        <label>Identifiant de l’équipement (facultatif)<input name="asset_id" placeholder="UUID de l’équipement"></label>
+        <button class="primary-button" type="submit">Consulter l’historique</button>
+        <p class="dispatch-note">Choisissez un immeuble confirmé. Les dossiers affichés ne sont pas automatiquement liés à cette demande.</p>
+        <div id="dispatchContextResults" aria-live="polite"></div>
+      </form></details>
+      <details><summary>Consigner une décision</summary><form id="dispatchDecision" class="dispatch-form">
+        <label>Action<select name="action" required><option value="">Sélectionner…</option>${options([["ask","Demander une précision"],["remote_guidance","Conseil à réviser"],["dispatch","Faire intervenir un professionnel"],["escalate","Escalader"],["wait","Attendre"]])}</select></label>
+        <label>Système<select name="system" required>${options([["unknown","À confirmer"],["water","Eau"],["hvac","Chauffage / climatisation"],["other","Autre"]])}</select></label>
+        <label>Urgence évaluée<select name="urgency" required>${options([["unknown","À confirmer"],["routine","Courante"],["soon","Bientôt"],["urgent","Urgente"]])}</select></label>
+        <label>Situation observée<textarea name="observed_condition" placeholder="Faits connus; laisser vide si inconnu"></textarea></label>
+        <label>Immeuble (à confirmer)<input name="building"></label><label>Identifiant d’immeuble confirmé (facultatif)<input name="building_id" placeholder="UUID ManagerSyndicat"></label><label>Unité<input name="unit"></label>
+        <label>Accès et contraintes (facultatif)<input name="access"></label><label>Métier envisagé (facultatif)<input name="trade"></label><label>Responsabilité à confirmer (facultatif)<input name="responsibility"></label>
+        <label>Motif de la décision<textarea name="reason" required></textarea></label><label>Référence de la preuve<input name="source" required placeholder="Message, photo ou rapport"></label>
+        <label>Responsable de la décision<input name="actor" required></label><button class="primary-button" type="submit">Consigner la décision</button>
+      </form></details>
+      <details><summary>Consigner un résultat</summary>${dispatch.history.some((entry) => entry.type === "decision") ? `<form id="dispatchOutcome" class="dispatch-form">
+        <label>Décision associée<select name="decision_id" required>${dispatch.history.filter((entry) => entry.type === "decision").map((entry) => `<option value="${entry.id}">${escapeHtml(actionLabels[entry.data.action] || entry.data.action)} · ${escapeHtml(entry.data.reason)} · ${formatDate(entry.created_at, true)}</option>`).join("")}</select></label>
+        <label>Résultat<select name="outcome" required><option value="">Sélectionner…</option>${options([["resolved","Résolu"],["unresolved","Non résolu"],["duplicate","Doublon"],["not_confirmed","Non confirmé"]])}</select></label>
+        <label>Constat<textarea name="finding" required></textarea></label><label>Preuve du résultat<input name="evidence" required placeholder="Rapport, photo ou confirmation"></label>
+        <label>Entrepreneur (facultatif)<input name="contractor"></label><label>Coût (facultatif)<input name="cost"></label><label>Suivi nécessaire (facultatif)<input name="follow_up"></label><label>Responsable<input name="actor" required></label><button class="primary-button" type="submit">Consigner le résultat</button>
+      </form>` : `<p class="dispatch-note">Consignez d’abord une décision pour y associer le résultat.</p>`}</details><p class="dispatch-note">Ces enregistrements ne contactent personne et ne créent aucun mandat.</p>
+      <ul class="participant-list">${history || "<li>Aucune décision ou résultat enregistré.</li>"}</ul></section>`;
+  }
+
   function overviewHtml(card) {
     const confidence = Math.round(card.mail.confidence * 100);
     const readiness = Math.max(12, 100 - card.recommendation.missing_facts.length * 14);
@@ -2746,6 +2797,7 @@
     return `
       ${card.recommendation.approval_reasons.length ? `<div class="recommendation-note"><strong>Reviewer gates</strong><br>${card.recommendation.approval_reasons.map(escapeHtml).join(" ")}</div>` : ""}
       ${clientJourney}
+      ${dispatchHtml(card)}
       <section class="analysis-card"><div class="analysis-head"><h3>Case network</h3><span>${card.case.participants.length} people · ${evidence.length} precedents</span></div><div class="case-network">${networkHtml(card)}</div></section>
       <section class="analysis-card"><div class="analysis-head"><h3>Decision readiness</h3><span>${escapeHtml(card.recommendation.playbook_id || "No playbook selected")}</span></div><div class="signal-bars">
         ${bar("Classification confidence", confidence, `${confidence}%`)}
@@ -2821,6 +2873,34 @@
   function bindDetailActions() {
     const form = $("#assignmentForm");
     if (form) form.addEventListener("submit", saveAssignment);
+    const contextForm = $("#dispatchContext");
+    const loadDispatchContext = async (offset) => {
+      const card = currentCard();
+      if (!card) return;
+      const results = $("#dispatchContextResults");
+      results.textContent = "Chargement…";
+      try {
+        const data = await api(`/api/tasks/${encodeURIComponent(card.id)}/dispatch-context`, { method: "POST", body: JSON.stringify({ building_id: new FormData(contextForm).get("building_id"), asset_id: new FormData(contextForm).get("asset_id"), offset }) });
+        const groups = [["requests", "Demandes"], ["work_orders", "Travaux"], ["equipment", "Équipements"]];
+        results.innerHTML = `<p class="dispatch-note">Source : ${escapeHtml(data.source_label)}</p>` + groups.map(([key, label]) => `<div><strong>${escapeHtml(label)}</strong><ul class="participant-list">${data.pages[key].items.map((item) => `<li>${escapeHtml(item.subject || item.title || item.name || item.id)}<small>${escapeHtml(item.status || "")} · ${escapeHtml(item.id)}</small></li>`).join("") || "<li>Aucun résultat sur cette page.</li>"}</ul>${data.pages[key].has_more ? "<small>D’autres résultats existent.</small>" : ""}</div>`).join("") + (data.asset_history ? `<div><strong>Historique : ${escapeHtml(data.asset_history.asset.name)}</strong><ul class="participant-list">${data.asset_history.history.items.map((item) => `<li>${escapeHtml(item.description || item.maintenance_type || item.id)}<small>${escapeHtml(item.maintenance_date || "")} · ${escapeHtml(item.findings || "")}</small></li>`).join("") || "<li>Aucun entretien sur cette page.</li>"}</ul>${data.asset_history.history.hasMore ? "<small>D’autres entretiens existent.</small>" : ""}</div>` : "") + `<p class="dispatch-note">${data.limitations.map(escapeHtml).join(" ")}</p><div class="dispatch-page-controls">${offset > 0 ? `<button type="button" data-context-offset="${Math.max(0, offset - 25)}">Page précédente</button>` : ""}${Object.values(data.pages).some((page) => page.has_more) || data.asset_history?.history?.hasMore ? `<button type="button" data-context-offset="${offset + 25}">Page suivante</button>` : ""}</div>`;
+        results.querySelectorAll("[data-context-offset]").forEach((button) => button.addEventListener("click", () => loadDispatchContext(Number(button.dataset.contextOffset))));
+      } catch (error) { results.textContent = error.message; }
+     };
+    if (contextForm) contextForm.addEventListener("submit", (event) => { event.preventDefault(); void loadDispatchContext(0); });
+    [["#dispatchDecision", "decision"], ["#dispatchOutcome", "outcome"]].forEach(([selector, eventType]) => {
+      const dispatchForm = $(selector);
+      if (dispatchForm) dispatchForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const card = currentCard();
+        if (!card) return;
+        const payload = Object.fromEntries(new FormData(dispatchForm).entries());
+        try {
+          await api(`/api/tasks/${encodeURIComponent(card.id)}/dispatch`, { method: "POST", body: JSON.stringify({ ...payload, event_type: eventType }) });
+          toast(eventType === "decision" ? "Décision enregistrée" : "Résultat enregistré");
+          await loadDetail(card.id);
+        } catch (error) { toast(error.message); }
+      });
+    });
     $$(".alert-action").forEach((button) => button.addEventListener("click", () => updateAlert(button.dataset.alertId, button.dataset.status)));
   }
 

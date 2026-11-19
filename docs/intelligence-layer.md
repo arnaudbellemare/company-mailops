@@ -15,6 +15,8 @@ review candidates; only an operator can approve a playbook or consequential work
   notes, responsibilities, agreements, and special conditions.
 - `business_entities`: buildings, units, and projects linked to source messages.
 - `cases`: one operational record per Outlook conversation, invoice, or deposit. It stores owner,
+  reply responsibility independently from message read state, the state reason and triggering
+  message, last inbound/outbound timestamps, the exact response expected, and follow-up timing,
   deadline, current state, answer/waiting summary, and resolution evidence.
 - `case_messages` and `case_participants`: case chronology and people involved.
 - `messages.body_preview`: locally stored, redacted correspondence preview used for retrieval.

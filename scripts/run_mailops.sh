@@ -12,9 +12,9 @@ export PYTHONPATH="$ROOT"
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 if [[ "${1:-}" == "sync" || "${1:-}" == "backfill" ]]; then
-  [[ -n "$MAILBOX" ]] || { echo "MS_GRAPH_MAILBOX is required for legacy Graph sync" >&2; exit 78; }
-  [[ -n "${MS_GRAPH_TENANT_ID:-}" ]] || { echo "MS_GRAPH_TENANT_ID is required for legacy Graph sync" >&2; exit 78; }
-  [[ -n "${MS_GRAPH_CLIENT_ID:-}" ]] || { echo "MS_GRAPH_CLIENT_ID is required for legacy Graph sync" >&2; exit 78; }
+  [[ -n "$MAILBOX" ]] || { echo "MS_GRAPH_MAILBOX is required for Outlook sync" >&2; exit 78; }
+  [[ -n "${MS_GRAPH_TENANT_ID:-}" ]] || { echo "MS_GRAPH_TENANT_ID is required for Outlook sync" >&2; exit 78; }
+  [[ -n "${MS_GRAPH_CLIENT_ID:-}" ]] || { echo "MS_GRAPH_CLIENT_ID is required for Outlook sync" >&2; exit 78; }
 fi
 
 mkdir -p "$ROOT/var/log"
@@ -22,9 +22,9 @@ cd "$ROOT"
 
 case "${1:-}" in
   sync)
-    /usr/bin/python3 -m velora_mailops --db var/mailops.db graph-sync \
+    /usr/bin/python3 -m velora_mailops --db var/mailops.db mail-sync \
       --mailbox "$MAILBOX" --folders inbox sentitems --limit 100 \
-      --workspace "$BEADS_WORKSPACE" --beads-parent gvmail-p0x --create-tasks --summary-only
+      --workspace "$BEADS_WORKSPACE" --beads-parent gvmail-p0x --create-tasks
     # File new attachments onto their sender's client record as soon as the
     # sync that saw them finishes. Derived data for already-known clients only
     # (idempotent, audited); creating a NEW client stays an operator decision

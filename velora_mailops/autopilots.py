@@ -82,15 +82,25 @@ class AutopilotService:
         cutoff = (now - timedelta(hours=48)).isoformat()
         recent = (now - timedelta(days=30)).isoformat()
         rows = self.state.rows(
-            """SELECT c.case_key,c.title,c.waiting_for,MAX(cm.occurred_at) AS last_activity
+            """SELECT c.case_key,c.title,c.waiting_for,c.expected_response,c.follow_up_at,
+            MAX(cm.occurred_at) AS last_activity
             FROM cases c JOIN case_messages cm ON cm.case_key=c.case_key
             JOIN task_links tl ON (tl.dedupe_key=c.case_key
               OR tl.source_message_id IN (SELECT message_id FROM case_messages WHERE case_key=c.case_key))
-            WHERE c.status='waiting' AND tl.status!='closed' AND cm.occurred_at>=?
-            GROUP BY c.case_key HAVING MAX(cm.occurred_at)<=?""", (recent, cutoff),
+            WHERE c.reply_state='waiting_external' AND c.response_expected=1
+            AND tl.status!='closed' AND cm.occurred_at>=?
+            GROUP BY c.case_key
+            HAVING (c.follow_up_at!='' AND c.follow_up_at<=?)
+              OR (c.follow_up_at='' AND MAX(cm.occurred_at)<=?)""",
+            (recent, now.isoformat(), cutoff),
         )
         for row in rows:
-            yield {"case_key": row["case_key"], "dedupe_key": row["case_key"], "severity": "medium", "title": "Follow up: {}".format(row["title"]), "detail": "Waiting since {}{}".format(row["last_activity"], " for " + row["waiting_for"] if row["waiting_for"] else "")}
+            detail = "Waiting since {}{}".format(
+                row["last_activity"], " for " + row["waiting_for"] if row["waiting_for"] else "",
+            )
+            if row["expected_response"]:
+                detail += " · Expected: {}".format(row["expected_response"])
+            yield {"case_key": row["case_key"], "dedupe_key": row["case_key"], "severity": "medium", "title": "Follow up: {}".format(row["title"]), "detail": detail}
 
     def _invoices(self, now: datetime) -> Iterable[Dict[str, Any]]:
         recent = (now - timedelta(days=180)).isoformat()

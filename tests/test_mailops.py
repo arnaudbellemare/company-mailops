@@ -6,7 +6,7 @@ from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from velora_mailops.database import StateStore
+from velora_mailops.database import StateStore, now_iso
 from velora_mailops.drafts import DraftGenerator, TemplateLearning
 from velora_mailops.engine import EngineOptions, MailOperationsEngine, RuleProvisioner
 from velora_mailops.folders import FolderPlanner
@@ -804,6 +804,19 @@ class KanbanDashboardTests(StoreCase):
         self.assertEqual(board["agent_supervision"]["company"]["company_id"], "gestion-velora")
         self.assertEqual(len(board["agent_supervision"]["roles"]), 3)
 
+    def test_board_freshness_uses_latest_successful_sync_receipt(self):
+        service, _task_id = self._service()
+        completed_at = "2098-12-31T23:59:00+00:00"
+        with self.state.connect(immediate=True) as connection:
+            connection.execute(
+                """INSERT INTO mail_sync_runs(
+                run_id,company_id,provider,mailbox,folder,status,started_at,completed_at)
+                VALUES('freshness-run','gestion-velora','outlook','info@example.com',
+                'inbox','succeeded','2098-12-31T23:58:00+00:00',?)""",
+                (completed_at,),
+            )
+        self.assertEqual(service.board()["latest_mail_sync"], completed_at)
+
     def test_detail_combines_email_automation_and_assignment_activity(self):
         service, task_id = self._service()
         service.assign(task_id, {
@@ -851,6 +864,24 @@ class KanbanDashboardTests(StoreCase):
         self.assertEqual(card["related_beads"][0]["id"], task_id)
         service.move("legacy-email-task", "in_progress")
         self.assertEqual({item[0] for item in service.beads.moves}, {"legacy-email-task", task_id})
+
+    def test_unlinked_cards_do_not_inherit_empty_case_alerts(self):
+        service, _task_id = self._service()
+        service.beads.values.append({
+            "id": "unlinked-task", "title": "Unlinked", "description": "",
+            "status": "open", "priority": 4, "issue_type": "task", "labels": ["email"],
+            "due_at": "", "external_ref": "mailops:unlinked",
+        })
+        with self.state.connect(immediate=True) as connection:
+            connection.execute(
+                """INSERT INTO autopilot_alerts(
+                autopilot_id,case_key,dedupe_key,severity,title,detail,status,created_at,updated_at)
+                VALUES('test','','empty-case','medium','Legacy alert','No linked case','open',?,?)""",
+                (now_iso(), now_iso()),
+            )
+        card = next(item for item in service.board()["cards"] if item["id"] == "unlinked-task")
+        self.assertEqual(card["case"]["key"], "")
+        self.assertEqual(card["alerts"], [])
 
     def test_board_exposes_client_stage_for_crm_followup_bead(self):
         service, _ = self._service()

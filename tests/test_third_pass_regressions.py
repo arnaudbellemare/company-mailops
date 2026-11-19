@@ -118,12 +118,32 @@ class SemanticRetagSurvivesResyncTest(unittest.TestCase):
 
     def test_audit_reports_the_topic_actually_written(self):
         self._retag()
+        # Force a material change so the no-op audit suppression still emits
+        # one event whose snapshot must reflect the operator override.
+        self.message.is_read = True
         self.state.upsert_message(self.message, _classification("fallback-review"))
         latest = self.state.rows(
             """SELECT after_json FROM audit_events WHERE action='message.upsert'
                ORDER BY id DESC LIMIT 1"""
         )[0]
         self.assertIn("Invoices", str(latest["after_json"]))
+
+    def test_identical_resync_does_not_append_audit_but_read_change_does(self):
+        initial_count = self.state.rows(
+            "SELECT COUNT(*) AS count FROM audit_events WHERE action='message.upsert'"
+        )[0]["count"]
+        self.state.upsert_message(self.message, _classification("fallback-review"))
+        unchanged_count = self.state.rows(
+            "SELECT COUNT(*) AS count FROM audit_events WHERE action='message.upsert'"
+        )[0]["count"]
+        self.assertEqual(unchanged_count, initial_count)
+
+        self.message.is_read = True
+        self.state.upsert_message(self.message, _classification("fallback-review"))
+        changed_count = self.state.rows(
+            "SELECT COUNT(*) AS count FROM audit_events WHERE action='message.upsert'"
+        )[0]["count"]
+        self.assertEqual(changed_count, initial_count + 1)
 
 
 class MixedEmbeddingWidthTest(unittest.TestCase):
@@ -379,6 +399,22 @@ class LaunchdServiceConsistencyTest(unittest.TestCase):
         self.assertIn("/opt/homebrew/bin", runner_path)
         self.assertNotIn("/Users/", dashboard_path)
         self.assertEqual(runner_path, dashboard_path.replace("__MAILOPS_HOME__", "$HOME"))
+
+    def test_scheduled_sync_uses_cursor_path_and_has_graph_identity(self):
+        runner = (self.root / "scripts" / "run_mailops.sh").read_text(encoding="utf-8")
+        sync_branch = runner.split("  sync)", 1)[1].split("    ;;", 1)[0]
+        self.assertIn(" mail-sync \\", sync_branch)
+        self.assertNotIn(" graph-sync \\", sync_branch)
+        with open(self.root / "config" / "launchd" / "com.gestionvelora.mailops.sync.plist", "rb") as handle:
+            environment = plistlib.load(handle)["EnvironmentVariables"]
+        self.assertEqual(
+            set(environment),
+            {"MAILOPS_BEADS_WORKSPACE", "MS_GRAPH_TENANT_ID", "MS_GRAPH_CLIENT_ID", "MS_GRAPH_MAILBOX"},
+        )
+        self.assertEqual(environment["MAILOPS_BEADS_WORKSPACE"], "__MAILOPS_WORKSPACE__")
+        self.assertTrue(
+            all(environment[key].startswith("__MS_GRAPH_") for key in environment if key.startswith("MS_GRAPH_"))
+        )
 
 
 class ImmediateLockBoundTest(unittest.TestCase):

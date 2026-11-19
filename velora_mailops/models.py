@@ -32,6 +32,17 @@ class WorkflowState(str, Enum):
     DONE = "Done"
 
 
+class ReplyState(str, Enum):
+    """Conversation responsibility, independent from Outlook read/unread state."""
+
+    NEEDS_REPLY = "needs_reply"
+    INTERNAL_ACTION = "internal_action"
+    WAITING_EXTERNAL = "waiting_external"
+    NO_REPLY_NEEDED = "no_reply_needed"
+    RESOLVED = "resolved"
+    NEEDS_REVIEW = "needs_review"
+
+
 class InvoiceState(str, Enum):
     NONE = "none"
     UNPAID = "unpaid"

@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS messages (
     last_seen_at TEXT NOT NULL,
     source_folder TEXT NOT NULL DEFAULT 'inbox',
     is_read INTEGER NOT NULL DEFAULT 0,
+    read_state_known INTEGER NOT NULL DEFAULT 0,
     body_preview TEXT NOT NULL DEFAULT '',
     language TEXT NOT NULL DEFAULT 'en',
     recipients_json TEXT NOT NULL DEFAULT '[]'
@@ -137,6 +138,16 @@ CREATE TABLE IF NOT EXISTS cases (
     waiting_for TEXT NOT NULL,
     resolution_evidence TEXT NOT NULL,
     confidence REAL NOT NULL,
+    reply_state TEXT NOT NULL DEFAULT 'no_reply_needed',
+    reply_state_reason TEXT NOT NULL DEFAULT '',
+    reply_state_at TEXT NOT NULL DEFAULT '',
+    reply_state_message_id TEXT NOT NULL DEFAULT '',
+    response_expected INTEGER NOT NULL DEFAULT 0,
+    expected_response TEXT NOT NULL DEFAULT '',
+    reply_due_at TEXT NOT NULL DEFAULT '',
+    follow_up_at TEXT NOT NULL DEFAULT '',
+    last_inbound_at TEXT NOT NULL DEFAULT '',
+    last_outbound_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -1626,6 +1637,53 @@ CREATE INDEX IF NOT EXISTS mail_message_tombstones_run
 """
 
 
+REPLY_RESPONSIBILITY_SCHEMA_MIGRATION_13 = """
+-- Add message read-state provenance and conversation-level reply responsibility.
+-- The migration runner adds columns conditionally because migration 12 already
+-- introduced messages.is_read in databases using cursor-based mail sync.
+UPDATE cases SET
+    reply_state=CASE status
+        WHEN 'action_needed' THEN 'needs_reply'
+        WHEN 'waiting' THEN 'waiting_external'
+        WHEN 'done' THEN 'resolved'
+        ELSE 'no_reply_needed'
+    END,
+    reply_state_reason='Migrated from legacy case status',
+    reply_state_at=COALESCE((
+        SELECT MAX(cm.occurred_at) FROM case_messages cm WHERE cm.case_key=cases.case_key
+    ),updated_at),
+    reply_state_message_id=last_message_id,
+    response_expected=CASE WHEN status='waiting' THEN 1 ELSE 0 END,
+    last_inbound_at=COALESCE((
+        SELECT MAX(cm.occurred_at) FROM case_messages cm
+        WHERE cm.case_key=cases.case_key AND cm.direction='inbound'
+    ),''),
+    last_outbound_at=COALESCE((
+        SELECT MAX(cm.occurred_at) FROM case_messages cm
+        WHERE cm.case_key=cases.case_key AND cm.direction='outbound'
+    ),'');
+CREATE INDEX IF NOT EXISTS cases_reply_responsibility
+ON cases(reply_state,follow_up_at,reply_due_at);
+CREATE INDEX IF NOT EXISTS messages_unread
+ON messages(source_folder,read_state_known,is_read,received_at);
+"""
+
+
+LEGACY_WAITING_REVIEW_SCHEMA_MIGRATION_14 = """
+-- A legacy `waiting` column did not record what reply was expected or when to
+-- follow up. Do not present those ambiguous rows as verified external waits.
+-- Preserve their participant and timeline evidence, but route them to review.
+UPDATE cases SET
+    reply_state='needs_review',
+    reply_state_reason='Legacy waiting state lacks an explicit response expectation or follow-up date',
+    response_expected=0
+WHERE reply_state='waiting_external'
+  AND reply_state_reason='Migrated from legacy case status'
+  AND (TRIM(COALESCE(expected_response,''))=''
+       OR TRIM(COALESCE(follow_up_at,''))='');
+"""
+
+
 # Version 15, not 13: an in-flight change elsewhere already claims 13 and 14.
 # Approvals get a deadline. Requests still pending or approved when this runs get
 # one day from now, so nothing already in flight is cut off instantly.
@@ -1647,6 +1705,20 @@ UPDATE crm_tool_executions
 """
 
 
+MAINTENANCE_DISPATCH_SCHEMA_MIGRATION_20 = """
+CREATE TABLE maintenance_dispatch_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id TEXT NOT NULL REFERENCES companies(company_id),
+    case_key TEXT NOT NULL REFERENCES cases(case_key),
+    event_type TEXT NOT NULL CHECK(event_type IN ('decision', 'outcome')),
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX maintenance_dispatch_case_history
+ON maintenance_dispatch_events(company_id, case_key, event_id);
+"""
+
+
 SCHEMA_MIGRATIONS = (
     (1, "canonical-sales-model", SALES_SCHEMA_MIGRATION_1),
     (2, "conversational-mcp-executions", MCP_SCHEMA_MIGRATION_2),
@@ -1660,7 +1732,10 @@ SCHEMA_MIGRATIONS = (
     (10, "obligations-ledger", OBLIGATIONS_SCHEMA_MIGRATION_10),
     (11, "monthly-verification-packs", VERIFICATION_PACK_SCHEMA_MIGRATION_11),
     (12, "cursor-based-mail-sync", MAIL_SYNC_SCHEMA_MIGRATION_12),
+    (13, "reply-responsibility-state", REPLY_RESPONSIBILITY_SCHEMA_MIGRATION_13),
+    (14, "legacy-waiting-needs-review", LEGACY_WAITING_REVIEW_SCHEMA_MIGRATION_14),
     (15, "approval-expiry-and-crm-settlement", APPROVAL_EXPIRY_AND_CRM_SETTLEMENT_MIGRATION_15),
+    (20, "maintenance-dispatch-episodes", MAINTENANCE_DISPATCH_SCHEMA_MIGRATION_20),
 )
 
 
@@ -1944,6 +2019,39 @@ class StateStore:
                         "ALTER TABLE messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0"
                     )
                 connection.executescript(sql)
+            elif version == 13:
+                message_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(messages)").fetchall()
+                }
+                if "is_read" not in message_columns:
+                    connection.execute(
+                        "ALTER TABLE messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "read_state_known" not in message_columns:
+                    connection.execute(
+                        "ALTER TABLE messages ADD COLUMN read_state_known INTEGER NOT NULL DEFAULT 0"
+                    )
+                case_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(cases)").fetchall()
+                }
+                case_column_definitions = {
+                    "reply_state": "TEXT NOT NULL DEFAULT 'no_reply_needed'",
+                    "reply_state_reason": "TEXT NOT NULL DEFAULT ''",
+                    "reply_state_at": "TEXT NOT NULL DEFAULT ''",
+                    "reply_state_message_id": "TEXT NOT NULL DEFAULT ''",
+                    "response_expected": "INTEGER NOT NULL DEFAULT 0",
+                    "expected_response": "TEXT NOT NULL DEFAULT ''",
+                    "reply_due_at": "TEXT NOT NULL DEFAULT ''",
+                    "follow_up_at": "TEXT NOT NULL DEFAULT ''",
+                    "last_inbound_at": "TEXT NOT NULL DEFAULT ''",
+                    "last_outbound_at": "TEXT NOT NULL DEFAULT ''",
+                }
+                for column, definition in case_column_definitions.items():
+                    if column not in case_columns:
+                        connection.execute(
+                            "ALTER TABLE cases ADD COLUMN {} {}".format(column, definition)
+                        )
+                connection.executescript(sql)
             else:
                 connection.executescript(sql)
             connection.execute(
@@ -2097,31 +2205,67 @@ class StateStore:
         return str(override["topic"]), str(override["rule_id"])
 
     def upsert_message(self, message: EmailMessage, classification: Classification) -> bool:
+        workflow = sorted(x.value for x in classification.workflow)
         with self.connect() as connection:
             previous = connection.execute("SELECT * FROM messages WHERE id=?", (message.id,)).fetchone()
             topic, rule_id = self._effective_topic(connection, message, classification)
+            audit_after = {
+                "body_hash": message.body_hash,
+                "topic": topic,
+                "workflow": workflow,
+                "categories": list(message.categories),
+                "confidence": classification.confidence,
+                "rule": rule_id,
+                "task_key": classification.task_key,
+                "web_link": message.web_link,
+                "source_folder": message.source_folder,
+                "is_read": bool(message.is_read),
+                "language": classification.language.value,
+                "recipients": sorted({
+                    recipient.address for recipient in message.recipients if recipient.address
+                }),
+                "has_attachments": bool(message.has_attachments),
+                "sender_name": str(message.sender.name or "")[:120],
+            }
+            audit_before = {}
+            if previous:
+                audit_before = {
+                    "body_hash": str(previous["body_hash"]),
+                    "topic": str(previous["topic"]),
+                    "workflow": json.loads(previous["workflow_json"] or "[]"),
+                    "categories": json.loads(previous["categories_json"] or "[]"),
+                    "confidence": float(previous["confidence"]),
+                    "rule": str(previous["rule_id"]),
+                    "task_key": str(previous["task_key"]),
+                    "web_link": str(previous["web_link"]),
+                    "source_folder": str(previous["source_folder"]),
+                    "is_read": bool(previous["is_read"]),
+                    "language": str(previous["language"]),
+                    "recipients": json.loads(previous["recipients_json"] or "[]"),
+                    "has_attachments": bool(previous["has_attachments"]),
+                    "sender_name": str(previous["sender_name"] or ""),
+                }
             payload = (
                 message.id, message.stable_identity, message.conversation_id, message.received_at.isoformat(),
                 message.sender.address, message.subject, message.body_hash, topic,
-                json.dumps(sorted(x.value for x in classification.workflow)), json.dumps(message.categories), classification.confidence,
+                json.dumps(workflow), json.dumps(message.categories), classification.confidence,
                 rule_id, classification.task_key, message.web_link, now_iso(), message.source_folder,
-                int(message.is_read),
+                int(message.is_read), 1,
                 redact(message.body_preview[:2000]), classification.language.value,
                 json.dumps(sorted({recipient.address for recipient in message.recipients if recipient.address})),
                 int(message.has_attachments),
                 redact(str(message.sender.name or "")[:120]),
             )
             connection.execute(
-                """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,task_key,web_link,last_seen_at,source_folder,is_read,body_preview,language,recipients_json,has_attachments,sender_name)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET body_hash=excluded.body_hash,topic=excluded.topic,workflow_json=excluded.workflow_json,categories_json=excluded.categories_json,confidence=excluded.confidence,rule_id=excluded.rule_id,task_key=excluded.task_key,web_link=excluded.web_link,last_seen_at=excluded.last_seen_at,source_folder=excluded.source_folder,is_read=excluded.is_read,body_preview=excluded.body_preview,language=excluded.language,recipients_json=excluded.recipients_json,has_attachments=excluded.has_attachments,sender_name=CASE WHEN excluded.sender_name<>'' THEN excluded.sender_name ELSE messages.sender_name END""",
+                """INSERT INTO messages(id,stable_identity,conversation_id,received_at,sender,subject,body_hash,topic,workflow_json,categories_json,confidence,rule_id,task_key,web_link,last_seen_at,source_folder,is_read,read_state_known,body_preview,language,recipients_json,has_attachments,sender_name)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET body_hash=excluded.body_hash,topic=excluded.topic,workflow_json=excluded.workflow_json,categories_json=excluded.categories_json,confidence=excluded.confidence,rule_id=excluded.rule_id,task_key=excluded.task_key,web_link=excluded.web_link,last_seen_at=excluded.last_seen_at,source_folder=excluded.source_folder,is_read=excluded.is_read,read_state_known=1,body_preview=excluded.body_preview,language=excluded.language,recipients_json=excluded.recipients_json,has_attachments=excluded.has_attachments,sender_name=CASE WHEN excluded.sender_name<>'' THEN excluded.sender_name ELSE messages.sender_name END""",
                 payload,
             )
-        self.record_audit(
-            "message.upsert", "message", message.id,
-            dict(previous) if previous else {},
-            {"topic": topic, "workflow": sorted(x.value for x in classification.workflow), "rule": rule_id},
-        )
+        if audit_before != audit_after:
+            self.record_audit(
+                "message.upsert", "message", message.id, audit_before, audit_after,
+            )
         return previous is None or previous["body_hash"] != message.body_hash
 
     def task_link(self, dedupe_key: str) -> Optional[Dict[str, Any]]:
@@ -2500,35 +2644,74 @@ class StateStore:
         direction: str,
         participant: str,
         occurred_at: Optional[str] = None,
+        reply_state: str = "no_reply_needed",
+        reply_state_reason: str = "",
+        response_expected: bool = False,
+        expected_response: str = "",
+        reply_due_at: str = "",
+        follow_up_at: str = "",
     ) -> None:
         timestamp = now_iso()
-        waiting_for = participant if status == "waiting" else ""
+        event_at = occurred_at or timestamp
+        waiting_for = participant if reply_state == "waiting_external" else ""
         answered = "Outbound response recorded" if direction == "outbound" else ""
+        last_inbound_at = event_at if direction == "inbound" else ""
+        last_outbound_at = event_at if direction == "outbound" else ""
         with self.connect() as connection:
             connection.execute(
                 """INSERT INTO cases(
                 case_key,conversation_id,title,topic,request_type,status,owner,deadline,
                 original_message_id,last_message_id,answered_summary,waiting_for,resolution_evidence,
-                confidence,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,'Gestion Velora',?,?,?,?,?,'',?,?,?)
+                confidence,created_at,updated_at,reply_state,reply_state_reason,reply_state_at,
+                reply_state_message_id,response_expected,expected_response,reply_due_at,follow_up_at,
+                last_inbound_at,last_outbound_at)
+                VALUES(?,?,?,?,?,?,'Gestion Velora',?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(case_key) DO UPDATE SET
                 title=excluded.title,topic=excluded.topic,request_type=excluded.request_type,
                 status=CASE
                     WHEN cases.status='done' THEN cases.status
+                    WHEN excluded.reply_state_at<cases.reply_state_at THEN cases.status
                     WHEN excluded.status='reference' AND cases.status!='reference' THEN cases.status
                     ELSE excluded.status
                 END,
-                deadline=COALESCE(cases.deadline,excluded.deadline),last_message_id=excluded.last_message_id,
+                deadline=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN COALESCE(excluded.deadline,cases.deadline) ELSE cases.deadline END,
+                last_message_id=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN excluded.last_message_id ELSE cases.last_message_id END,
                 answered_summary=CASE WHEN excluded.answered_summary!='' THEN excluded.answered_summary ELSE cases.answered_summary END,
-                waiting_for=excluded.waiting_for,confidence=excluded.confidence,updated_at=excluded.updated_at""",
+                waiting_for=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN excluded.waiting_for ELSE cases.waiting_for END,
+                confidence=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN excluded.confidence ELSE cases.confidence END,
+                reply_state=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN excluded.reply_state ELSE cases.reply_state END,
+                reply_state_reason=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN excluded.reply_state_reason ELSE cases.reply_state_reason END,
+                reply_state_at=MAX(cases.reply_state_at,excluded.reply_state_at),
+                reply_state_message_id=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN excluded.reply_state_message_id ELSE cases.reply_state_message_id END,
+                response_expected=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN excluded.response_expected ELSE cases.response_expected END,
+                expected_response=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN excluded.expected_response ELSE cases.expected_response END,
+                reply_due_at=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN excluded.reply_due_at ELSE cases.reply_due_at END,
+                follow_up_at=CASE WHEN excluded.reply_state_at>=cases.reply_state_at
+                    THEN excluded.follow_up_at ELSE cases.follow_up_at END,
+                last_inbound_at=MAX(cases.last_inbound_at,excluded.last_inbound_at),
+                last_outbound_at=MAX(cases.last_outbound_at,excluded.last_outbound_at),
+                updated_at=excluded.updated_at""",
                 (
                     case_key, conversation_id, redact(title), topic, request_type, status,
                     deadline, message_id, message_id, answered, waiting_for, confidence, timestamp, timestamp,
+                    reply_state, redact(reply_state_reason), event_at, message_id,
+                    int(response_expected), redact(expected_response), reply_due_at, follow_up_at,
+                    last_inbound_at, last_outbound_at,
                 ),
             )
             connection.execute(
                 "INSERT OR IGNORE INTO case_messages(case_key,message_id,direction,occurred_at) VALUES(?,?,?,?)",
-                (case_key, message_id, direction, occurred_at or timestamp),
+                (case_key, message_id, direction, event_at),
             )
             if participant:
                 connection.execute(

@@ -15,23 +15,40 @@ class ExecutiveDashboard:
         stale = (now - timedelta(days=3)).isoformat()
         active_cutoff = (now - timedelta(days=30)).isoformat()
         action_today = self.state.rows(
-            """SELECT c.case_key,c.title,c.topic,c.deadline,c.confidence FROM cases c
+            """SELECT c.case_key,c.title,c.topic,c.deadline,c.reply_due_at,c.reply_state,
+            c.reply_state_reason,c.confidence FROM cases c
             JOIN messages m ON m.id=c.last_message_id
-            WHERE c.status='action_needed' AND m.received_at>=?
-            ORDER BY COALESCE(c.deadline,c.updated_at),c.confidence LIMIT 50""",
+            WHERE c.reply_state IN ('needs_reply','internal_action','needs_review') AND m.received_at>=?
+            ORDER BY COALESCE(NULLIF(c.reply_due_at,''),c.deadline,c.updated_at),c.confidence LIMIT 50""",
             (active_cutoff,),
         )
+        needs_reply = [row for row in action_today if row["reply_state"] == "needs_reply"]
+        internal_action = [row for row in action_today if row["reply_state"] == "internal_action"]
         overdue = self.state.rows(
-            """SELECT c.case_key,c.title,c.deadline,c.owner FROM cases c
+            """SELECT c.case_key,c.title,c.deadline,c.reply_due_at,c.follow_up_at,
+            c.reply_state,c.owner FROM cases c
             JOIN messages m ON m.id=c.last_message_id
-            WHERE c.status NOT IN ('done','reference') AND c.deadline IS NOT NULL
-            AND c.deadline<? AND m.received_at>=? ORDER BY c.deadline LIMIT 50""",
-            (now.isoformat(), active_cutoff),
+            WHERE c.reply_state NOT IN ('resolved','no_reply_needed') AND m.received_at>=?
+            AND ((c.reply_state='waiting_external' AND c.follow_up_at!='' AND c.follow_up_at<?)
+              OR (c.reply_state!='waiting_external'
+                AND COALESCE(NULLIF(c.reply_due_at,''),c.deadline) IS NOT NULL
+                AND COALESCE(NULLIF(c.reply_due_at,''),c.deadline)<?))
+            ORDER BY COALESCE(NULLIF(c.follow_up_at,''),NULLIF(c.reply_due_at,''),c.deadline) LIMIT 50""",
+            (active_cutoff, now.isoformat(), now.isoformat()),
         )
+        waiting_followup_due = [row for row in overdue if row["reply_state"] == "waiting_external"]
         waiting = self.state.rows(
-            """SELECT c.case_key,c.title,c.waiting_for,c.updated_at FROM cases c
+            """SELECT c.case_key,c.title,c.waiting_for,c.expected_response,c.follow_up_at,
+            c.reply_state_reason,c.updated_at FROM cases c
             JOIN messages m ON m.id=c.last_message_id
-            WHERE c.status='waiting' AND m.received_at>=? ORDER BY c.updated_at LIMIT 50""",
+            WHERE c.reply_state='waiting_external' AND m.received_at>=?
+            ORDER BY COALESCE(NULLIF(c.follow_up_at,''),c.updated_at) LIMIT 50""",
+            (active_cutoff,),
+        )
+        unread = self.state.rows(
+            """SELECT id,subject,sender,received_at,web_link FROM messages
+            WHERE source_folder='inbox' AND read_state_known=1 AND is_read=0 AND received_at>=?
+            ORDER BY received_at DESC LIMIT 50""",
             (active_cutoff,),
         )
         invoices = self.state.rows(
@@ -40,12 +57,6 @@ class ExecutiveDashboard:
         review = self.state.rows(
             """SELECT id,subject,sender,topic,confidence,received_at FROM messages
             WHERE source_folder='inbox' AND confidence<0.70 AND received_at>=?
-            ORDER BY received_at DESC LIMIT 50""",
-            (active_cutoff,),
-        )
-        unread = self.state.rows(
-            """SELECT id,subject,sender,topic,confidence,received_at,task_key
-            FROM messages WHERE source_folder='inbox' AND is_read=0 AND received_at>=?
             ORDER BY received_at DESC LIMIT 50""",
             (active_cutoff,),
         )
@@ -64,29 +75,42 @@ class ExecutiveDashboard:
         )
         historical_unresolved = self.state.rows(
             """SELECT COUNT(*) AS count FROM cases c JOIN messages m ON m.id=c.last_message_id
-            WHERE c.status NOT IN ('done','reference') AND m.received_at<?""",
+            WHERE c.reply_state NOT IN ('resolved','no_reply_needed') AND m.received_at<?""",
             (active_cutoff,),
         )[0]["count"]
         action_count = self.state.rows(
             """SELECT COUNT(*) AS count FROM cases c JOIN messages m ON m.id=c.last_message_id
-            WHERE c.status='action_needed' AND m.received_at>=?""", (active_cutoff,)
+            WHERE c.reply_state IN ('needs_reply','internal_action','needs_review')
+            AND m.received_at>=?""", (active_cutoff,)
+        )[0]["count"]
+        needs_reply_count = self.state.rows(
+            """SELECT COUNT(*) AS count FROM cases c JOIN messages m ON m.id=c.last_message_id
+            WHERE c.reply_state='needs_reply' AND m.received_at>=?""", (active_cutoff,)
+        )[0]["count"]
+        internal_action_count = self.state.rows(
+            """SELECT COUNT(*) AS count FROM cases c JOIN messages m ON m.id=c.last_message_id
+            WHERE c.reply_state='internal_action' AND m.received_at>=?""", (active_cutoff,)
         )[0]["count"]
         overdue_count = self.state.rows(
             """SELECT COUNT(*) AS count FROM cases c JOIN messages m ON m.id=c.last_message_id
-            WHERE c.status NOT IN ('done','reference') AND c.deadline IS NOT NULL
-            AND c.deadline<? AND m.received_at>=?""", (now.isoformat(), active_cutoff)
+            WHERE c.reply_state NOT IN ('resolved','no_reply_needed') AND m.received_at>=?
+            AND ((c.reply_state='waiting_external' AND c.follow_up_at!='' AND c.follow_up_at<?)
+              OR (c.reply_state!='waiting_external'
+                AND COALESCE(NULLIF(c.reply_due_at,''),c.deadline) IS NOT NULL
+                AND COALESCE(NULLIF(c.reply_due_at,''),c.deadline)<?))""",
+            (active_cutoff, now.isoformat(), now.isoformat())
         )[0]["count"]
         waiting_count = self.state.rows(
             """SELECT COUNT(*) AS count FROM cases c JOIN messages m ON m.id=c.last_message_id
-            WHERE c.status='waiting' AND m.received_at>=?""", (active_cutoff,)
+            WHERE c.reply_state='waiting_external' AND m.received_at>=?""", (active_cutoff,)
+        )[0]["count"]
+        unread_count = self.state.rows(
+            """SELECT COUNT(*) AS count FROM messages WHERE source_folder='inbox'
+            AND read_state_known=1 AND is_read=0 AND received_at>=?""", (active_cutoff,)
         )[0]["count"]
         review_count = self.state.rows(
             """SELECT COUNT(*) AS count FROM messages WHERE source_folder='inbox'
             AND confidence<0.70 AND received_at>=?""", (active_cutoff,)
-        )[0]["count"]
-        unread_count = self.state.rows(
-            """SELECT COUNT(*) AS count FROM messages WHERE source_folder='inbox'
-            AND is_read=0 AND received_at>=?""", (active_cutoff,)
         )[0]["count"]
         draft_count = self.state.rows(
             """SELECT COUNT(*) AS count FROM recommendations r
@@ -114,8 +138,11 @@ class ExecutiveDashboard:
         return {
             "generated_at": now.isoformat(),
             "requires_action": action_today,
+            "needs_reply": needs_reply,
+            "internal_action": internal_action,
             "overdue_cases": overdue,
             "waiting_on_others": waiting,
+            "waiting_followup_due": waiting_followup_due,
             "unpaid_overdue_or_ambiguous_invoices": invoices,
             "recommendations_awaiting_feedback": draft_queue,
             "stale_tasks": stale_tasks,
@@ -124,9 +151,10 @@ class ExecutiveDashboard:
             "client_followups": client_followups,
             "counts": {
                 "requires_action": int(action_count), "overdue": int(overdue_count), "waiting": int(waiting_count),
+                "needs_reply": int(needs_reply_count), "internal_action": int(internal_action_count),
+                "unread": int(unread_count), "waiting_followup_due": len(waiting_followup_due),
                 "invoice_attention": len(invoices), "draft_review": int(draft_count),
                 "stale_tasks": len(stale_tasks), "low_confidence": int(review_count),
-                "unread": int(unread_count),
                 "historical_unresolved_backlog": int(historical_unresolved),
                 "client_followups": int(client_followup_count),
                 "client_followups_overdue": int(client_followup_overdue),
@@ -139,14 +167,16 @@ class ExecutiveDashboard:
         lines = [
             "# Gestion Velora Executive Inbox",
             "",
-            "- Action required: {}".format(counts["requires_action"]),
+            "- Needs a company reply: {}".format(counts["needs_reply"]),
+            "- Internal action after acknowledgement: {}".format(counts["internal_action"]),
             "- Overdue cases: {}".format(counts["overdue"]),
             "- Waiting on others: {}".format(counts["waiting"]),
+            "- Waiting follow-ups due: {}".format(counts["waiting_followup_due"]),
+            "- Unread messages (separate signal): {}".format(counts["unread"]),
             "- Invoices requiring attention: {}".format(counts["invoice_attention"]),
             "- Recommendations awaiting feedback: {}".format(counts["draft_review"]),
             "- Stale tasks: {}".format(counts["stale_tasks"]),
             "- Low-confidence messages: {}".format(counts["low_confidence"]),
-            "- Unread inbox messages (signal only): {}".format(counts["unread"]),
             "- Historical unresolved backlog (older than 30 days): {}".format(counts["historical_unresolved_backlog"]),
             "- Client follow-ups: {} ({} overdue)".format(counts["client_followups"], counts["client_followups_overdue"]),
             "",
@@ -162,7 +192,10 @@ class ExecutiveDashboard:
             lines.append("- {} — {} — due {}".format(case["case_key"], case["title"], case.get("deadline") or "not set"))
         lines.extend(["", "## Waiting on others"])
         for case in data["waiting_on_others"][:10]:
-            lines.append("- {} — waiting for {}".format(case["title"], case["waiting_for"] or "external reply"))
+            lines.append("- {} — waiting for {} — {}".format(
+                case["title"], case["waiting_for"] or "external reply",
+                case["expected_response"] or "response expected",
+            ))
         lines.extend(["", "## Invoice attention"])
         for invoice in data["unpaid_overdue_or_ambiguous_invoices"][:10]:
             lines.append("- Invoice {} — {} — {}".format(invoice["invoice_number"], invoice["customer"], invoice["state"]))

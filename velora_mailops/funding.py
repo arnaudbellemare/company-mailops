@@ -1268,7 +1268,7 @@ class FundingRadar:
         raise ValueError("Unsupported funding source kind: {}".format(kind))
 
     def _record_source_run(self, source: Dict[str, Any], started: str, status: str, meta: Dict[str, Any], count: int, new: int, updated: int, now: datetime) -> None:
-        completed = now_iso()
+        completed = now.isoformat()
         failure_count = 0 if status == "ok" else int(source.get("failure_count") or 0) + 1
         with self.state.connect(immediate=True) as connection:
             connection.execute(

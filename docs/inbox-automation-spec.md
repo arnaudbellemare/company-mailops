@@ -26,6 +26,21 @@ Add workflow categories:
 
 Topic and workflow state are independent. A message can be `Invoices + Unpaid + Task Created`.
 
+Read state and reply responsibility are also independent. `isRead` is retained as
+a message-level Outlook signal only. Each conversation case has one `reply_state`:
+
+- `needs_reply` — the latest actionable inbound message requires a company reply;
+- `internal_action` — an acknowledgement/reply was sent, but internal work remains;
+- `waiting_external` — the company explicitly requested a response from somebody else;
+- `no_reply_needed` — informational correspondence with no detected obligation;
+- `resolved` — resolution evidence was recorded;
+- `needs_review` — responsibility is ambiguous or classification confidence is below 0.70.
+
+Every transition records its triggering message, reason, last inbound/outbound timestamps,
+expected response, responsible party, reply due date, and follow-up date. A non-actionable
+acknowledgement does not clear an existing obligation. An outbound FYI, thank-you, or message
+that explicitly says no reply is required must not create a waiting case.
+
 ## 2. Deterministic sender rules
 
 | Match | Topic | Workflow behavior |
@@ -139,6 +154,9 @@ then enable only approved rules. Never auto-delete.
 
 Daily briefing:
 
+- unread messages as a separate, non-operational count;
+- cases needing a company reply;
+- cases with internal work after an acknowledgement;
 - new human requests;
 - overdue tasks and waiting threads past SLA;
 - invoice changes (issued, paid, overdue, mismatch);
