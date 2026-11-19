@@ -42,6 +42,20 @@ case "${1:-}" in
   followups)
     exec /usr/bin/python3 -m velora_mailops --db var/mailops.db followups
     ;;
+  dispatch)
+    # This job must be configured with reviewed launchd labels before install.
+    exec /usr/bin/python3 -m velora_mailops.dispatch --db var/mailops.db \
+      --agent-labels config/agent-wake-labels.json
+    ;;
+  receiver-operations|receiver-finance|receiver-maintenance)
+    case "$1" in
+      receiver-operations) RECIPIENT="operations-manager" ;;
+      receiver-finance) RECIPIENT="finance-controller" ;;
+      receiver-maintenance) RECIPIENT="maintenance-dispatcher" ;;
+    esac
+    exec /usr/bin/python3 -m velora_mailops.handoff_receiver --db var/mailops.db \
+      --recipient "$RECIPIENT" --output-dir var/handoff-reviews
+    ;;
   weekly)
     exec /usr/bin/python3 -m velora_mailops --db var/mailops.db weekly-summary
     ;;

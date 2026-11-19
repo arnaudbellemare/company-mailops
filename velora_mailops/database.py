@@ -1707,6 +1707,49 @@ UPDATE crm_tool_executions
 """
 
 
+RELIABILITY_SCHEMA_MIGRATION_16 = """
+CREATE TABLE IF NOT EXISTS invoice_source_events (
+    invoice_key TEXT NOT NULL, message_id TEXT NOT NULL, invoice_number TEXT NOT NULL,
+    customer TEXT NOT NULL, amount TEXT, observed_state TEXT NOT NULL,
+    occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL,
+    PRIMARY KEY(invoice_key,message_id)
+);
+CREATE TABLE IF NOT EXISTS agent_handoffs (
+    handoff_id TEXT PRIMARY KEY, version INTEGER NOT NULL DEFAULT 1,
+    case_key TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+    action TEXT NOT NULL, evidence_json TEXT NOT NULL, artifacts_json TEXT NOT NULL,
+    due_at TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL, acknowledged_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS handoff_recipient_status ON agent_handoffs(recipient,status,created_at);
+CREATE TABLE IF NOT EXISTS urgent_alerts (
+    message_id TEXT PRIMARY KEY, case_key TEXT NOT NULL, reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL
+);
+"""
+
+
+DISPATCH_SCHEMA_MIGRATION_17 = """
+CREATE TABLE IF NOT EXISTS dispatch_receipts (
+    event_key TEXT PRIMARY KEY, channel TEXT NOT NULL, dispatched_at TEXT NOT NULL
+);
+"""
+
+
+MAINTENANCE_DISPATCH_SCHEMA_MIGRATION_20 = """
+CREATE TABLE maintenance_dispatch_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id TEXT NOT NULL REFERENCES companies(company_id),
+    case_key TEXT NOT NULL REFERENCES cases(case_key),
+    event_type TEXT NOT NULL CHECK(event_type IN ('decision', 'outcome')),
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX maintenance_dispatch_case_history
+ON maintenance_dispatch_events(company_id, case_key, event_id);
+"""
+
+
 SCHEMA_MIGRATIONS = (
     (1, "canonical-sales-model", SALES_SCHEMA_MIGRATION_1),
     (2, "conversational-mcp-executions", MCP_SCHEMA_MIGRATION_2),
@@ -1723,6 +1766,9 @@ SCHEMA_MIGRATIONS = (
     (13, "reply-responsibility-state", REPLY_RESPONSIBILITY_SCHEMA_MIGRATION_13),
     (14, "legacy-waiting-needs-review", LEGACY_WAITING_REVIEW_SCHEMA_MIGRATION_14),
     (15, "approval-expiry-and-crm-settlement", APPROVAL_EXPIRY_AND_CRM_SETTLEMENT_MIGRATION_15),
+    (18, "invoice-evidence-and-handoffs", RELIABILITY_SCHEMA_MIGRATION_16),
+    (19, "dispatch-receipts", DISPATCH_SCHEMA_MIGRATION_17),
+    (20, "maintenance-dispatch-episodes", MAINTENANCE_DISPATCH_SCHEMA_MIGRATION_20),
 )
 
 
@@ -1775,9 +1821,13 @@ class StateStore:
         # database. Give SQLite a bounded opportunity to finish the active writer
         # instead of surfacing an immediate, operator-visible "database is locked".
         connection = sqlite3.connect(str(self.path), timeout=10.0)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA busy_timeout={}".format(_BUSY_TIMEOUT_MS))
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA busy_timeout={}".format(_BUSY_TIMEOUT_MS))
+        except Exception:
+            connection.close()
+            raise
         if immediate:
             # A transaction that SELECTs and then writes takes a read snapshot first
             # and only upgrades to a write on the INSERT. In WAL mode that upgrade
@@ -1822,9 +1872,11 @@ class StateStore:
                     # write-heavy schema rebuild that causes startup lock contention.
                     self._apply_schema_migrations(connection)
                     return
-        except sqlite3.OperationalError:
-            # Fresh (no tables yet) or momentarily locked: fall through and build.
-            pass
+        except sqlite3.OperationalError as exc:
+            # Only a fresh database needs schema initialization. Contention and
+            # I/O failures must not trigger write-heavy schema creation.
+            if "no such table" not in str(exc).lower():
+                raise
         with self.connect() as connection:
             connection.executescript(SCHEMA)
             timestamp = now_iso()
@@ -1964,6 +2016,17 @@ class StateStore:
                 "SELECT version,name,checksum,applied_at FROM schema_migrations ORDER BY version"
             ).fetchall()
         }
+        # These versions were applied by a separate integration, whose source SQL
+        # is not in this runtime. Preserve its exact historical records without
+        # claiming to create its schema on a new standalone database.
+        external = {
+            16: ("company-os-approval-mirror", "bc2972499203c8ac059545d158b51d5eaf1a1cad0d9f81a5c1f4f37f810b2841"),
+            17: ("company-os-record-outbox", "e8b56752095e14c5281b16cb8ea9c4b769c3ad94e021acd7e6a5eecb71f277f4"),
+        }
+        for version, (name, checksum) in external.items():
+            row = applied.get(version)
+            if row and (row["name"], row["checksum"]) != (name, checksum):
+                raise RuntimeError("External schema migration {} does not match the known history".format(version))
         for version, name, sql in SCHEMA_MIGRATIONS:
             checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
             previous = applied.get(version)
@@ -2193,7 +2256,7 @@ class StateStore:
 
     def upsert_message(self, message: EmailMessage, classification: Classification) -> bool:
         workflow = sorted(x.value for x in classification.workflow)
-        with self.connect() as connection:
+        with self.connect(immediate=True) as connection:
             previous = connection.execute("SELECT * FROM messages WHERE id=?", (message.id,)).fetchone()
             topic, rule_id = self._effective_topic(connection, message, classification)
             audit_after = {
@@ -2513,7 +2576,14 @@ class StateStore:
     def upsert_invoice(self, event: InvoiceEvent) -> InvoiceState:
         ignored = False
         previous: Dict[str, Any] = {}
-        with self.connect() as connection:
+        with self.connect(immediate=True) as connection:
+            connection.execute(
+                """INSERT INTO invoice_source_events(invoice_key,message_id,invoice_number,customer,amount,observed_state,occurred_at,recorded_at)
+                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(invoice_key,message_id) DO NOTHING""",
+                (event.key, event.message_id, event.invoice_number, event.customer,
+                 str(event.amount) if event.amount is not None else None, event.state.value,
+                 event.occurred_at.isoformat(), now_iso()),
+            )
             row = connection.execute("SELECT * FROM invoices WHERE invoice_key=?", (event.key,)).fetchone()
             previous = dict(row) if row else {}
             state = event.state

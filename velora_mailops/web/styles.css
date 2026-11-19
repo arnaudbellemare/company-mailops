@@ -1063,3 +1063,19 @@ button.docket-cell:hover { background: var(--control); }
 .obligation-signals { border-top: 1px solid var(--rule); padding: 12px 18px; font-size: 11px; color: var(--ink-secondary); }
 .obligation-signals li { margin-bottom: 3px; }
 .obligation-events { font-size: 11px; color: var(--ink-secondary); }
+
+.dispatch-card { display: grid; gap: 12px; }
+.dispatch-card p { margin: 0; line-height: 1.5; }
+.dispatch-card details { border-top: 1px solid var(--rule-strong); padding-top: 10px; }
+.dispatch-card summary { cursor: pointer; font-weight: 600; }
+.dispatch-note { color: var(--ink-secondary); font-size: 12px; }
+.dispatch-form { display: grid; gap: 10px; padding-top: 12px; }
+.dispatch-form label { display: grid; gap: 5px; font-size: 12px; font-weight: 600; }
+.dispatch-form :is(input,select,textarea) { width: 100%; min-height: 36px; padding: 8px; border: 1px solid var(--rule-strong); border-radius: 3px; background: var(--sheet); color: var(--ink); font: inherit; }
+.dispatch-form textarea { min-height: 64px; resize: vertical; }
+.dispatch-form button { justify-self: start; }
+
+.dispatch-options { margin: 0; padding-left: 18px; line-height: 1.5; }
+
+.dispatch-page-controls { display: flex; gap: 8px; margin-top: 10px; }
+.dispatch-page-controls button { padding: 7px 10px; border: 1px solid var(--rule-strong); background: var(--sheet); color: var(--ink); border-radius: 3px; cursor: pointer; }

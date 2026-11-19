@@ -95,7 +95,7 @@ def demo() -> None:
                 _Resp({"error": "rejected", "status": "approval_rejected",
                        "approval_request_id": "r2", "decided_by": "human"}),
             )
-        return _Resp({"outbox_id": "o1", "receipt_id": "rc1", "idempotency_key": body["idempotency_key"]})
+        return _Resp({"outbox_id": "o1", "receipt_id": "rc1", "idempotency_key": body["idempotencyKey"]})
 
     def perform():
         calls["perform"] += 1

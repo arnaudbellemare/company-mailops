@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .dashboard import ExecutiveDashboard
 from .database import StateStore
+from .maintenance_dispatch import MaintenanceDispatch, manager_context, _signals
 from .agents import AgentSupervisor
 from .playbooks import PlaybookSupervisor
 from .funding import FundingRadar
@@ -332,6 +333,11 @@ class KanbanService:
         links = {row["bead_id"]: row for row in self.state.rows("SELECT * FROM task_links")}
         messages = {row["id"]: row for row in self.state.rows("SELECT * FROM messages")}
         cases = {row["case_key"]: row for row in self.state.rows("SELECT * FROM cases")}
+        latest_inbound = {}
+        for row in self.state.rows("""SELECT cm.case_key,m.subject,m.body_preview FROM case_messages cm
+                JOIN messages m ON m.id=cm.message_id WHERE cm.direction='inbound'
+                ORDER BY cm.occurred_at DESC"""):
+            latest_inbound.setdefault(row["case_key"], row)
         board = {row["bead_id"]: row for row in self.state.rows("SELECT * FROM task_board_state")}
         recommendations = {
             row["message_id"]: row for row in self.state.rows(
@@ -365,7 +371,7 @@ class KanbanService:
         ):
             participants.setdefault(row["case_key"], []).append(row)
         return {
-            "links": links, "messages": messages, "cases": cases, "board": board,
+            "links": links, "messages": messages, "cases": cases, "board": board, "latest_inbound": latest_inbound,
             "recommendations": recommendations, "invoices": invoices,
             "participants": participants, "assignments": assignments, "watchers": watchers,
             "alerts": alerts,
@@ -405,12 +411,17 @@ class KanbanService:
             assignment = context["assignments"].get(case_key, {})
             override = context["board"].get(issue_id, {})
             column = self._column(issue, link, override)
+            inbound = context["latest_inbound"].get(case_key, {})
+            signal_text = "{} {}".format(inbound.get("subject") or "", inbound.get("body_preview") or "")
+            dispatch_signal = bool(case and column != "done" and str(case.get("status")) not in ("closed", "resolved", "cancelled") and
+                                   "possible_urgent" in _signals(signal_text))
             missing = json.loads(recommendation.get("missing_facts_json") or "[]")
             approvals = json.loads(recommendation.get("approval_reasons_json") or "[]")
             evidence = json.loads(recommendation.get("evidence_json") or "[]")
             client = context["client_followups"].get(issue_id, {})
             cards.append({
                 "id": issue_id,
+                "dispatch_signal": dispatch_signal,
                 "title": redact(str(issue.get("title") or message.get("subject") or "Untitled email task")),
                 "description": redact(str(issue.get("description") or "")),
                 "status": str(issue.get("status") or "open"),
@@ -1620,11 +1631,21 @@ class KanbanService:
                     "metadata_json": row["metadata_json"],
                 })
         timeline.sort(key=lambda item: str(item["occurred_at"]), reverse=True)
+        dispatch = None
+        if case_key and self.state.rows("SELECT case_key FROM cases WHERE case_key=?", (case_key,)):
+            dispatch = MaintenanceDispatch(self.state, self.company_id).review(case_key)
         return {
-            "card": card, "timeline": timeline,
+            "card": card, "timeline": timeline, "dispatch": dispatch,
             "squads": self.state.rows("SELECT * FROM squads ORDER BY name"),
             "autopilot_alerts": self.state.rows("SELECT * FROM autopilot_alerts WHERE case_key=? ORDER BY created_at DESC", (case_key,)),
         }
+
+    def record_dispatch(self, issue_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        detail = self.detail(issue_id)
+        case_key = detail["card"]["case"]["key"]
+        if not case_key or not detail["dispatch"]:
+            raise ValueError("This task has no linked MailOps case")
+        return MaintenanceDispatch(self.state, self.company_id).record(case_key, str(body.get("event_type") or ""), body)
 
     def assign(self, issue_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
         detail = self.detail(issue_id)
@@ -1862,8 +1883,13 @@ class KanbanHandler(BaseHTTPRequestHandler):
             elif len(parts) >= 2 and parts[0] == "vendor":
                 self._vendor("/".join(parts[1:]))
             elif path == "/api/health":
-                company = self.service.supervisor.overview()["company"]
-                self._json({"ok": True, "service": "Company MailOps Kanban", "company": company["display_name"]})
+                companies = self.service.state.rows(
+                    "SELECT display_name FROM companies WHERE company_id=? LIMIT 1",
+                    (self.service.company_id,),
+                )
+                if not companies:
+                    raise RuntimeError("Dashboard company is missing")
+                self._json({"ok": True, "service": "Company MailOps Kanban", "company": companies[0]["display_name"]})
             elif path == "/api/session":
                 self._json({"mutation_token": self.mutation_token})
             elif path == "/api/voice/status":
@@ -1982,6 +2008,13 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self._json(self.service.move(parts[2], str(body.get("column") or "")))
             elif len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "update":
                 self._json(self.service.update(parts[2], body))
+            elif len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "dispatch-context":
+                detail = self.service.detail(parts[2])
+                if not detail["dispatch"]:
+                    raise ValueError("This task has no linked MailOps case")
+                self._json(manager_context(str(body.get("building_id") or ""), str(body.get("asset_id") or ""), body.get("offset", 0)))
+            elif len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "dispatch":
+                self._json(self.service.record_dispatch(parts[2], body))
             elif len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "assign":
                 self._json(self.service.assign(parts[2], body))
             elif len(parts) == 3 and parts[:2] == ["api", "deals"] and parts[2] == "create":

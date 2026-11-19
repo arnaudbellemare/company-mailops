@@ -46,15 +46,18 @@ class CompanyOsGatewayClient:
         self.base = api_url.rstrip("/")
         self.token = token
         self.timeout = timeout
-        if not self.base.startswith(("http://127.0.0.1:", "http://localhost:")):
+        endpoint = urllib.parse.urlsplit(self.base)
+        if (endpoint.scheme != "http" or endpoint.hostname not in ("127.0.0.1", "localhost")
+                or endpoint.port is None or endpoint.username or endpoint.password
+                or endpoint.path or endpoint.query or endpoint.fragment):
             raise ValueError("Company OS endpoint must be loopback")
 
-    def _post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    def request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         request = urllib.request.Request(
             self.base + path,
-            data=json.dumps(body).encode("utf-8"),
+            data=json.dumps(body).encode("utf-8") if body is not None else None,
             headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
-            method="POST",
+            method=method,
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
@@ -65,9 +68,14 @@ class CompanyOsGatewayClient:
                 payload = json.loads(exc.read().decode("utf-8"))
             except (ValueError, json.JSONDecodeError):
                 pass
+            finally:
+                exc.close()
             raise GatewayError(exc.code, payload) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise GatewayError(0, {"error": "unreachable", "detail": str(exc)}) from exc
+
+    def _post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        return self.request("POST", path, body)
 
     def queue_outbound(
         self,
@@ -92,15 +100,15 @@ class CompanyOsGatewayClient:
         """
         body: Dict[str, Any] = {
             "platform": platform,
-            "external_workspace_id": external_workspace_id,
-            "external_thread_id": external_thread_id,
-            "idempotency_key": idempotency_key,
-            "task_id": task_id,
+            "externalWorkspaceId": external_workspace_id,
+            "externalThreadId": external_thread_id,
+            "idempotencyKey": idempotency_key,
+            "taskId": task_id,
             "text": text,
-            "artifact_refs": artifact_refs or [],
+            "artifactRefs": artifact_refs or [],
         }
         if connector_key is not None:
-            body["connector_key"] = connector_key
+            body["connectorKey"] = connector_key
         path = "/api/company/companies/{}/gateway/outbox".format(company_id)
         try:
             response = self._post(path, body)
@@ -156,7 +164,6 @@ def demo() -> None:
         def close(self) -> None:
             pass
 
-    import contextlib
 
     calls: List[Dict[str, Any]] = []
 
@@ -179,7 +186,7 @@ def demo() -> None:
                               "approval_request_id": "req-2", "decided_by": "human@x"})
                 )
             return _FakeResponse(200, {"outbox_id": "ob-1", "receipt_id": "rc-1",
-                                       "idempotency_key": body["idempotency_key"], "reused": False})
+                                       "idempotency_key": body["idempotencyKey"], "reused": False})
         if path.endswith("/tool-call-approvals/decision"):
             return _FakeResponse(200, {"schema": "x", "approval_request_id": "req-1",
                                        "approval_key": body["approval_key"], "status": "approved",

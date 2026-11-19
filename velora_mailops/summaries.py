@@ -33,7 +33,12 @@ class SummaryService:
             level, reason = assess(row, now)
             if level in ("breached", "critical", "high", "waiting_overdue"):
                 at_risk.append((level, row, reason))
-        lines = ["# Gestion Velora Daily Mail Brief", "", "## Obligations at risk"]
+        urgent = self.state.rows("SELECT message_id,case_key,reason FROM urgent_alerts WHERE status='open' ORDER BY created_at")
+        lines = ["# Gestion Velora Daily Mail Brief", "", "## Urgent review"]
+        lines.extend("- {} (message {}, case {})".format(x["reason"], x["message_id"], x["case_key"]) for x in urgent)
+        if not urgent:
+            lines.append("- No open urgent alerts.")
+        lines.extend(["", "## Obligations at risk"])
         lines.extend("- [{}] {} — {} — {}".format(level.replace("_", " "), row["title"], row["counterparty"] or "no counterparty", reason) for level, row, reason in at_risk)
         if not at_risk:
             lines.append("- No obligation is breached, due this week, or waiting past its promise.")
