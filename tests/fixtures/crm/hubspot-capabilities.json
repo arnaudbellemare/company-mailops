@@ -1,0 +1,114 @@
+{
+  "authentication": {
+    "secret_names": ["HUBSPOT_ACCESS_TOKEN"],
+    "type": "bearer"
+  },
+  "deltas": {
+    "cursor_field": "hs_lastmodifieddate",
+    "supported": true
+  },
+  "limits": {
+    "default_page_size": 100,
+    "requests_per_minute": 100
+  },
+  "pagination": {
+    "cursor_parameter": "after",
+    "style": "cursor"
+  },
+  "provider": "hubspot-fixture",
+  "resources": {
+    "activity": {
+      "field_mappings": {
+        "activity_id": "id",
+        "subject": "properties.hs_body_preview"
+      },
+      "operations": {
+        "create": {
+          "approval_required": true,
+          "idempotent": false,
+          "risk": "high",
+          "tool": "hubspot_create_activity"
+        },
+        "list": {
+          "risk": "read",
+          "tool": "hubspot_list_activities"
+        }
+      }
+    },
+    "deal": {
+      "field_mappings": {
+        "deal_id": "id",
+        "stage_id": "properties.dealstage",
+        "title": "properties.dealname"
+      },
+      "operations": {
+        "create": {
+          "approval_required": true,
+          "idempotent": false,
+          "risk": "high",
+          "tool": "hubspot_create_deal"
+        },
+        "list": {
+          "risk": "read",
+          "tool": "hubspot_list_deals"
+        },
+        "read": {
+          "risk": "read",
+          "tool": "hubspot_get_deal"
+        },
+        "update": {
+          "approval_required": true,
+          "idempotent": true,
+          "risk": "high",
+          "tool": "hubspot_update_deal"
+        }
+      }
+    },
+    "organization": {
+      "field_mappings": {
+        "name": "properties.name",
+        "organization_id": "id"
+      },
+      "operations": {
+        "list": {
+          "risk": "read",
+          "tool": "hubspot_list_companies"
+        },
+        "read": {
+          "risk": "read",
+          "tool": "hubspot_get_company"
+        }
+      }
+    },
+    "person": {
+      "field_mappings": {
+        "display_name": "properties.firstname",
+        "person_id": "id"
+      },
+      "operations": {
+        "list": {
+          "risk": "read",
+          "tool": "hubspot_list_contacts"
+        },
+        "read": {
+          "risk": "read",
+          "tool": "hubspot_get_contact"
+        },
+        "search": {
+          "risk": "read",
+          "tool": "hubspot_search_contacts"
+        }
+      }
+    }
+  },
+  "schema_version": 1,
+  "unsupported_operations": [
+    "document.create",
+    "document.update",
+    "project.create"
+  ],
+  "webhooks": {
+    "events": ["deal.creation", "deal.propertyChange", "contact.propertyChange"],
+    "supported": true
+  }
+}

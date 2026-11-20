@@ -1,0 +1,4 @@
+interface:
+  display_name: "Company MailOps"
+  short_description: "Manage company email cases and Beads from chat"
+  default_prompt: "Review and manage the company email case queue using connected email evidence and the shared MailOps/Beads state. Keep protected actions approval-only."

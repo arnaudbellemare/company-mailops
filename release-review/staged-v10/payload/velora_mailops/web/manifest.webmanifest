@@ -1,0 +1,13 @@
+{
+  "name": "Company MailOps Field Desk",
+  "short_name": "Field Desk",
+  "description": "A tenant-scoped, approval-bound field-sales workspace.",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7f7f4",
+  "theme_color": "#18201e",
+  "icons": [
+    { "src": "/app-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

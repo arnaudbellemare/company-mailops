@@ -1,0 +1,23 @@
+{
+  "name": "company-mailops",
+  "version": "0.2.0",
+  "description": "Tenant-isolated email, CRM, calendar, and phone operations for Codex and Claude",
+  "author": {
+    "name": "Company MailOps"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Company MailOps",
+    "shortDescription": "Run email and real-estate CRM from Codex.",
+    "longDescription": "Use one tenant-scoped MCP server to coordinate Inbox, Sent, clients, deals, activities, calendar, phone, and approval-bound actions.",
+    "developerName": "Company MailOps",
+    "category": "Productivity",
+    "capabilities": ["Read", "Interactive", "Write"],
+    "defaultPrompt": [
+      "Review my clients and the next actions due today.",
+      "Summarize Inbox and Sent activity for this client.",
+      "Prepare the next approved follow-up for this deal."
+    ]
+  },
+  "mcpServers": "./.mcp.json"
+}

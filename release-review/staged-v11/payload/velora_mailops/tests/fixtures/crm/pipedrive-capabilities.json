@@ -1,0 +1,128 @@
+{
+  "authentication": {
+    "secret_names": ["PIPEDRIVE_ACCESS_TOKEN"],
+    "type": "oauth2_authorization_code"
+  },
+  "deltas": {
+    "cursor_field": "update_time",
+    "fallback": "cursor_scan_with_updated_since",
+    "supported": true
+  },
+  "limits": {
+    "default_page_size": 100,
+    "maximum_page_size": 500,
+    "requests_per_minute": 80
+  },
+  "pagination": {
+    "cursor_parameter": "cursor",
+    "style": "cursor"
+  },
+  "provider": "pipedrive",
+  "resources": {
+    "activity": {
+      "field_mappings": {"activity_id": "id", "deal_id": "deal_id", "due_at": "due_date", "subject": "subject"},
+      "operations": {
+        "create": {"approval_required": true, "idempotent": false, "risk": "high", "tool": "pipedrive_create_activity"},
+        "list": {"risk": "read", "tool": "pipedrive_list_activities"},
+        "read": {"risk": "read", "tool": "pipedrive_get_activity"},
+        "update": {"approval_required": true, "idempotent": true, "risk": "high", "tool": "pipedrive_update_activity"}
+      }
+    },
+    "deal": {
+      "field_mappings": {"deal_id": "id", "organization_id": "org_id", "person_id": "person_id", "pipeline_id": "pipeline_id", "stage_id": "stage_id", "title": "title", "value_minor": "value"},
+      "operations": {
+        "create": {"approval_required": true, "idempotent": false, "risk": "high", "tool": "pipedrive_create_deal"},
+        "list": {"risk": "read", "tool": "pipedrive_list_deals"},
+        "read": {"risk": "read", "tool": "pipedrive_get_deal"},
+        "search": {"risk": "read", "tool": "pipedrive_search_deals"},
+        "update": {"approval_required": true, "idempotent": true, "risk": "high", "tool": "pipedrive_update_deal"}
+      }
+    },
+    "document": {
+      "field_mappings": {"document_id": "id", "file_name": "name", "linked_deal_id": "deal_id"},
+      "operations": {
+        "download": {"approval_required": true, "idempotent": true, "risk": "high", "tool": "pipedrive_download_file"},
+        "list": {"risk": "read", "tool": "pipedrive_list_files"},
+        "read": {"risk": "read", "tool": "pipedrive_get_file"},
+        "upload": {"approval_required": true, "idempotent": false, "risk": "high", "tool": "pipedrive_upload_file"}
+      }
+    },
+    "lead": {
+      "field_mappings": {"lead_id": "id", "organization_id": "organization_id", "person_id": "person_id", "title": "title"},
+      "operations": {
+        "create": {"approval_required": true, "idempotent": false, "risk": "high", "tool": "pipedrive_create_lead"},
+        "list": {"risk": "read", "tool": "pipedrive_list_leads"},
+        "read": {"risk": "read", "tool": "pipedrive_get_lead"},
+        "update": {"approval_required": true, "idempotent": true, "risk": "high", "tool": "pipedrive_update_lead"}
+      }
+    },
+    "note": {
+      "field_mappings": {"content": "content", "deal_id": "deal_id", "note_id": "id", "person_id": "person_id"},
+      "operations": {
+        "create": {"approval_required": true, "idempotent": false, "risk": "high", "tool": "pipedrive_create_note"},
+        "list": {"risk": "read", "tool": "pipedrive_list_notes"},
+        "read": {"risk": "read", "tool": "pipedrive_get_note"},
+        "update": {"approval_required": true, "idempotent": true, "risk": "high", "tool": "pipedrive_update_note"}
+      }
+    },
+    "organization": {
+      "field_mappings": {"name": "name", "organization_id": "id", "owner_id": "owner_id"},
+      "operations": {
+        "create": {"approval_required": true, "idempotent": false, "risk": "high", "tool": "pipedrive_create_organization"},
+        "list": {"risk": "read", "tool": "pipedrive_list_organizations"},
+        "read": {"risk": "read", "tool": "pipedrive_get_organization"},
+        "search": {"risk": "read", "tool": "pipedrive_search_organizations"},
+        "update": {"approval_required": true, "idempotent": true, "risk": "high", "tool": "pipedrive_update_organization"}
+      }
+    },
+    "person": {
+      "field_mappings": {"display_name": "name", "organization_id": "org_id", "owner_id": "owner_id", "person_id": "id"},
+      "operations": {
+        "create": {"approval_required": true, "idempotent": false, "risk": "high", "tool": "pipedrive_create_person"},
+        "list": {"risk": "read", "tool": "pipedrive_list_persons"},
+        "read": {"risk": "read", "tool": "pipedrive_get_person"},
+        "search": {"risk": "read", "tool": "pipedrive_search_persons"},
+        "update": {"approval_required": true, "idempotent": true, "risk": "high", "tool": "pipedrive_update_person"}
+      }
+    },
+    "pipeline": {
+      "field_mappings": {"name": "name", "pipeline_id": "id"},
+      "operations": {
+        "list": {"risk": "read", "tool": "pipedrive_list_pipelines"},
+        "read": {"risk": "read", "tool": "pipedrive_get_pipeline"}
+      }
+    },
+    "product": {
+      "field_mappings": {"code": "code", "name": "name", "product_id": "id", "unit_price_minor": "prices"},
+      "operations": {
+        "create": {"approval_required": true, "idempotent": false, "risk": "high", "tool": "pipedrive_create_product"},
+        "list": {"risk": "read", "tool": "pipedrive_list_products"},
+        "read": {"risk": "read", "tool": "pipedrive_get_product"},
+        "search": {"risk": "read", "tool": "pipedrive_search_products"},
+        "update": {"approval_required": true, "idempotent": true, "risk": "high", "tool": "pipedrive_update_product"}
+      }
+    },
+    "stage": {
+      "field_mappings": {"name": "name", "pipeline_id": "pipeline_id", "position": "order_nr", "probability": "deal_probability", "stage_id": "id"},
+      "operations": {
+        "list": {"risk": "read", "tool": "pipedrive_list_stages"},
+        "read": {"risk": "read", "tool": "pipedrive_get_stage"}
+      }
+    },
+    "webhook": {
+      "field_mappings": {"event_action": "event_action", "event_object": "event_object", "subscription_url": "subscription_url", "webhook_id": "id"},
+      "operations": {
+        "create": {"approval_required": true, "idempotent": false, "risk": "critical", "tool": "pipedrive_create_webhook"},
+        "delete": {"approval_required": true, "idempotent": true, "risk": "critical", "tool": "pipedrive_delete_webhook"},
+        "list": {"risk": "read", "tool": "pipedrive_list_webhooks"}
+      }
+    }
+  },
+  "schema_version": 1,
+  "unsupported_operations": ["document.create", "document.update", "project.create"],
+  "webhooks": {
+    "events": ["added.deal", "updated.deal", "deleted.deal", "added.activity", "updated.activity", "added.person", "updated.person"],
+    "signature_verification": "provider_or_gateway_required",
+    "supported": true
+  }
+}

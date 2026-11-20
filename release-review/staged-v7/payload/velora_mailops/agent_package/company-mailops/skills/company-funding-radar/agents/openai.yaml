@@ -1,0 +1,4 @@
+interface:
+  display_name: "Company Funding Radar"
+  short_description: "Find public funding, tenders, programs, and events the company can apply for"
+  default_prompt: "Ask the company funding radar what grants, loans, tax credits, public tenders, programs, and events are open right now for the company, with deadlines, evidence links, and next steps. Read-only; nothing is submitted."

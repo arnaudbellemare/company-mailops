@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "velora-mailops"
+version = "0.2.0"
+description = "Tenant-scoped, approval-first company email and task operations"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+velora-mailops = "velora_mailops.cli:main"
+company-mailops = "velora_mailops.installation:main"
+company-mailops-mcp = "velora_mailops.portable_mcp:main"
+company-mailops-dashboard = "velora_mailops.portable_dashboard:main"
+
+[tool.setuptools.packages.find]
+include = ["velora_mailops*"]
+
+# The dashboard resolves its assets next to the module (kanban.py's STATIC_ROOT).
+# setuptools ships only .py by default, so without this an installed package
+# serves 404 for /, /app.js, and /styles.css.
+[tool.setuptools.package-data]
+velora_mailops = [
+  "web/*",
+  "defaults/*.json",
+  "agent_package/company-mailops/.mcp.json",
+  "agent_package/company-mailops/.codex-plugin/*.json",
+  "agent_package/company-mailops/.claude-plugin/*.json",
+  "agent_package/company-mailops/skills/*/*.md",
+  "agent_package/company-mailops/skills/*/agents/*.yaml",
+  "agent_package/company-mailops/skills/*/references/*",
+]

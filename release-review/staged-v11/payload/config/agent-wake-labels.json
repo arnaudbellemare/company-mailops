@@ -1,0 +1,5 @@
+{
+  "operations-manager": "com.gestionvelora.mailops.receiver-operations",
+  "finance-controller": "com.gestionvelora.mailops.receiver-finance",
+  "maintenance-dispatcher": "com.gestionvelora.mailops.receiver-maintenance"
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Company Obligations Ledger"
+  short_description: "What is due, overdue, waiting, or unproven — and record commitments with evidence"
+  default_prompt: "Give me today's obligations at-risk brief: breached, due this week, waiting on others past their promise, and anything closed without evidence. Record new commitments I state, with owner, due date, counterparty, and consequence."

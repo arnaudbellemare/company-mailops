@@ -1,0 +1,22 @@
+{"uri": "x", "version": "1.1", "publishedDate": "2026-08-31T01:17:46-04:00", "publisher": {"name": "Secrétariat du Conseil du trésor"}, "releases": [
+ {"ocid": "ocds-ec9k95-1", "id": "1", "date": "2026-08-26T16:34:37-04:00", "tag": ["tender"], "initiationType": "tender",
+  "parties": [{"name": "Ville de Montréal", "id": "OP-1", "roles": ["buyer"], "address": {"locality": "Montréal", "region": "QC"}}],
+  "buyer": {"name": "Ville de Montréal", "id": "OP-1"},
+  "tender": {"id": "26-001", "title": "Services de gestion immobilière et d'entretien ménager pour immeubles résidentiels", "status": "active",
+   "items": [{"id": "S1", "description": "S13 - Services de soutien à la gestion", "classification": {"scheme": "UNSPSC", "id": "80161601", "description": "Services de gestion"}}],
+   "procurementMethod": "open", "procurementMethodDetails": "Avis d’appel d’offres", "mainProcurementCategory": "services",
+   "tenderPeriod": {"startDate": "2026-08-26T16:34:37-04:00", "endDate": "2026-09-25T10:30:00-04:00"},
+   "documents": [{"url": "https://seao.gouv.qc.ca/avis-resultat-recherche/consulter?ItemId=aaa"}]}},
+ {"ocid": "ocds-ec9k95-2", "id": "2", "date": "2026-08-25T15:28:30-04:00", "tag": ["contract"], "initiationType": "tender",
+  "parties": [{"name": "Ville d'Hudson", "id": "OP-2", "roles": ["buyer"]}], "buyer": {"name": "Ville d'Hudson", "id": "OP-2"},
+  "tender": {"id": "R2025-03-44", "title": "Contrat de services pour permis et inspection", "status": "complete", "items": [],
+   "procurementMethod": "direct", "procurementMethodDetails": "Contrat de gré à gré", "mainProcurementCategory": "services",
+   "tenderPeriod": {"startDate": "2026-08-25T15:28:30-04:00"}, "documents": [{"url": "https://seao.gouv.qc.ca/avis-resultat-recherche/consulter?ItemId=bbb"}]},
+  "awards": [{"id": "a", "status": "active", "value": {"amount": 25000.0, "currency": "CAD"}}]},
+ {"ocid": "ocds-ec9k95-3", "id": "3", "date": "2026-08-27T10:00:00-04:00", "tag": ["tenderUpdate"], "initiationType": "tender",
+  "parties": [{"name": "Ministère des Transports", "id": "OP-3", "roles": ["buyer"], "address": {"region": "QC"}}], "buyer": {"name": "Ministère des Transports", "id": "OP-3"},
+  "tender": {"id": "MTQ-77", "title": "Déneigement et déglaçage de l'autoroute 20", "status": "active", "items": [{"id": "T1", "description": "Déneigement", "classification": {"scheme": "UNSPSC", "id": "72141100"}}],
+   "procurementMethod": "open", "procurementMethodDetails": "Avis d’appel d’offres", "mainProcurementCategory": "works",
+   "tenderPeriod": {"startDate": "2026-08-27T10:00:00-04:00", "endDate": "2026-10-01T10:00:00-04:00"},
+   "documents": [{"url": "https://seao.gouv.qc.ca/avis-resultat-recherche/consulter?ItemId=ccc"}]}}
+]}

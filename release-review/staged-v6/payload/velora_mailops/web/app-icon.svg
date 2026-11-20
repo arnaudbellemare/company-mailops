@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Field Desk">
+  <rect width="512" height="512" rx="112" fill="#18201e"/>
+  <path d="M111 130h76l69 191 69-191h76L292 382h-72L111 130Z" fill="#f7f7f4"/>
+  <circle cx="390" cy="390" r="54" fill="#d19022"/>
+</svg>

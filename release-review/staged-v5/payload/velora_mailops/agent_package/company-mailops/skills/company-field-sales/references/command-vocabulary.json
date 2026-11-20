@@ -1,0 +1,25 @@
+{
+  "commands": [
+    {"id":"review_today","en":"What should I do today?","fr":"Qu'est-ce que je dois faire aujourd'hui?","intent":"read_daily_brief","protected":false},
+    {"id":"client_brief","en":"Brief me on this client before I arrive.","fr":"Fais-moi un briefing sur ce client avant mon arrivée.","intent":"read_client_context","protected":false},
+    {"id":"review_pipeline","en":"Show me the deals most likely to stall.","fr":"Montre-moi les opportunités qui risquent de bloquer.","intent":"read_pipeline_risk","protected":false},
+    {"id":"search_correspondence","en":"Find the last conversation with this client.","fr":"Trouve la dernière conversation avec ce client.","intent":"read_correspondence","protected":false},
+    {"id":"review_waiting","en":"Who are we waiting for?","fr":"Après qui sommes-nous en attente?","intent":"read_waiting_states","protected":false},
+    {"id":"review_approvals","en":"What is waiting for my approval?","fr":"Qu'est-ce qui attend mon approbation?","intent":"read_pending_approvals","protected":false},
+    {"id":"capture_lead","en":"Add this person as a prospect.","fr":"Ajoute cette personne comme prospect.","intent":"propose_person_create","protected":true},
+    {"id":"create_deal","en":"Create an opportunity for this request.","fr":"Crée une opportunité pour cette demande.","intent":"propose_deal_create","protected":true},
+    {"id":"record_call","en":"Record the result of this call.","fr":"Enregistre le résultat de cet appel.","intent":"propose_activity_create","protected":true},
+    {"id":"record_visit","en":"Record the visit and the next step.","fr":"Enregistre la visite et la prochaine étape.","intent":"propose_visit_outcome","protected":true},
+    {"id":"schedule_callback","en":"Remind me to call the client Tuesday.","fr":"Rappelle-moi d'appeler le client mardi.","intent":"propose_callback","protected":true},
+    {"id":"schedule_appointment","en":"Book the site visit Tuesday at two.","fr":"Planifie la visite du site mardi à quatorze heures.","intent":"propose_appointment","protected":true},
+    {"id":"advance_deal","en":"Move this deal to the next stage.","fr":"Fais passer cette opportunité à la prochaine étape.","intent":"propose_stage_change","protected":true},
+    {"id":"set_waiting","en":"We are waiting for the customer documents.","fr":"Nous attendons les documents du client.","intent":"update_waiting_state","protected":false},
+    {"id":"draft_followup","en":"Draft the follow-up in my usual style.","fr":"Prépare le suivi dans mon style habituel.","intent":"create_draft","protected":false},
+    {"id":"send_followup","en":"Send the reviewed follow-up.","fr":"Envoie le suivi révisé.","intent":"propose_email_send","protected":true},
+    {"id":"prepare_quote","en":"Prepare a quote using the current price book.","fr":"Prépare une soumission avec la liste de prix actuelle.","intent":"propose_quote","protected":true},
+    {"id":"share_proposal","en":"Share the approved proposal for signature.","fr":"Partage la proposition approuvée pour signature.","intent":"propose_document_share","protected":true},
+    {"id":"mark_won","en":"Mark this opportunity won with the signed agreement.","fr":"Marque cette opportunité gagnée avec l'entente signée.","intent":"propose_deal_won","protected":true},
+    {"id":"sync_crm","en":"Reconcile this deal with the connected CRM.","fr":"Réconcilie cette opportunité avec le CRM connecté.","intent":"propose_crm_reconciliation","protected":true}
+  ],
+  "version": 1
+}

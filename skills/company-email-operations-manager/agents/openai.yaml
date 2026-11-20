@@ -1,0 +1,4 @@
+interface:
+  display_name: "Company Email Operations Manager"
+  short_description: "Supervise inbox cases, routing, and follow-ups"
+  default_prompt: "Review the company inbox operations queue, ground recommendations in company evidence, and prepare approval-safe next actions."

@@ -1,0 +1,10 @@
+{
+  "name": "company-mailops",
+  "version": "0.2.0",
+  "description": "Tenant-isolated email, CRM, calendar, and phone operations for Codex and Claude",
+  "author": {
+    "name": "Company MailOps"
+  },
+  "license": "Proprietary",
+  "keywords": ["email", "crm", "calendar", "sales", "real-estate", "mcp"]
+}
