@@ -3,7 +3,7 @@
 ## Purpose
 
 `velora_mailops.sales_mcp` is the shared local MCP surface for Codex, Claude, mobile,
-and Voice Commander clients. It exposes tenant-scoped canonical sales and CallOps evidence and separates a
+and voice clients. It exposes tenant-scoped canonical sales evidence and separates a
 protected change into three explicit operations:
 
 1. propose exact arguments;
@@ -12,10 +12,6 @@ protected change into three explicit operations:
 
 Connecting this MCP server gives an agent tools; it does not grant Outlook, CRM,
 calendar, telephone, price, contract, or payment authority.
-
-CallOps is documented in [callops-voice-provider.md](callops-voice-provider.md). Its protected tools
-cover exact call proposals, approved media preparation, live diarized transcript ingestion, consent,
-local recording evidence, identity resolution, and revision-bound CRM/Beads outcomes.
 
 ## Start the server
 
@@ -56,9 +52,6 @@ scope.
 | `mailops://approvals/pending` | Exact pending protected actions and evidence |
 | `mailops://crm/integrations` | Safe adapter metadata and configured secret names, never secret references or values |
 | `mailops://sales/{entity_type}/{entity_id}` | One record, provider identities, and provenance evidence |
-| `mailops://calls/configuration` | Voice profiles, accents, playbooks and consent/retention policy |
-| `mailops://calls/recent` | Recent tenant-scoped call sessions with provider addresses withheld |
-| `mailops://calls/{call_id}` | One call, transcript, participants, recording metadata and outcomes |
 
 ## Tools
 
@@ -68,10 +61,6 @@ scope.
 - `sales_deals_list`
 - `sales_crm_capabilities_get`
 - `sales_crm_operation_plan`
-- `call_capabilities_get`
-- `call_configuration_get`
-- `call_sessions_list`
-- `call_context_get`
 
 Read tools return tenant identity, stable record IDs, provider references, provenance,
 and explicit support or fallback information. `sales_deals_list` accepts a maximum
@@ -82,9 +71,10 @@ page size of 100 and returns an opaque stable cursor.
 - `sales_write_propose`
 - `sales_approved_execute`
 
-Between them, a person decides at their own terminal with
-`python -m velora_mailops approval-decide --id <approval_id> --by <name> --approve`.
-The command shows the exact request and asks the person to type the verdict.
+Between them, a person decides at their own interactive terminal with
+`python -m velora_mailops approval-decide --id <approval_id> --arguments '<exact JSON>' --by <name> --approve`.
+The command shows the exact request and asks the person to retype the approval id.
+The audit row records `--by`, the OS user, and `channel=cli-interactive`.
 No MCP tool can approve, and approvals expire after 24 hours.
 
 Calls use the same human decision plus matching executors:

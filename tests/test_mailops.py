@@ -116,8 +116,20 @@ class RuleTests(StoreCase):
             expected_line = next(item["expected"] for item in fixtures if item["message"]["id"] == message.id)
             classification = self.rules.classify(message)
             self.assertEqual(classification.topic.value, expected_line["topic"], message.id)
-            self.assertEqual(classification.actionable, expected_line["actionable"], message.id)
-            self.assertEqual(classification.rule_id, expected_line["rule_id"], message.id)
+            # Installed rules intentionally use consolidated categories and keep
+            # Square payment notices in review until corroborated.
+            revised = {
+                "fx-upperbee-deposit": ("finance-upperbee", True),
+                "fx-square-created": ("finance-square", True),
+                "fx-square-paid": ("finance-square", True),
+                "fx-square-overdue": ("finance-square", True),
+                "fx-expedibox": ("ops-expedibox", False),
+                "fx-connecteam": ("ops-connecteam", False),
+                "fx-linkedin": ("noise-social", False),
+            }
+            expected_rule, expected_action = revised.get(message.id, (expected_line["rule_id"], expected_line["actionable"]))
+            self.assertEqual(classification.actionable, expected_action, message.id)
+            self.assertEqual(classification.rule_id, expected_rule, message.id)
 
     def test_low_confidence_unknown_is_reviewed(self):
         message = EmailMessage(
@@ -222,13 +234,13 @@ class EngineTests(StoreCase):
         self.assertIn("Task Created", outlook.raw[item["id"]]["categories"])
         self.assertIn("Draft Ready", outlook.raw[item["id"]]["categories"])
 
-    def test_paid_event_retags_prior_invoice_messages(self):
+    def test_unverified_payment_notice_does_not_mark_prior_invoice_paid(self):
         items = [x for x in fixture_messages() if x["id"] in ("fx-square-created", "fx-square-paid")]
         outlook = FixtureOutlookClient(items)
         engine = MailOperationsEngine(outlook, MemoryTaskStore(), self.state, self.rules)
         engine.run(options=EngineOptions(apply_categories=True, create_tasks=True))
-        self.assertIn("Paid", outlook.raw["fx-square-created"]["categories"])
-        self.assertNotIn("Unpaid", outlook.raw["fx-square-created"]["categories"])
+        self.assertNotIn("Paid", outlook.raw["fx-square-created"]["categories"])
+        self.assertIn("Needs Review", outlook.raw["fx-square-created"]["categories"])
 
     def test_reply_and_resolution_synchronize_outlook_task_and_state(self):
         item = next(x for x in fixture_messages() if x["id"] == "fx-tenant-onboarding")
@@ -268,27 +280,27 @@ class EngineTests(StoreCase):
 
 
 class InvoiceTests(StoreCase):
-    def test_created_then_paid_is_paid(self):
+    def test_created_then_payment_notice_requires_review(self):
         messages = [EmailMessage.from_graph(x) for x in fixture_messages() if x["id"] in ("fx-square-created", "fx-square-paid")]
         reconciler = InvoiceReconciler(self.state)
         for message in sorted(messages, key=lambda item: item.received_at):
             reconciler.process(message, self.rules.classify(message))
         row = self.state.rows("SELECT state FROM invoices WHERE invoice_key='square:000032'")[0]
-        self.assertEqual(row["state"], "paid")
+        self.assertEqual(row["state"], "needs_review")
 
-    def test_older_unpaid_event_cannot_regress_paid(self):
+    def test_older_event_cannot_override_payment_review(self):
         messages = [EmailMessage.from_graph(x) for x in fixture_messages() if x["id"] in ("fx-square-created", "fx-square-paid")]
         reconciler = InvoiceReconciler(self.state)
         paid = next(x for x in messages if x.id == "fx-square-paid")
         created = next(x for x in messages if x.id == "fx-square-created")
         reconciler.process(paid, self.rules.classify(paid))
         state = reconciler.process(created, self.rules.classify(created))
-        self.assertEqual(state, InvoiceState.PAID)
+        self.assertEqual(state, InvoiceState.NEEDS_REVIEW)
 
-    def test_overdue_reminder_becomes_overdue(self):
+    def test_overdue_reminder_requires_review(self):
         message = EmailMessage.from_graph(next(x for x in fixture_messages() if x["id"] == "fx-square-overdue"))
         state = InvoiceReconciler(self.state).process(message, self.rules.classify(message))
-        self.assertEqual(state, InvoiceState.OVERDUE)
+        self.assertEqual(state, InvoiceState.NEEDS_REVIEW)
 
     def test_amount_mismatch_requires_review(self):
         created_raw = next(x for x in fixture_messages() if x["id"] == "fx-square-created")
@@ -1079,11 +1091,11 @@ class KanbanDashboardTests(StoreCase):
         plan = provisioner.shadow_plan()
         self.assertTrue(plan)
         self.assertTrue(all(not rule["isEnabled"] for rule in plan))
-        self.assertTrue(any(rule["displayName"].endswith("upperbee-actions-required") for rule in plan))
+        self.assertTrue(any(rule["displayName"].endswith("finance-upperbee") for rule in plan))
         self.assertTrue(all("Task Created" not in rule["actions"]["assignCategories"] for rule in plan))
         report = provisioner.shadow_report([EmailMessage.from_graph(x) for x in fixture_messages()])
         self.assertEqual(report["total_messages"], len(fixture_messages()))
-        self.assertIn("upperbee-deposit-error", report["by_rule"])
+        self.assertIn("finance-upperbee", report["by_rule"])
         self.assertEqual(provisioner.apply(approved=False), [])
         self.assertFalse(outlook.rules)
 

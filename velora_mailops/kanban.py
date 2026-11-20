@@ -1883,8 +1883,13 @@ class KanbanHandler(BaseHTTPRequestHandler):
             elif len(parts) >= 2 and parts[0] == "vendor":
                 self._vendor("/".join(parts[1:]))
             elif path == "/api/health":
-                company = self.service.supervisor.overview()["company"]
-                self._json({"ok": True, "service": "Company MailOps Kanban", "company": company["display_name"]})
+                companies = self.service.state.rows(
+                    "SELECT display_name FROM companies WHERE company_id=? LIMIT 1",
+                    (self.service.company_id,),
+                )
+                if not companies:
+                    raise RuntimeError("Dashboard company is missing")
+                self._json({"ok": True, "service": "Company MailOps Kanban", "company": companies[0]["display_name"]})
             elif path == "/api/session":
                 self._json({"mutation_token": self.mutation_token})
             elif path == "/api/voice/status":

@@ -111,23 +111,21 @@ class HumanOnlyApprovalTests(unittest.TestCase):
         proposal = self.propose()
         argv = [
             "--db", str(self.db), "approval-decide", "--id", proposal["approval_id"],
-            "--by", "Arnaud Bellemare", "--approve",
+            "--by", "Arnaud Bellemare", "--arguments", json.dumps(proposal["arguments"]), "--approve",
         ]
         with patch.object(sys.stdin, "isatty", return_value=False):
-            with self.assertRaises(SystemExit):
-                cli.main(argv)
+            self.assertEqual(cli.main(argv), 2)
         self.assertEqual(self.status(proposal["approval_id"]), "pending")
 
         with patch.object(sys.stdin, "isatty", return_value=True), \
                 patch.object(sys.stdout, "isatty", return_value=True), \
                 patch("builtins.input", return_value="yes"):
-            with self.assertRaises(SystemExit):
-                cli.main(argv)
+            self.assertEqual(cli.main(argv), 2)
         self.assertEqual(self.status(proposal["approval_id"]), "pending", "a vague answer decides nothing")
 
         with patch.object(sys.stdin, "isatty", return_value=True), \
                 patch.object(sys.stdout, "isatty", return_value=True), \
-                patch("builtins.input", return_value="APPROVE"):
+                patch("builtins.input", return_value=proposal["approval_id"]):
             cli.main(argv)
         self.assertEqual(self.status(proposal["approval_id"]), "approved")
         audit = self.state.rows(

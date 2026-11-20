@@ -363,12 +363,13 @@ class AgentSupervisor:
 
     def decide(
         self, approval_id: str, approve: bool, decided_by: str, arguments: Dict[str, Any],
-        channel: str = "",
+        audit_context: Optional[Dict[str, Any]] = None,
     ) -> ApprovalDecision:
         """Record a person's decision on a pending request.
 
         No agent-facing MCP tool calls this; the human route is the interactive
-        ``approval-decide`` CLI command. ``channel`` names that route in the audit row.
+        ``approval-decide`` CLI command. ``audit_context`` carries that route's
+        channel and OS user into the audit row.
         """
         decided_by = str(decided_by or "").strip()
         if not decided_by:
@@ -411,7 +412,8 @@ class AgentSupervisor:
         if not updated:
             raise ValueError("Approval request is no longer pending")
         self.state.record_audit("agent.approval.decide", "approval", approval_id, {"status": "pending"}, {
-            "status": status, "arguments_hash": request["arguments_hash"], "channel": channel,
+            **(audit_context or {}),
+            "status": status, "arguments_hash": request["arguments_hash"],
         }, actor=decided_by, company_id=self.company_id)
         return ApprovalDecision(approval_id, status, request["action"], json.loads(request["arguments_json"]))
 

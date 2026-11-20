@@ -141,7 +141,13 @@ class MailOperationsEngine:
                 classification.workflow.add(WorkflowState.DRAFT_READY)
 
         self.state.upsert_message(message, classification)
-        self.memory.ingest(message, classification)
+        case_key = self.memory.ingest(message, classification)
+        if classification.request_type.value == "safety":
+            with self.state.connect(immediate=True) as connection:
+                connection.execute(
+                    "INSERT OR IGNORE INTO urgent_alerts(message_id,case_key,reason,created_at) VALUES(?,?,?,?)",
+                    (message.id, case_key, "Safety-related message requires review", datetime.now(timezone.utc).isoformat()),
+                )
         desired = merge_categories(message.categories, classification.desired_categories)
         proposals.insert(0, MutationProposal(
             action="categories.set",

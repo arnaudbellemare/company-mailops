@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from velora_mailops.autopilots import AUTOPILOTS, AutopilotService
 from velora_mailops.cli import main as cli_main
@@ -355,6 +356,18 @@ class AskAndAlertTest(RadarBase):
 
 
 class SurfacesTest(RadarBase):
+    def setUp(self):
+        super().setUp()
+        # Surface calls use the system clock, while these provider fixtures have
+        # fixed 2026-09 deadlines. Freeze only these surface tests to fixture time.
+        class FixtureDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return NOW if tz is not None else NOW.replace(tzinfo=None)
+        clock = patch('velora_mailops.funding.datetime', FixtureDateTime)
+        clock.start()
+        self.addCleanup(clock.stop)
+
     def test_cli_ask_prints_text_and_review_records_decision(self):
         self.radar.scan(now=NOW)
         buffer = StringIO()

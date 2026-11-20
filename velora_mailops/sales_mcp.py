@@ -94,9 +94,9 @@ class SalesMCPServer:
         self.funding = FundingRadar(state, company_id)
         self.obligations = ObligationsLedger(state, company_id)
         self.verification = VerificationPackService(state, company_id)
-        # The config-aware portable server injects the provider-backed service
-        # after construction. The standalone sales MCP has no mailbox config.
-        self.mail_sync: Optional[MailSyncService] = None
+        # The standalone server can report local sync state without a provider.
+        # The config-aware portable server replaces this with a provider-backed service.
+        self.mail_sync: Optional[MailSyncService] = MailSyncService(state, None, company_id, "unknown", "")
 
     def handle(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(request, dict):
@@ -400,6 +400,9 @@ class SalesMCPServer:
                     "Read tenant-scoped email sync cursors as fingerprints and recent runs; provider tokens are never returned and no provider call is made.",
                     {}, [], read=True,
                 ),
+            ])
+        if self.mail_sync is not None and self.mail_sync.engine is not None:
+            tools.extend([
                 self._tool(
                     "mail_sync_run",
                     "Consume the configured provider's incremental mail pages into Company OS message, case, and evidence state. It never sends, moves, deletes, marks read, or changes provider categories.",
@@ -442,7 +445,7 @@ class SalesMCPServer:
                 full=bool(arguments.get("full", False)),
                 options=None,
             )
-            return json_content(result)
+            return json_content(result, is_error=result.get("status") != "succeeded")
         if name == "sales_context_get":
             return json_content(self.context(
                 self._required(arguments, "entity_type"), self._required(arguments, "entity_id")

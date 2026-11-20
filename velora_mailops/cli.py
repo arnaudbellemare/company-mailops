@@ -1,4 +1,5 @@
 import argparse
+import getpass
 import json
 import os
 import sys
@@ -18,6 +19,8 @@ from .engine import EngineOptions, MailOperationsEngine, RuleProvisioner
 from .intelligence import BusinessMemory
 from .outlook import FixtureOutlookClient, GraphOutlookClient
 from .mail_sync import MailSyncService
+from .company_os_gateway import CompanyOsGatewayClient
+from .company_os_maintenance import CanonicalMaintenanceEngine, CompanyOsMaintenance
 from .rules import RuleEngine
 from .summaries import SummaryService
 from .kanban import KanbanService
@@ -146,11 +149,56 @@ def command_graph_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def canonical_maintenance(args):
+    config = json.loads(Path(args.maintenance_bindings).read_text(encoding="utf-8"))
+    if config["company_id"] != args.company:
+        raise ValueError("Maintenance configuration company differs from authenticated target")
+    if config["mailbox"].strip().lower() != args.mailbox.strip().lower():
+        raise ValueError("Maintenance configuration mailbox differs from sync mailbox")
+    token = os.environ.get("COMPANY_OS_MAILOPS_TOKEN", "")
+    if not token:
+        raise ValueError("COMPANY_OS_MAILOPS_TOKEN is required for canonical maintenance")
+    workflow = CompanyOsMaintenance(
+        CompanyOsGatewayClient(args.company_os_api, token), args.company,
+        args.mailbox, config["connector_key"],
+    )
+    return workflow, config["conversations"]
+
+
+def command_maintenance_case(args):
+    workflow, _ = canonical_maintenance(args)
+    if args.action == "reply":
+        text = Path(args.text_file).read_text(encoding="utf-8")
+        result = workflow.propose_reply(args.case_ref, text, thread_id=args.thread_id)
+    elif args.action == "followup":
+        result = workflow.record_followup(args.case_ref, args.evidence_ref, args.due_at)
+    else:
+        result = workflow.record_completion(args.case_ref, args.evidence_ref)
+    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
 def command_mail_sync(args: argparse.Namespace) -> int:
     """Consume provider deltas and update Company OS without a second listing."""
     engine = make_engine(args, fixture=False)
+    sync_engine = engine
+    if getattr(args, "maintenance_bindings", ""):
+        if args.create_tasks:
+            raise ValueError("Canonical maintenance cannot also create legacy Beads tasks")
+        workflow, conversations = canonical_maintenance(args)
+
+        def resolve_binding(message):
+            binding = conversations.get(message.conversation_id)
+            if binding is not None:
+                return binding
+            classification = engine.rules.classify(message)
+            if classification.actionable and classification.topic.value == "Contractors / Maintenance":
+                raise ValueError("Maintenance conversation needs an approved property/unit binding")
+            return None
+
+        sync_engine = CanonicalMaintenanceEngine(engine, workflow, resolve_binding)
     service = MailSyncService(
-        engine.state, engine, args.company, "outlook", args.mailbox,
+        engine.state, sync_engine, args.company, "outlook", args.mailbox,
     )
     result = service.sync(
         folders=args.folders,
@@ -160,7 +208,7 @@ def command_mail_sync(args: argparse.Namespace) -> int:
         options=EngineOptions(create_tasks=args.create_tasks),
     )
     print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
-    return 0 if result["status"] != "failed" else 1
+    return 0 if result["status"] == "succeeded" else 1
 
 
 def command_mail_sync_status(args: argparse.Namespace) -> int:
@@ -385,34 +433,57 @@ def command_approval_request(args: argparse.Namespace) -> int:
     return 0
 
 
+class ApprovalDecisionRefused(Exception):
+    pass
+
+
+def interactive_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def os_user() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:
+        return "uid:{}".format(os.getuid())
+
+
 def command_approval_decide(args: argparse.Namespace) -> int:
-    # This is the only route that records a decision. It asks a person at a terminal
-    # to read the exact request and type the verdict, so a non-interactive caller such
-    # as an agent's shell tool cannot approve its own proposal. It confirms that someone
-    # is present; it does not authenticate who they are.
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise SystemExit("approval-decide must be run by a person at an interactive terminal")
+    # The only route that records an approval decision. A person at a terminal reads
+    # the stored request and retypes its id, so a non-interactive caller such as an
+    # agent's shell or MCP tool cannot approve its own proposal. This proves someone
+    # is present at a terminal; it does not authenticate who they are, so the OS
+    # account is recorded beside the free-text --by name.
+    if not interactive_terminal():
+        raise ApprovalDecisionRefused(
+            "approval-decide must be run by a person at an interactive terminal "
+            "(stdin and stdout must both be a TTY); nothing was decided"
+        )
     state = StateStore(args.db)
     supervisor = AgentSupervisor(state, args.company)
     rows = state.rows(
         "SELECT * FROM approval_requests WHERE company_id=? AND approval_id=?", (args.company, args.id),
     )
     if not rows:
-        raise SystemExit("Unknown approval request")
+        raise ValueError("Unknown approval request")
     request = rows[0]
-    exact = json.loads(args.arguments) if args.arguments else json.loads(request["arguments_json"])
-    verdict = "APPROVE" if args.approve else "REJECT"
+    exact = json.loads(args.arguments)
+    verb = "approve" if args.approve else "reject"
     print(json.dumps({
         "approval_id": request["approval_id"], "action": request["action"],
         "requested_by_role": request["role_id"], "risk_level": request["risk_level"],
-        "reason": request["reason"], "expires_at": request.get("expires_at"),
+        "status": request["status"], "reason": request["reason"], "expires_at": request.get("expires_at"),
         "arguments": exact,
     }, indent=2))
-    typed = input("Type {} to {} this exact request: ".format(verdict, verdict.lower()))
-    if typed.strip() != verdict:
-        raise SystemExit("Not confirmed; nothing was decided")
+    try:
+        typed = input("Type the approval id to {} this exact request: ".format(verb))
+    except EOFError:
+        typed = ""
+    if typed.strip() != request["approval_id"]:
+        raise ApprovalDecisionRefused("Approval id not confirmed; nothing was decided")
     decision = supervisor.decide(
-        args.id, args.approve, args.by, exact, channel="cli-interactive",
+        args.id, args.approve, args.by, exact,
+        audit_context={"channel": "cli-interactive", "decided_by": args.by, "os_user": os_user()},
     )
     print(json.dumps({
         "approval_id": decision.approval_id, "status": decision.status,
@@ -1075,7 +1146,7 @@ def command_verification_aga(args: argparse.Namespace) -> int:
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Gestion Velora approval-first mail operations")
+    result = argparse.ArgumentParser(prog="python -m velora_mailops", description="Gestion Velora approval-first mail operations")
     result.add_argument("--db", default="var/mailops.db")
     result.add_argument("--rules", default="config/inbox-rules.json")
     result.add_argument("--company", default="gestion-velora")
@@ -1119,6 +1190,8 @@ def parser() -> argparse.ArgumentParser:
         help="Consume Outlook delta pages into Company OS; no mailbox mutation is performed",
     )
     mail_sync.add_argument("--mailbox", default="me")
+    mail_sync.add_argument("--maintenance-bindings", default="", help="Approved conversation bindings; use Company OS tasks and cases")
+    mail_sync.add_argument("--company-os-api", default="http://127.0.0.1:3847")
     mail_sync.add_argument("--workspace", default=".")
     mail_sync.add_argument("--beads-parent", default="gvmail-p0x")
     mail_sync.add_argument("--limit", type=int, default=100, help="Provider page size")
@@ -1143,6 +1216,18 @@ def parser() -> argparse.ArgumentParser:
         help="Omit full message bodies while building the local evidence index",
     )
     mail_sync.set_defaults(func=command_mail_sync)
+
+    maintenance = sub.add_parser("maintenance-case", help="Propose replies or record evidence through Company OS")
+    maintenance.add_argument("--maintenance-bindings", required=True)
+    maintenance.add_argument("--company-os-api", default="http://127.0.0.1:3847")
+    maintenance.add_argument("--mailbox", required=True)
+    maintenance.add_argument("--case-ref", required=True)
+    maintenance.add_argument("--action", required=True, choices=["reply", "followup", "completion"])
+    maintenance.add_argument("--text-file", default="")
+    maintenance.add_argument("--thread-id", default="")
+    maintenance.add_argument("--evidence-ref", default="")
+    maintenance.add_argument("--due-at", default="")
+    maintenance.set_defaults(func=command_maintenance_case)
 
     mail_sync_status = sub.add_parser(
         "mail-sync-status", help="Show local mail cursors and recent sync runs without contacting the provider",
@@ -1245,12 +1330,12 @@ def parser() -> argparse.ArgumentParser:
     approval_request.add_argument("--reason", required=True)
     approval_request.add_argument("--risk", choices=["low", "medium", "high", "critical"], default="high")
     approval_request.set_defaults(func=command_approval_request)
-    approval_decide = sub.add_parser("approval-decide", help="Approve or reject unchanged exact action arguments")
-    approval_decide.add_argument("--id", required=True)
-    approval_decide.add_argument(
-        "--arguments", default="",
-        help="Exact JSON arguments to pin; omit to review the stored arguments",
+    approval_decide = sub.add_parser(
+        "approval-decide",
+        help="Approve or reject unchanged exact action arguments (a person at an interactive terminal only)",
     )
+    approval_decide.add_argument("--id", required=True)
+    approval_decide.add_argument("--arguments", required=True, help="Exact JSON arguments from the proposal")
     approval_decide.add_argument("--by", required=True)
     approval_decide.add_argument("--approve", action="store_true")
     approval_decide.set_defaults(func=command_approval_decide)

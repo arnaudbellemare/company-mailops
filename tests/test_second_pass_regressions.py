@@ -12,6 +12,7 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 from unittest import mock
 import urllib.error
 import urllib.request
@@ -362,6 +363,10 @@ class DashboardOriginGuardTest(unittest.TestCase):
         service = KanbanService(
             str(Path(temp.name) / "state.db"), str(Path(temp.name) / "ws"), "gestion-velora",
         )
+        # Liveness should not build the potentially expensive supervisor overview.
+        overview = patch.object(service.supervisor, "overview", side_effect=AssertionError("health built full overview"))
+        overview.start()
+        self.addCleanup(overview.stop)
         handler = type("TestKanbanHandler", (KanbanHandler,), {
             "service": service,
             "mutation_token": "test-token",

@@ -73,6 +73,8 @@ class CanonicalSalesModelTests(unittest.TestCase):
             (13, "reply-responsibility-state"),
             (14, "legacy-waiting-needs-review"),
             (15, "approval-expiry-and-crm-settlement"),
+            (18, "invoice-evidence-and-handoffs"),
+            (19, "dispatch-receipts"),
             (20, "maintenance-dispatch-episodes"),
         ])
         names = {
