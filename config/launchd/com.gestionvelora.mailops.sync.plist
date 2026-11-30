@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.gestionvelora.mailops.sync</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/zsh</string>
+    <string>__MAILOPS_RUNTIME__/scripts/run_mailops.sh</string>
+    <string>sync</string>
+  </array>
+  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key><dict>
+    <key>MAILOPS_BEADS_WORKSPACE</key><string>__MAILOPS_WORKSPACE__</string>
+    <key>MS_GRAPH_TENANT_ID</key><string>__MS_GRAPH_TENANT_ID__</string>
+    <key>MS_GRAPH_CLIENT_ID</key><string>__MS_GRAPH_CLIENT_ID__</string>
+    <key>MS_GRAPH_MAILBOX</key><string>__MS_GRAPH_MAILBOX__</string>
+  </dict>
+  <key>StandardOutPath</key><string>__MAILOPS_RUNTIME__/var/log/sync.log</string>
+  <key>StandardErrorPath</key><string>__MAILOPS_RUNTIME__/var/log/sync.error.log</string>
+</dict></plist>
