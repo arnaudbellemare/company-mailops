@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.gestionvelora.mailops.receiver-maintenance</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/zsh</string>
+    <string>__MAILOPS_RUNTIME__/scripts/run_mailops.sh</string>
+    <string>receiver-maintenance</string>
+  </array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>__MAILOPS_RUNTIME__/var/log/receiver-maintenance.log</string>
+  <key>StandardErrorPath</key><string>__MAILOPS_RUNTIME__/var/log/receiver-maintenance.error.log</string>
+</dict></plist>

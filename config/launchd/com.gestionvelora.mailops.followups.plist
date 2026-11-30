@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.gestionvelora.mailops.followups</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/zsh</string>
+    <string>__MAILOPS_RUNTIME__/scripts/run_mailops.sh</string>
+    <string>followups</string>
+  </array>
+  <key>StartCalendarInterval</key><array>
+    <dict><key>Hour</key><integer>8</integer><key>Minute</key><integer>15</integer></dict>
+    <dict><key>Hour</key><integer>13</integer><key>Minute</key><integer>0</integer></dict>
+  </array>
+  <key>StandardOutPath</key><string>__MAILOPS_RUNTIME__/var/log/followups.log</string>
+  <key>StandardErrorPath</key><string>__MAILOPS_RUNTIME__/var/log/followups.error.log</string>
+</dict></plist>

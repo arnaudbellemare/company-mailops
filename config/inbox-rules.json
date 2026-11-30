@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "mode": "shadow",
+  "rules": [
+    {
+      "id": "square-invoice-paid",
+      "priority": 10,
+      "from_contains": ["invoicing@messaging.squareup.com"],
+      "subject_contains": ["paiement d’une facture", "invoice payment", "facture payée", "paid invoice"],
+      "topic": "Invoices",
+      "workflow": ["Paid"],
+      "invoice_state": "paid",
+      "actionable": false
+    },
+    {
+      "id": "square-invoice-created",
+      "priority": 20,
+      "from_contains": ["invoicing@messaging.squareup.com"],
+      "subject_contains": ["création d’une nouvelle facture", "new invoice"],
+      "topic": "Invoices",
+      "workflow": ["Unpaid"],
+      "invoice_state": "unpaid",
+      "actionable": true
+    },
+    {
+      "id": "square-invoice-reminder",
+      "priority": 30,
+      "from_contains": ["invoicing@messaging.squareup.com"],
+      "subject_contains": ["rappel", "reminder", "failed", "échec"],
+      "topic": "Invoices",
+      "workflow": ["Unpaid", "Action Needed"],
+      "invoice_state": "unpaid",
+      "actionable": true
+    },
+    {
+      "id": "upperbee-deposit-error",
+      "priority": 40,
+      "from_contains": ["noreply@upperbee.com"],
+      "subject_contains": ["erreur pendant l'encaissement d'un dépôt", "deposit error"],
+      "topic": "Finance / Payments",
+      "workflow": ["Action Needed"],
+      "actionable": true
+    },
+    {
+      "id": "upperbee-actions-required",
+      "priority": 50,
+      "from_contains": ["noreply@upperbee.com"],
+      "subject_regex": "^[0-9]+ actions required$",
+      "topic": "Reports",
+      "workflow": ["Action Needed"],
+      "actionable": true
+    },
+    {
+      "id": "connecteam-report",
+      "priority": 60,
+      "from_contains": ["noreply@reports.connecteam.com"],
+      "topic": "Reports",
+      "workflow": [],
+      "actionable": false
+    },
+    {
+      "id": "expedibox-system",
+      "priority": 70,
+      "from_contains": ["postmaster@notice.expedibox.com"],
+      "topic": "Reports",
+      "workflow": [],
+      "actionable": false
+    },
+    {
+      "id": "social-notifications",
+      "priority": 80,
+      "from_contains": ["linkedin.com", "instagram.com", "facebookmail.com", "luma-mail.com", "eventbrite.com"],
+      "topic": "Social",
+      "workflow": [],
+      "actionable": false
+    },
+    {
+      "id": "financial-exception",
+      "priority": 90,
+      "from_contains": ["payments.interac.ca", "hydro.qc.ca", "stripe.com", "desjardins.com"],
+      "subject_contains": ["expire", "failed", "échec", "responsabilité", "overdue", "suspension"],
+      "topic": "Finance / Payments",
+      "workflow": ["Action Needed"],
+      "actionable": true
+    }
+  ]
+}
