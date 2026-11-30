@@ -1,0 +1,32 @@
+name: ci
+
+# Tests only. velora-mailops declares no runtime dependencies and no lint or
+# format tooling of its own, so there is nothing to install and nothing to
+# check beyond the suite itself. One runner, one interpreter.
+on:
+  pull_request:
+  push:
+    # The branch work merges into; `codex/main` stopped at July and has no tests.
+    branches: [unify/mailops-2026-11-19]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          # pyproject declares >= 3.9, but the runner image no longer carries
+          # 3.9 (setup-python: "not found for Ubuntu 26.04"), so the suite runs
+          # on the oldest interpreter the image does ship.
+          python-version: "3.12"
+      - name: tests
+        run: python -m unittest discover -s tests -t . -v
